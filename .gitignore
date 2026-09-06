@@ -42,3 +42,6 @@ training/packs/
 # 训练冒烟产物与下载的原始 gamedata（可由脚本重新生成/下载）
 training/smoke/runs/
 training/gamedata/
+training/smoke/dataset/
+training/smoke/*.pt
+weights/
