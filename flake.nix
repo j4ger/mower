@@ -100,7 +100,7 @@
             shellHook = ''
               # pip 装的 torch/opencv 等需要系统驱动库（libcuda）、X 组件与编译器运行时
               export LD_LIBRARY_PATH="/run/opengl-driver/lib:${lib.makeLibraryPath (with pkgs; [
-                stdenv.cc.cc zlib xorg.libxcb xorg.libX11 xorg.libXau xorg.libXdmcp
+                stdenv.cc.cc zlib libxcb libx11 libxau libxdmcp
                 libGL glib
               ])}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
               echo "[mower] training shell: python ${pkgs.python312.version} / uv $(uv --version | awk '{print $2}')（PyTorch 请在 training/ 内 uv venv 安装）"
