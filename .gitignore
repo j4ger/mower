@@ -32,3 +32,9 @@ runs/
 .idea/
 *.iml
 .DS_Store
+
+# 采集数据集（大文件，不入库）
+training/data/
+
+# 指纹库初版为设备相关生成物，策划后的正式 packs 才入库
+training/packs/

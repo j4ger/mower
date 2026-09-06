@@ -65,6 +65,11 @@ class MowerAccessibilityService : AccessibilityService() {
         injectHandler.postDelayed({ dispatchTap(x, y) }, delay)
     }
 
+    /** 调试通道用：立即注入，无随机延迟。 */
+    fun tapNow(x: Int, y: Int) {
+        injectHandler.post { dispatchTap(x, y) }
+    }
+
     /** INTERACTIVE 态（plan §4.2）：取消所有已排队未执行的手势。 */
     fun cancelPendingGestures() {
         injectHandler.removeCallbacksAndMessages(null)

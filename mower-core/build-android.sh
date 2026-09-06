@@ -3,6 +3,8 @@
 # 依赖：nix develop（default shell 提供 cargo / cargo-ndk / NDK）。
 set -euo pipefail
 cd "$(dirname "$0")"
+# workspace 共享根 target；这里固定回 crate 本地 target，保持产物路径稳定
+export CARGO_TARGET_DIR="$PWD/target"
 
 cargo build --release
 

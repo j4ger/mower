@@ -8,6 +8,8 @@ uniffi::setup_scaffolding!("mower_core");
 
 use std::sync::Mutex;
 
+pub mod perception;
+
 /// 感知/决策核心输出的动作。计划 §2「动作输出」契约。
 #[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq)]
 pub enum Action {

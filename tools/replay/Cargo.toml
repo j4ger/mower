@@ -1,0 +1,10 @@
+[package]
+name = "mower-replay"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+mower-core = { path = "../../mower-core" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+clap = { version = "4", features = ["derive"] }

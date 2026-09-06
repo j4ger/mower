@@ -20,6 +20,14 @@
             </intent-filter>
         </activity>
 
+        <receiver
+            android:name=".input.InjectionReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="dev.j4ger.mower.TAP" />
+            </intent-filter>
+        </receiver>
+
         <service
             android:name=".capture.CaptureService"
             android:exported="false"
