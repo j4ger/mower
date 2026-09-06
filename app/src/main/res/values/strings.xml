@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">除草机</string>
+    <string name="accessibility_summary">除草机通过它注入点击/滑动并显示运行状态边框；运行期间请保持游戏前台可见。</string>
+    <string name="accessibility_desc">除草机的自动化执行通道：以模拟人类节奏的点击与滑动操作屏幕，并在屏幕边缘用呼吸灯边框提示“这块屏幕正在被机器操作”。</string>
+</resources>
