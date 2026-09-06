@@ -1,0 +1,34 @@
+# 本地设计文档（不入库）
+/plan.md
+
+# nix
+/result
+/result-*
+/.direnv
+
+# rust
+/target/
+**/target/
+
+# uniffi 生成的 Kotlin 绑定（由 mower-core/build-android.sh 生成，勿手改）
+app/src/main/java/uniffi/
+
+# android / gradle
+.gradle/
+build/
+app/build/
+app/src/main/jniLibs/
+local.properties
+.cxx/
+captures/
+
+# training
+.venv/
+__pycache__/
+*.pyc
+runs/
+
+# ide
+.idea/
+*.iml
+.DS_Store
