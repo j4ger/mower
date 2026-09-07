@@ -112,6 +112,94 @@ pub struct ScreenEntry {
     pub screen: String,
 }
 
+// ---------- 锚区方案（plan §5.2 正式路径） ----------
+
+/// 归一化锚区（x, y, w, h ∈ [0,1]，左上原点）。数值由 packs 按屏幕配置，
+/// 选锚禁区：待机动画区、地图内容区、距屏幕外缘 <12dp。
+#[derive(Clone, Copy, Debug)]
+pub struct Anchor {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// 权重，投票时使用；同屏所有锚区权重和即分母
+    pub weight: f32,
+}
+
+/// 锚区指纹库条目：每个状态携带「多变体 × 锚区」哈希组。
+#[derive(Clone, Debug)]
+pub struct AnchorEntry {
+    pub screen: String,
+    /// 每个变体一组与 anchors 等长的哈希
+    pub variants: Vec<Vec<u64>>,
+}
+
+/// 按锚区集计算一帧的锚区哈希组。
+pub fn anchor_signature(
+    luma: &[u8],
+    w: usize,
+    h: usize,
+    anchors: &[Anchor],
+) -> Vec<u64> {
+    anchors
+        .iter()
+        .map(|a| {
+            let x0 = (a.x * w as f32) as usize;
+            let y0 = (a.y * h as f32) as usize;
+            let x1 = ((a.x + a.w) * w as f32).ceil() as usize;
+            let y1 = ((a.y + a.h) * h as f32).ceil() as usize;
+            let (x0, y0) = (x0.min(w.saturating_sub(1)), y0.min(h.saturating_sub(1)));
+            let (x1, y1) = (x1.clamp(x0 + 1, w), y1.clamp(y0 + 1, h));
+            let mut crop = Vec::with_capacity((x1 - x0) * (y1 - y0));
+            for row in y0..y1 {
+                crop.extend_from_slice(&luma[row * w + x0..row * w + x1]);
+            }
+            phash64(&crop, x1 - x0, y1 - y0)
+        })
+        .collect()
+}
+
+/// 单锚区汉明容差（/64）。plan §5.2：汉明容差 ≤6/64。
+pub const ANCHOR_TOLERANCE: u32 = 6;
+
+/// 锚区加权投票判定器（plan §5.2：多变体指纹 + 权重，加权 ≥ 阈值命中）。
+pub struct AnchorMatcher {
+    pub anchors: Vec<Anchor>,
+    pub entries: Vec<AnchorEntry>,
+    /// 状态命中分数阈值（plan：≥0.85）
+    pub hit_threshold: f32,
+}
+
+impl AnchorMatcher {
+    pub fn identify(&self, sig: &[u64]) -> Option<(&str, f32)> {
+        let mut best: Option<(&str, f32)> = None;
+        let mut seen: Vec<&str> = Vec::new();
+        for e in &self.entries {
+            if seen.contains(&e.screen.as_str()) {
+                continue; // 同状态只取首个条目组评估（条目组=同状态多变体的一个代表组）
+            }
+            seen.push(&e.screen);
+            let total: f32 = self.anchors.iter().map(|a| a.weight).sum();
+            let mut hits = 0f32;
+            for (i, a) in self.anchors.iter().enumerate() {
+                let matched = e.variants.iter().any(|v| {
+                    v.get(i)
+                        .map(|h| (h ^ sig.get(i).unwrap_or(&0)).count_ones() <= ANCHOR_TOLERANCE)
+                        .unwrap_or(false)
+                });
+                if matched {
+                    hits += a.weight;
+                }
+            }
+            let score = if total > 0.0 { hits / total } else { 0.0 };
+            if score >= self.hit_threshold && best.map(|(_, s)| score > s).unwrap_or(true) {
+                best = Some((e.screen.as_str(), score));
+            }
+        }
+        best
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScreenMatch {
     pub screen: String,
@@ -197,5 +285,87 @@ mod tests {
         if let Some(m) = m {
             assert!(m.distance > 40, "noise matched too close: {:?}", m);
         }
+    }
+}
+
+#[cfg(test)]
+mod anchor_tests {
+    use super::*;
+
+    fn make(w: usize, h: usize, f: impl Fn(usize, usize) -> u8) -> Vec<u8> {
+        let mut out = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                out.push(f(x, y));
+            }
+        }
+        out
+    }
+
+    fn anchors() -> [Anchor; 2] {
+        [
+            // 锚1：左半，权重 2（两变体在此稳定）
+            Anchor { x: 0.0, y: 0.0, w: 0.5, h: 1.0, weight: 2.0 },
+            // 锚2：右半，权重 1（变体间在此变化）
+            Anchor { x: 0.5, y: 0.0, w: 0.5, h: 1.0, weight: 1.0 },
+        ]
+    }
+
+    /// 锚区裁剪正确性：同图重算哈希一致；不同区域哈希不同
+    #[test]
+    fn anchor_signature_is_stable_and_localized() {
+        let img = make(256, 256, |x, _| if x < 128 { 240 } else { 20 });
+        let a = [Anchor { x: 0.5, y: 0.0, w: 0.5, h: 1.0, weight: 1.0 }];
+        let s1 = anchor_signature(&img, 256, 256, &a);
+        let s2 = anchor_signature(&img, 256, 256, &a);
+        assert_eq!(s1, s2);
+        let left = [Anchor { x: 0.0, y: 0.0, w: 0.5, h: 1.0, weight: 1.0 }];
+        let s3 = anchor_signature(&img, 256, 256, &left);
+        assert_ne!(s1[0], s3[0]);
+    }
+
+    /// 多变体加权投票：自身变体满分命中；仅权重 2 的锚匹配 → 2/3 < 0.85 拒识
+    #[test]
+    fn anchor_matcher_votes_with_weights_and_threshold() {
+        let a = anchors();
+        let v_a = make(256, 256, |x, y| if x < 128 { 240 } else { if y < 128 { 200 } else { 30 } });
+        let v_b = make(256, 256, |x, y| if x < 128 { 240 } else { if y < 128 { 40 } else { 210 } });
+        let entry = AnchorEntry {
+            screen: "home".into(),
+            variants: vec![
+                anchor_signature(&v_a, 256, 256, &a),
+                anchor_signature(&v_b, 256, 256, &a),
+            ],
+        };
+        let matcher =
+            AnchorMatcher { anchors: a.to_vec(), entries: vec![entry], hit_threshold: 0.85 };
+
+        let r = matcher.identify(&anchor_signature(&v_a, 256, 256, &a)).unwrap();
+        assert_eq!(r.0, "home");
+        assert!(r.1 >= 0.85);
+
+        // 查询帧：左半与库一致（权重 2 命中），右半竖条纹（锚 2 双变体均不匹配）
+        let q = make(256, 256, |x, _| if x < 128 { 240 } else { if x % 32 < 16 { 230 } else { 20 } });
+        assert!(
+            matcher.identify(&anchor_signature(&q, 256, 256, &a)).is_none(),
+            "2/3 = 0.667 < 0.85 应拒识"
+        );
+    }
+
+    /// 完全无关节面应被拒识（而非错误匹配）
+    #[test]
+    fn anchor_matcher_rejects_unrelated() {
+        let a = anchors();
+        let v = make(256, 256, |x, y| if x < 128 { 240 } else { 30 });
+        let matcher = AnchorMatcher {
+            anchors: a.to_vec(),
+            entries: vec![AnchorEntry {
+                screen: "home".into(),
+                variants: vec![anchor_signature(&v, 256, 256, &a)],
+            }],
+            hit_threshold: 0.85,
+        };
+        let unrelated = make(256, 256, |x, y| if y < 128 { 240 } else { 30 });
+        assert!(matcher.identify(&anchor_signature(&unrelated, 256, 256, &a)).is_none());
     }
 }

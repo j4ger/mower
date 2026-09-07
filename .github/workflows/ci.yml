@@ -1,0 +1,17 @@
+# plan §9.2：CI 与本地一字不差——同一 devshell 跑 Rust 单测。
+# Android 构建（assembleDebug）需要完整 SDK 下载，加入前先配 cachix 缓存；
+# 运行时行为验收按 plan 落在真机清单，不进 CI。
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@v16
+      - name: Rust 单测（含招募黄金集 / 感知模块）
+        run: nix develop -c cargo test -p mower-core
