@@ -75,6 +75,14 @@ class MowerAccessibilityService : AccessibilityService() {
         injectHandler.removeCallbacksAndMessages(null)
     }
 
+    /** 系统返回键（脱轨恢复/弹窗关闭，plan §7.4 通用守则）。 */
+    fun globalBack() {
+        injectHandler.post {
+            val ok = performGlobalAction(GLOBAL_ACTION_BACK)
+            Log.i(TAG, "global back dispatched=$ok")
+        }
+    }
+
     private fun dispatchTap(x: Int, y: Int) {
         val path = android.graphics.Path().apply { moveTo(x.toFloat(), y.toFloat()) }
         val gesture = android.accessibilityservice.GestureDescription.Builder()

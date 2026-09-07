@@ -243,6 +243,10 @@ class CaptureService : Service() {
                 dispatchTap(sx, sy)
                 "Tap($sx,$sy)"
             }
+            Action.Back -> {
+                MowerAccessibilityService.instance?.globalBack()
+                "Back"
+            }
             Action.DoNothing -> "DoNothing"
             is Action.Swipe -> "Swipe"
             is Action.Wait -> "Wait(${a.ms}ms)"

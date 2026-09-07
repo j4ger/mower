@@ -8,6 +8,7 @@ uniffi::setup_scaffolding!("mower_core");
 
 use std::sync::Mutex;
 
+pub mod farm;
 pub mod perception;
 pub mod recruit;
 pub mod recruit_data;
@@ -26,6 +27,8 @@ pub enum Action {
     },
     Wait { ms: u32 },
     PauseCapture,
+    /// 系统返回键（无障碍 global action），用于脱轨恢复/弹窗关闭
+    Back,
 }
 
 /// 单帧感知结果。
