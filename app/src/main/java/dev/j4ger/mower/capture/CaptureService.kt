@@ -54,6 +54,9 @@ class CaptureService : Service() {
     private var framesProcessed = 0L
     private var screenOff = false
     private var autoResumeRunnable: Runnable? = null
+    /** 当前节流间隔（plan §3.5 三档：HIGH/LOW/PAUSED 中的前两档动态切换）。 */
+    @Volatile
+    private var frameIntervalMs = FRAME_INTERVAL_LOW_MS
 
     private val pollFrame = object : Runnable {
         override fun run() {
@@ -86,7 +89,7 @@ class CaptureService : Service() {
                     Log.w(TAG, "frame processing failed: ${e.message}")
                 }
             }
-            captureHandler.postDelayed(this, FRAME_INTERVAL_MS)
+            captureHandler.postDelayed(this, frameIntervalMs)
         }
     }
 
@@ -99,6 +102,11 @@ class CaptureService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // 通知栏「停止」按钮
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Int.MIN_VALUE) ?: Int.MIN_VALUE
         @Suppress("DEPRECATION")
         val resultData = intent?.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
@@ -143,29 +151,56 @@ class CaptureService : Service() {
     }
 
     private fun startAsForeground() {
+        ServiceCompat.startForeground(
+            this, NOTIFICATION_ID, buildNotification(),
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+        )
+    }
+
+    /** 常驻通知：运行期交互主通道（plan §4.2），农场模式显示进度。 */
+    private fun buildNotification(): Notification {
+        val state = RuntimeBus.state.value
         val stopIntent = PendingIntent.getService(
             this, 0,
             Intent(this, CaptureService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE,
         )
-        val notification: Notification =
-            Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
-                .setContentTitle("除草机运行中")
-                .setContentText("屏幕正在被机器操作——展开面板或点此停止")
-                .setContentIntent(
-                    PendingIntent.getActivity(
-                        this, 0, Intent(this, MainActivity::class.java),
-                        PendingIntent.FLAG_IMMUTABLE,
-                    )
+        val (title, text) = if (state.farmMode) {
+            val phaseLabel = when (state.farmPhase) {
+                "nav" -> "导航中"
+                "battle" -> "战斗进行中"
+                "settle" -> "结算中"
+                "done" -> "已完成"
+                "failsafe" -> "已停机（需人工介入）"
+                else -> "准备中"
+            }
+            val sanity = if (state.farmSanity >= 0) state.farmSanity.toString() else "?"
+            "除草机：理智 $sanity · 第 ${state.farmRound}/$FARM_MAX_ROUNDS 轮" to phaseLabel
+        } else {
+            "除草机运行中" to "屏幕正在被机器操作——展开面板或点此停止"
+        }
+        return Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setContentIntent(
+                PendingIntent.getActivity(
+                    this, 0, Intent(this, MainActivity::class.java),
+                    PendingIntent.FLAG_IMMUTABLE,
                 )
-                .addAction(0, "停止", stopIntent)
-                .setOngoing(true)
-                .build()
-        ServiceCompat.startForeground(
-            this, NOTIFICATION_ID, notification,
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
-        )
+            )
+            .addAction(0, "停止", stopIntent)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .build()
+    }
+
+    /** 刷新常驻通知（农场进度变化时调用）。 */
+    private fun updateNotification() {
+        runCatching {
+            getSystemService(NotificationManager::class.java)
+                .notify(NOTIFICATION_ID, buildNotification())
+        }.onFailure { Log.w(TAG, "notification update failed: ${it.message}") }
     }
 
     private fun startCapture(resultCode: Int, resultData: Intent) {
@@ -235,6 +270,9 @@ class CaptureService : Service() {
                                 message = tick.note,
                             )
                         }
+                        // 阶段转移即下发帧率档位（plan §7.4：转移即下发帧率模式）
+                        applyFrameRate(tick.frameRate)
+                        updateNotification()
                     },
                 )
                 Log.i(TAG, "farm mode: available=${farm?.available}")
@@ -261,7 +299,7 @@ class CaptureService : Service() {
             )
         }
         MowerAccessibilityService.instance?.setBorder(BorderMode.MOWING)
-        captureHandler.postDelayed(pollFrame, FRAME_INTERVAL_MS)
+        captureHandler.postDelayed(pollFrame, frameIntervalMs)
         Log.i(TAG, "capture started: $frameWidth×$frameHeight (display $displayWidth×$displayHeight)")
     }
 
@@ -340,6 +378,28 @@ class CaptureService : Service() {
         }
     }
 
+    /**
+     * 帧率档位执行（plan §3.5）。档位由 Rust FSM 决定（转移即下发），
+     * Kotlin 只负责落地：改节流间隔 + setFrameRate hint（API 31+）。
+     */
+    private fun applyFrameRate(mode: uniffi.mower_core.FrameRateMode) {
+        // 档位语义在 Rust 决定，具体毫秒值在此落地（与 farm.rs interval_ms 对齐）
+        val target = when (mode) {
+            uniffi.mower_core.FrameRateMode.LOW -> FRAME_INTERVAL_LOW_MS
+            uniffi.mower_core.FrameRateMode.IDLE -> FRAME_INTERVAL_IDLE_MS
+            else -> FRAME_INTERVAL_LOW_MS
+        }
+        if (target == frameIntervalMs) return
+        frameIntervalMs = target
+        val fps = if (target >= 1000L) 1f else 4f
+        if (android.os.Build.VERSION.SDK_INT >= 31) {
+            runCatching {
+                imageReader?.surface?.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+            }
+        }
+        Log.i(TAG, "frame rate → ${fps}fps (interval=${target}ms, mode=$mode)")
+    }
+
     /** 农场 Action 执行：帧坐标 → 屏幕坐标换算后交由无障碍注入。 */
     private fun dispatchFarmAction(action: Action) {
         when (action) {
@@ -397,7 +457,7 @@ class CaptureService : Service() {
         core?.reset() // 强制重同步：丢弃冻结差分基线
         RuntimeBus.update { it.copy(interactive = false, message = "已恢复（重同步）") }
         Log.i(TAG, "resume: surface reattached, core resynced")
-        captureHandler.postDelayed(pollFrame, FRAME_INTERVAL_MS)
+        captureHandler.postDelayed(pollFrame, frameIntervalMs)
     }
 
     /** 防呆：面板忘收 10 分钟自动恢复（plan §4.2）。 */
@@ -430,7 +490,8 @@ class CaptureService : Service() {
         private const val NOTIFICATION_ID = 1
         private const val MAX_IMAGES = 3
         // LOW 模式 ~4fps（plan §3.5）；战斗监视 HIGH / 挂机 PAUSED 后续按状态机转移下发
-        private const val FRAME_INTERVAL_MS = 250L
+        private const val FRAME_INTERVAL_LOW_MS = 250L   // ~4fps：导航/交互
+        private const val FRAME_INTERVAL_IDLE_MS = 1000L // ~1fps：战斗等待/收工
         private const val AUTO_RESUME_MS = 10 * 60 * 1000L
         // 农场模式参数（1-7 关卡）
         private const val FARM_SANITY_COST = 6u

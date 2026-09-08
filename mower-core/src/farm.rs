@@ -68,6 +68,23 @@ impl Default for FarmConfig {
     }
 }
 
+/// 帧率模式（plan §3.5）：本 FSM 用两档——导航/交互 LOW，战斗等待/收工 IDLE。
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq)]
+pub enum FrameRateMode {
+    Low,
+    Idle,
+}
+
+impl FrameRateMode {
+    /// 建议节流间隔（毫秒）。Kotlin 按此节流并可据此下发 setFrameRate hint。
+    pub fn interval_ms(self) -> u64 {
+        match self {
+            FrameRateMode::Low => 250,
+            FrameRateMode::Idle => 1000,
+        }
+    }
+}
+
 /// T1/T0 观测输入。
 #[derive(Clone, Copy, Debug)]
 pub struct Obs<'a> {
@@ -139,6 +156,14 @@ impl FarmFSM {
 
     pub fn rounds_done(&self) -> u32 {
         self.round
+    }
+
+    /// 当前阶段的帧率档位（plan §3.5/§7.4：转移即下发帧率模式）。
+    pub fn frame_rate_mode(&self) -> FrameRateMode {
+        match self.phase {
+            Phase::Nav | Phase::Settle => FrameRateMode::Low,
+            Phase::Battle | Phase::Done | Phase::FailSafe => FrameRateMode::Idle,
+        }
     }
 
     pub fn sanity_estimate(&self) -> Option<i64> {
@@ -362,6 +387,8 @@ pub struct FarmTick {
     pub rounds_done: u32,
     /// 理智估算值；未校准时为 -1
     pub sanity: i64,
+    /// 本阶段建议帧率档位（plan §3.5）
+    pub frame_rate: FrameRateMode,
 }
 
 /// FarmFSM 的 FFI 门面：内部 Mutex 承载可变状态（UniFFI 导出对象不可 &mut self）。
@@ -411,6 +438,11 @@ impl FarmEngine {
         self.inner.lock().unwrap().sanity_estimate().unwrap_or(-1)
     }
 
+    /// 当前建议帧率档位（plan §3.5）。
+    pub fn frame_rate(&self) -> FrameRateMode {
+        self.inner.lock().unwrap().frame_rate_mode()
+    }
+
     /// OCR 校准入口（入场读一次理智即可）。
     pub fn calibrate_sanity(&self, value: u32) {
         self.inner.lock().unwrap().calibrate_sanity(value);
@@ -424,6 +456,7 @@ fn tick_of(fsm: &FarmFSM, d: Decision) -> FarmTick {
         phase: fsm.phase_name().to_string(),
         rounds_done: fsm.rounds_done(),
         sanity: fsm.sanity_estimate().unwrap_or(-1),
+        frame_rate: fsm.frame_rate_mode(),
     }
 }
 
@@ -635,5 +668,80 @@ mod ffi_tests {
         assert_eq!(t.rounds_done, 1);
         assert_eq!(t.phase, "done");
         assert_eq!(engine.rounds_done(), 1);
+    }
+}
+
+#[cfg(test)]
+mod frame_rate_tests {
+    use super::*;
+
+    #[test]
+    fn interval_mapping_is_low_for_nav_idle_for_battle() {
+        assert_eq!(FrameRateMode::Low.interval_ms(), 250);
+        assert_eq!(FrameRateMode::Idle.interval_ms(), 1000);
+    }
+
+    /// plan §7.4：阶段转移即下发帧率模式。
+    #[test]
+    fn fsm_downsamples_during_battle_and_recovers_after() {
+        let mut f = FarmFSM::new(FarmConfig::default(), 0);
+        assert_eq!(f.frame_rate_mode(), FrameRateMode::Low, "导航期应 LOW");
+
+        // 走到战斗
+        let mut now = 0u64;
+        for i in 0..NAV_1_7.len() {
+            let expect = NAV_1_7[i].expect;
+            now += 5_000;
+            f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
+            now += 1_000;
+            f.issue_current(now);
+            now += NAV_1_7[i].settle_ms;
+            f.on_obs(Obs { screen: Some(expect), changed: true, now_ms: now }, now);
+        }
+        now += 5_000;
+        f.on_obs(Obs { screen: Some("battle"), changed: true, now_ms: now }, now);
+        assert_eq!(f.frame_rate_mode(), FrameRateMode::Idle, "战斗期应降帧");
+
+        // 结算 → 回地图（Nav）应恢复 LOW
+        now += 120_000;
+        f.on_obs(Obs { screen: Some("settlement"), changed: true, now_ms: now }, now);
+        assert_eq!(f.frame_rate_mode(), FrameRateMode::Low, "结算期应恢复 LOW");
+        now += 4_000;
+        f.on_obs(Obs { screen: Some("ep01_map"), changed: true, now_ms: now }, now);
+        assert_eq!(f.frame_rate_mode(), FrameRateMode::Low);
+    }
+
+    /// FAIL_SAFE 后应降到 IDLE（不再空转烧电）
+    #[test]
+    fn failsafe_downsamples() {
+        let mut f = FarmFSM::new(
+            FarmConfig { battle_timeout_ms: 5_000, ..Default::default() },
+            0,
+        );
+        let mut now = 0u64;
+        for i in 0..NAV_1_7.len() {
+            let expect = NAV_1_7[i].expect;
+            now += 5_000;
+            f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
+            now += 1_000;
+            f.issue_current(now);
+            now += NAV_1_7[i].settle_ms;
+            f.on_obs(Obs { screen: Some(expect), changed: true, now_ms: now }, now);
+        }
+        now += 5_000;
+        f.on_obs(Obs { screen: Some("battle"), changed: true, now_ms: now }, now);
+        now += 6_000;
+        f.on_obs(Obs { screen: Some("battle"), changed: true, now_ms: now }, now);
+        assert_eq!(f.phase, Phase::FailSafe);
+        assert_eq!(f.frame_rate_mode(), FrameRateMode::Idle);
+    }
+
+    /// FarmTick 携带档位，Kotlin 单次回调即可完成动作+降帧
+    #[test]
+    fn tick_carries_frame_rate() {
+        let engine = FarmEngine::new(FarmConfig::default(), 0);
+        let t = engine.on_obs(None, true, 1_000);
+        assert_eq!(t.frame_rate, FrameRateMode::Low);
+        assert_eq!(engine.frame_rate(), FrameRateMode::Low);
     }
 }
