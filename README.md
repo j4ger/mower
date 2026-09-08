@@ -5,7 +5,8 @@
 - **架构**：Kotlin 壳 + Rust 核（UniFFI），全离线推理，无 Root / 无 Shizuku
 - **目标**：Android 7.0+（名义下限），实测保证 Android 10+ 真机
 - **调试**：真机 Only，不引入模拟器
-- 完整技术方案见 [plan.md](./plan.md)
+- 完整技术方案见 [plan.md](./plan.md)（本地文档，不入库，唯一真相源）
+- 文档体系与决策记录见 [docs/DOCS.md](./docs/DOCS.md)
 
 ## 仓库结构
 

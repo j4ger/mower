@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# 已被 training/ocr_baseline_v3.py 取代（PP-OCRv6 对比），保留作 v4 历史基线。
 """OCR 基线评测 v2（plan §6.2 决策门前置）。
 
 两类用例：
