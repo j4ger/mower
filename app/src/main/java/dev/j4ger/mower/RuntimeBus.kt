@@ -24,6 +24,13 @@ data class RuntimeState(
     val interactive: Boolean = false,
     /** TARGET_HIDDEN：游戏不可见/锁屏，帧流挂起不空转（plan §3.3）。 */
     val targetHidden: Boolean = false,
+    /** 农场模式（M3 刷理智）：开启后帧流走 T1 识别 + FSM 决策。 */
+    val farmMode: Boolean = false,
+    /** 入场理智初值（手动填；OCR 校准接线后自动）。 */
+    val sanityInput: Int = 30,
+    val farmPhase: String = "",
+    val farmRound: Long = 0,
+    val farmSanity: Long = -1,
 )
 
 object RuntimeBus {

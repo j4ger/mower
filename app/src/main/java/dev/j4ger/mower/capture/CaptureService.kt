@@ -46,6 +46,7 @@ class CaptureService : Service() {
     private val captureHandler = Handler(captureThread.looper)
 
     private var core: Mower? = null
+    private var farm: dev.j4ger.mower.core.FarmDriver? = null
     private var frameWidth = 0
     private var frameHeight = 0
     private var displayWidth = 0
@@ -205,6 +206,41 @@ class CaptureService : Service() {
         // M1 回环验证开关：连续静止后点屏幕中心（面板控制，默认关）
         if (RuntimeBus.state.value.testHeartbeat) core?.enableHeartbeatTap()
 
+        // 农场模式（plan §7.2）：指纹库随 APK 打包，逐帧 T1 → FSM → Action
+        if (RuntimeBus.state.value.farmMode) {
+            val dbText = runCatching {
+                assets.open("screen_db.txt").bufferedReader().use { it.readText() }
+            }.getOrElse {
+                Log.e(TAG, "指纹库缺失，农场模式降级为回环模式: ${it.message}")
+                null
+            }
+            if (dbText != null) {
+                farm = dev.j4ger.mower.core.FarmDriver(
+                    dbText = dbText,
+                    config = uniffi.mower_core.FarmConfig(
+                        sanityCost = FARM_SANITY_COST,
+                        maxRounds = FARM_MAX_ROUNDS,
+                        battleTimeoutMs = FARM_BATTLE_TIMEOUT_MS,
+                        allowRefill = false,
+                        initialSanity = RuntimeBus.state.value.sanityInput.toUInt(),
+                        stepRetryLimit = 2u,
+                    ),
+                    dispatch = ::dispatchFarmAction,
+                    onProgress = { tick ->
+                        RuntimeBus.update {
+                            it.copy(
+                                farmPhase = tick.phase,
+                                farmRound = tick.roundsDone.toLong(),
+                                farmSanity = tick.sanity,
+                                message = tick.note,
+                            )
+                        }
+                    },
+                )
+                Log.i(TAG, "farm mode: available=${farm?.available}")
+            }
+        }
+
         // 增强：帧率建议（plan §3.5，API 31+，仅 hint）
         if (android.os.Build.VERSION.SDK_INT >= 31) {
             runCatching {
@@ -230,8 +266,19 @@ class CaptureService : Service() {
     }
 
     private fun processImage(image: android.media.Image) {
-        val core = core ?: return
         val rgba = rgbaBytes(image)
+
+        // 农场模式优先：T1 识别 + FSM 决策（plan §7.2）
+        farm?.let { driver ->
+            framesProcessed++
+            val screen = driver.onFrame(rgba, frameWidth, frameHeight)
+            if (framesProcessed % 20L == 0L) {
+                Log.i(TAG, "frame #$framesProcessed screen=${screen ?: "UNKNOWN"} phase=${driver.phase()}")
+            }
+            return
+        }
+
+        val core = core ?: return
         val decision = core.processFrame(rgba, frameWidth.toUInt(), frameHeight.toUInt())
         framesProcessed++
         val stats = decision.stats
@@ -290,6 +337,26 @@ class CaptureService : Service() {
                 offset += rowLen
             }
             out
+        }
+    }
+
+    /** 农场 Action 执行：帧坐标 → 屏幕坐标换算后交由无障碍注入。 */
+    private fun dispatchFarmAction(action: Action) {
+        when (action) {
+            is Action.Tap -> {
+                val sx = (action.x.toLong() * displayWidth / frameWidth).toInt()
+                val sy = (action.y.toLong() * displayHeight / frameHeight).toInt()
+                dispatchTap(sx, sy)
+            }
+            is Action.Swipe -> {
+                val x0 = (action.x0.toLong() * displayWidth / frameWidth).toInt()
+                val y0 = (action.y0.toLong() * displayHeight / frameHeight).toInt()
+                val x1 = (action.x1.toLong() * displayWidth / frameWidth).toInt()
+                val y1 = (action.y1.toLong() * displayHeight / frameHeight).toInt()
+                MowerAccessibilityService.instance?.swipe(x0, y0, x1, y1, action.ms)
+            }
+            Action.Back -> MowerAccessibilityService.instance?.globalBack()
+            else -> Unit
         }
     }
 
@@ -365,6 +432,10 @@ class CaptureService : Service() {
         // LOW 模式 ~4fps（plan §3.5）；战斗监视 HIGH / 挂机 PAUSED 后续按状态机转移下发
         private const val FRAME_INTERVAL_MS = 250L
         private const val AUTO_RESUME_MS = 10 * 60 * 1000L
+        // 农场模式参数（1-7 关卡）
+        private const val FARM_SANITY_COST = 6u
+        private const val FARM_MAX_ROUNDS = 10u
+        private const val FARM_BATTLE_TIMEOUT_MS = 240_000uL
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         const val ACTION_STOP = "dev.j4ger.mower.capture.STOP"

@@ -83,6 +83,23 @@ class MowerAccessibilityService : AccessibilityService() {
         }
     }
 
+    /** 滑动（屏幕坐标）。动作前 80–300ms 随机延迟。 */
+    fun swipe(x0: Int, y0: Int, x1: Int, y1: Int, durationMs: UInt) {
+        val delay = Random.nextLong(80L, 300L)
+        injectHandler.postDelayed({
+            val path = android.graphics.Path().apply { moveTo(x0.toFloat(), y0.toFloat()); lineTo(x1.toFloat(), y1.toFloat()) }
+            val gesture = android.accessibilityservice.GestureDescription.Builder()
+                .addStroke(
+                    android.accessibilityservice.GestureDescription.StrokeDescription(
+                        path, 0, durationMs.toLong().coerceAtLeast(60L),
+                    )
+                )
+                .build()
+            val ok = dispatchGesture(gesture, null, null)
+            Log.i(TAG, "swipe($x0,$y0→$x1,$y1) dispatched=$ok")
+        }, delay)
+    }
+
     private fun dispatchTap(x: Int, y: Int) {
         val path = android.graphics.Path().apply { moveTo(x.toFloat(), y.toFloat()) }
         val gesture = android.accessibilityservice.GestureDescription.Builder()

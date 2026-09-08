@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
@@ -110,6 +111,34 @@ private fun ControlPanel() {
 
         StatusBlock(state)
 
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(
+                checked = state.farmMode,
+                onCheckedChange = { checked ->
+                    RuntimeBus.update { it.copy(farmMode = checked) }
+                },
+                enabled = !state.capturing,
+            )
+            Text("刷理智模式（1-7 ×10 轮，自动导航）", fontSize = 12.sp)
+        }
+
+        if (state.farmMode && !state.capturing) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("入场理智：", fontSize = 12.sp)
+                androidx.compose.material3.OutlinedTextField(
+                    value = state.sanityInput.toString(),
+                    onValueChange = { v ->
+                        v.toIntOrNull()?.let { n ->
+                            RuntimeBus.update { it.copy(sanityInput = n.coerceIn(0, 999)) }
+                        }
+                    },
+                    singleLine = true,
+                    modifier = Modifier.width(88.dp),
+                )
+                Text("（每轮 -6，不足自动收工）", fontSize = 11.sp)
+            }
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
@@ -118,7 +147,7 @@ private fun ControlPanel() {
                 onClick = { activity?.startProjectionFlow() },
                 enabled = !state.capturing,
             ) {
-                Text(if (state.capturing) "除草中…" else "开始除草（测试）")
+                Text(if (state.capturing) "除草中…" else "开始除草")
             }
             OutlinedButton(
                 onClick = { CaptureService.stop(activity ?: return@OutlinedButton) },
@@ -128,15 +157,17 @@ private fun ControlPanel() {
             }
         }
 
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(
-                checked = state.testHeartbeat,
-                onCheckedChange = { checked ->
-                    RuntimeBus.update { it.copy(testHeartbeat = checked) }
-                    CaptureService.setHeartbeat(checked)
-                },
-            )
-            Text("测试心跳点击（静止约2.5s → 点屏幕中心）", fontSize = 12.sp)
+        if (!state.farmMode) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(
+                    checked = state.testHeartbeat,
+                    onCheckedChange = { checked ->
+                        RuntimeBus.update { it.copy(testHeartbeat = checked) }
+                        CaptureService.setHeartbeat(checked)
+                    },
+                )
+                Text("测试心跳点击（静止约2.5s → 点屏幕中心）", fontSize = 12.sp)
+            }
         }
 
         OutlinedButton(
@@ -160,6 +191,13 @@ private fun ControlPanel() {
 private fun StatusBlock(state: RuntimeState) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Text(state.message, fontSize = 15.sp)
+        if (state.farmMode && state.farmPhase.isNotEmpty()) {
+            Text(
+                "阶段 ${state.farmPhase} · 第 ${state.farmRound} 轮 · 理智 ${if (state.farmSanity >= 0) state.farmSanity else "?"}",
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
         Text(
             when (state.border) {
                 BorderMode.IDLE -> "边框：待机"
