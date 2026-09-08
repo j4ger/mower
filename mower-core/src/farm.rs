@@ -7,6 +7,7 @@
 //! 理智算术跟踪：入场取初值（OCR 校准），此后每次结算本地扣减（plan §7.2）。
 
 use crate::Action;
+use std::sync::Mutex;
 
 /// 单个导航步：动作 + 预期屏幕 + 稳定等待。
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +39,7 @@ pub static NAV_1_7: &[NavStep] = &[
     NavStep { action: Action::Tap { x: 2086, y: 882 }, expect: "battle", settle_ms: 8000 },
 ];
 
+#[derive(uniffi::Record, Clone, Debug)]
 pub struct FarmConfig {
     /// 单次行动理智消耗（1-7 = 6）
     pub sanity_cost: u32,
@@ -349,6 +351,82 @@ impl FarmFSM {
     }
 }
 
+// ---------- UniFFI 门面（plan §2 层职责：决策逻辑在 Rust，Kotlin 只做 OS 调用） ----------
+
+/// 导出给 Kotlin 的决策结果（Action 本身已导出，这里附带诊断字段）。
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct FarmTick {
+    pub action: Action,
+    pub note: String,
+    pub phase: String,
+    pub rounds_done: u32,
+    /// 理智估算值；未校准时为 -1
+    pub sanity: i64,
+}
+
+/// FarmFSM 的 FFI 门面：内部 Mutex 承载可变状态（UniFFI 导出对象不可 &mut self）。
+#[derive(uniffi::Object)]
+pub struct FarmEngine {
+    inner: Mutex<FarmFSM>,
+}
+
+#[uniffi::export]
+impl FarmEngine {
+    #[uniffi::constructor]
+    pub fn new(config: FarmConfig, now_ms: u64) -> Self {
+        FarmEngine { inner: Mutex::new(FarmFSM::new(config, now_ms)) }
+    }
+
+    /// 每帧喂观测。`screen` 为 None 表示 T1 未识别（未知屏）。
+    pub fn on_obs(&self, screen: Option<String>, changed: bool, now_ms: u64) -> FarmTick {
+        let mut fsm = self.inner.lock().unwrap();
+        let d = fsm.on_obs(
+            Obs { screen: screen.as_deref(), changed, now_ms },
+            now_ms,
+        );
+        tick_of(&fsm, d)
+    }
+
+    /// 导航相位下是否需要（重）发当前步动作。
+    pub fn should_issue(&self, now_ms: u64) -> bool {
+        self.inner.lock().unwrap().should_issue(now_ms)
+    }
+
+    /// 发出当前导航步动作。
+    pub fn issue_current(&self, now_ms: u64) -> FarmTick {
+        let mut fsm = self.inner.lock().unwrap();
+        let d = fsm.issue_current(now_ms);
+        tick_of(&fsm, d)
+    }
+
+    pub fn phase(&self) -> String {
+        self.inner.lock().unwrap().phase_name().to_string()
+    }
+
+    pub fn rounds_done(&self) -> u32 {
+        self.inner.lock().unwrap().rounds_done()
+    }
+
+    pub fn sanity_estimate(&self) -> i64 {
+        self.inner.lock().unwrap().sanity_estimate().unwrap_or(-1)
+    }
+
+    /// OCR 校准入口（入场读一次理智即可）。
+    pub fn calibrate_sanity(&self, value: u32) {
+        self.inner.lock().unwrap().calibrate_sanity(value);
+    }
+}
+
+fn tick_of(fsm: &FarmFSM, d: Decision) -> FarmTick {
+    FarmTick {
+        action: d.action,
+        note: d.note,
+        phase: fsm.phase_name().to_string(),
+        rounds_done: fsm.rounds_done(),
+        sanity: fsm.sanity_estimate().unwrap_or(-1),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,5 +591,49 @@ mod tests {
         }
         assert_eq!(f.phase, Phase::Done);
         assert_eq!(f.rounds_done(), 2);
+    }
+}
+
+#[cfg(test)]
+mod ffi_tests {
+    use super::*;
+
+    /// FFI 门面：Kotlin 视角的完整一轮 tick 序列（不发 &mut self）。
+    #[test]
+    fn farm_engine_drives_full_round_through_ffi_surface() {
+        let engine = FarmEngine::new(
+            FarmConfig { max_rounds: 1, initial_sanity: Some(30), ..Default::default() },
+            0,
+        );
+        engine.calibrate_sanity(30);
+        assert_eq!(engine.sanity_estimate(), 30);
+        assert_eq!(engine.phase(), "nav");
+
+        let mut now = 0u64;
+        for i in 0..NAV_1_7.len() {
+            let expect = NAV_1_7[i].expect.to_string();
+            now += 5_000;
+            engine.on_obs(None, true, now);
+            now += 1_000;
+            assert!(engine.should_issue(now), "step {i} 应可发出");
+            let t = engine.issue_current(now);
+            assert_eq!(t.phase, "nav");
+            now += NAV_1_7[i].settle_ms;
+            engine.on_obs(Some(expect), true, now);
+        }
+        // 战斗 → 结算 → 回地图
+        now += 5_000;
+        let t = engine.on_obs(Some("battle".into()), true, now);
+        assert_eq!(t.phase, "battle");
+        assert_eq!(t.sanity, 24);
+        now += 120_000;
+        let t = engine.on_obs(Some("settlement".into()), true, now);
+        assert_eq!(t.phase, "settle");
+        assert!(matches!(t.action, Action::Tap { .. }));
+        now += 4_000;
+        let t = engine.on_obs(Some("ep01_map".into()), true, now);
+        assert_eq!(t.rounds_done, 1);
+        assert_eq!(t.phase, "done");
+        assert_eq!(engine.rounds_done(), 1);
     }
 }

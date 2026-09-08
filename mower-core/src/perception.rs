@@ -227,6 +227,129 @@ impl ScreenMatcher {
     }
 }
 
+// ---------- UniFFI 门面：屏幕身份分类器 ----------
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct ScreenHit {
+    pub screen: String,
+    pub score: f32,
+}
+
+#[derive(uniffi::Error, Debug)]
+pub enum ClassifierError {
+    BadDb(String),
+    BadFrame(String),
+}
+
+impl std::fmt::Display for ClassifierError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ClassifierError::BadDb(m) => write!(f, "指纹库解析失败: {m}"),
+            ClassifierError::BadFrame(m) => write!(f, "帧数据非法: {m}"),
+        }
+    }
+}
+
+/// T1 屏幕分类器（导出给 Kotlin）。帧字节 → 屏幕身份，计算全部留在 Rust。
+#[derive(uniffi::Object)]
+pub struct ScreenClassifier {
+    matcher: AnchorMatcher,
+}
+
+#[uniffi::export]
+impl ScreenClassifier {
+    /// 从指纹库文本加载（格式同 replay 工具 `build` 产出）。
+    #[uniffi::constructor]
+    pub fn from_db_text(text: String) -> Result<Self, ClassifierError> {
+        let (anchors, entries) = parse_db_text(&text).map_err(ClassifierError::BadDb)?;
+        if anchors.is_empty() || entries.is_empty() {
+            return Err(ClassifierError::BadDb("库为空".into()));
+        }
+        Ok(ScreenClassifier {
+            matcher: AnchorMatcher { anchors, entries, hit_threshold: 0.85 },
+        })
+    }
+
+    /// RGBA_8888 帧 → 屏幕身份；未命中返回 None（调用方按未知屏处理）。
+    pub fn identify(
+        &self,
+        frame: Vec<u8>,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<ScreenHit>, ClassifierError> {
+        let expected = width as usize * height as usize * 4;
+        if frame.len() != expected {
+            return Err(ClassifierError::BadFrame(format!(
+                "期望 {expected} 字节，实得 {}",
+                frame.len()
+            )));
+        }
+        let luma = rgba_to_luma(&frame);
+        let sig = anchor_signature(&luma, width as usize, height as usize, &self.matcher.anchors);
+        Ok(self
+            .matcher
+            .identify(&sig)
+            .map(|(screen, score)| ScreenHit { screen: screen.to_string(), score }))
+    }
+
+    pub fn screen_count(&self) -> u32 {
+        self.matcher.entries.len() as u32
+    }
+}
+
+/// RGBA_8888 → luma（与 lib.rs 帧处理同系数）。
+pub fn rgba_to_luma(frame: &[u8]) -> Vec<u8> {
+    frame
+        .chunks_exact(4)
+        .map(|px| ((px[0] as u32 * 299 + px[1] as u32 * 587 + px[2] as u32 * 114) / 1000) as u8)
+        .collect()
+}
+
+/// 解析指纹库文本 → (锚区, 条目)。
+pub fn parse_db_text(text: &str) -> Result<(Vec<Anchor>, Vec<AnchorEntry>), String> {
+    let mut anchors: Option<Vec<Anchor>> = None;
+    let mut by_screen: std::collections::HashMap<String, Vec<Vec<u64>>> =
+        std::collections::HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("# anchors=") {
+            let mut v = Vec::new();
+            for part in rest.split(';').filter(|p| !p.trim().is_empty()) {
+                let nums: Vec<f32> = part
+                    .split(',')
+                    .map(|x| x.trim().parse::<f32>().map_err(|e| format!("锚区数值: {e}")))
+                    .collect::<Result<_, _>>()?;
+                if nums.len() != 4 {
+                    return Err("锚区需要 4 个数值".into());
+                }
+                v.push(Anchor { x: nums[0], y: nums[1], w: nums[2], h: nums[3], weight: 1.0 });
+            }
+            anchors = Some(v);
+            continue;
+        }
+        let (hex, screen) = line.split_once(' ').ok_or("条目缺少屏幕名")?;
+        if hex.len() % 16 != 0 {
+            return Err(format!("签名长度非法: {}", hex.len()));
+        }
+        let sig: Vec<u64> = (0..hex.len() / 16)
+            .map(|i| {
+                u64::from_str_radix(&hex[i * 16..(i + 1) * 16], 16)
+                    .map_err(|e| format!("签名 hex: {e}"))
+            })
+            .collect::<Result<_, _>>()?;
+        by_screen.entry(screen.to_string()).or_default().push(sig);
+    }
+    let anchors = anchors.ok_or("缺少 # anchors= 头")?;
+    let entries = by_screen
+        .into_iter()
+        .map(|(screen, variants)| AnchorEntry { screen, variants })
+        .collect();
+    Ok((anchors, entries))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,5 +490,69 @@ mod anchor_tests {
         };
         let unrelated = make(256, 256, |x, y| if y < 128 { 240 } else { 30 });
         assert!(matcher.identify(&anchor_signature(&unrelated, 256, 256, &a)).is_none());
+    }
+}
+
+#[cfg(test)]
+mod classifier_tests {
+    use super::*;
+
+    fn synthetic_db() -> String {
+        // 两张合成"屏幕"：左白右黑 / 上白下黑
+        let a = make_img(256, 256, |x, _| if x < 128 { 240 } else { 20 });
+        let b = make_img(256, 256, |_, y| if y < 128 { 240 } else { 20 });
+        let anchors = [Anchor { x: 0.0, y: 0.0, w: 1.0, h: 1.0, weight: 1.0 }];
+        let sa = anchor_signature(&a, 256, 256, &anchors);
+        let sb = anchor_signature(&b, 256, 256, &anchors);
+        format!(
+            "# anchors=0.0,0.0,1.0,1.0\n{} home\n{} base\n",
+            sa.iter().map(|h| format!("{h:016x}")).collect::<String>(),
+            sb.iter().map(|h| format!("{h:016x}")).collect::<String>(),
+        )
+    }
+
+    fn make_img(w: usize, h: usize, f: impl Fn(usize, usize) -> u8) -> Vec<u8> {
+        let mut out = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                out.push(f(x, y));
+            }
+        }
+        out
+    }
+
+    fn rgba_of(luma: &[u8]) -> Vec<u8> {
+        luma.iter().flat_map(|&v| [v, v, v, 255]).collect()
+    }
+
+    #[test]
+    fn classifier_loads_db_and_identifies() {
+        let clf = ScreenClassifier::from_db_text(synthetic_db()).unwrap();
+        assert_eq!(clf.screen_count(), 2);
+        let home = make_img(256, 256, |x, _| if x < 128 { 240 } else { 20 });
+        let hit = clf.identify(rgba_of(&home), 256, 256).unwrap().unwrap();
+        assert_eq!(hit.screen, "home");
+        assert!(hit.score >= 0.85);
+    }
+
+    #[test]
+    fn classifier_rejects_bad_frame_and_bad_db() {
+        let clf = ScreenClassifier::from_db_text(synthetic_db()).unwrap();
+        assert!(matches!(
+            clf.identify(vec![0; 10], 256, 256),
+            Err(ClassifierError::BadFrame(_))
+        ));
+        assert!(matches!(
+            ScreenClassifier::from_db_text("garbage".into()),
+            Err(ClassifierError::BadDb(_))
+        ));
+    }
+
+    #[test]
+    fn classifier_returns_none_for_unrelated_screen() {
+        let clf = ScreenClassifier::from_db_text(synthetic_db()).unwrap();
+        // 噪点画面 → 未命中
+        let noise = make_img(256, 256, |x, y| ((x * 31 + y * 17) % 2 * 255) as u8);
+        assert!(clf.identify(rgba_of(&noise), 256, 256).unwrap().is_none());
     }
 }
