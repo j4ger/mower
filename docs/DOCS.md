@@ -26,3 +26,8 @@ docs/
 ## ADR 索引
 
 - [ADR-0001](adr/0001-ocr-engine-pp-ocrv6.md) OCR 引擎选型：PP-OCRv4/v5 → v6（2026-09）
+- [ADR-0002](adr/0002-fsm-state-driven-nav.md) 任务状态机：状态驱动导航图 + 守卫条件（2026-09）
+
+## 其他文档
+
+- [real-device-debug-2026-09-09](real-device-debug-2026-09-09.md) M3 真机联调记录（7 个缺陷与修复）
