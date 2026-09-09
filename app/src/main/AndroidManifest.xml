@@ -5,6 +5,15 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- Android 11+ 包可见性：不声明则 getPackageInfo/启动 intent 均查不到游戏（plan §3.1） -->
+    <queries>
+        <package android:name="com.hypergryph.arknights" />
+        <package android:name="com.hypergryph.arknights.bilibili" />
+        <package android:name="com.YoStarEN.Arknights" />
+        <package android:name="com.YoStarJP.Arknights" />
+        <package android:name="com.hypergryph.arknights.korean" />
+    </queries>
+
     <application
         android:allowBackup="false"
         android:icon="@android:drawable/sym_def_app_icon"
@@ -25,6 +34,14 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="dev.j4ger.mower.TAP" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".input.ControlReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="dev.j4ger.mower.CTRL" />
             </intent-filter>
         </receiver>
 

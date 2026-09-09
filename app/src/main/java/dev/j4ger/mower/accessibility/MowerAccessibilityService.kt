@@ -45,7 +45,13 @@ class MowerAccessibilityService : AccessibilityService() {
         Log.i(TAG, "accessibility service connected")
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    /** 跟踪前台包名（游戏拉起后等待前台可见；plan §3.1）。 */
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val pkg = event?.packageName?.toString() ?: return
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            currentPackage = pkg
+        }
+    }
 
     override fun onInterrupt() {}
 
@@ -76,6 +82,18 @@ class MowerAccessibilityService : AccessibilityService() {
     }
 
     /** 系统返回键（脱轨恢复/弹窗关闭，plan §7.4 通用守则）。 */
+    /** 诊断用：在注入线程上探一次返回键，报告真实可用性。 */
+    fun probeBack(): Boolean {
+        var result = false
+        val latch = java.util.concurrent.CountDownLatch(1)
+        injectHandler.post {
+            result = runCatching { performGlobalAction(GLOBAL_ACTION_BACK) }.getOrDefault(false)
+            latch.countDown()
+        }
+        latch.await(2, java.util.concurrent.TimeUnit.SECONDS)
+        return result
+    }
+
     fun globalBack() {
         injectHandler.post {
             val ok = performGlobalAction(GLOBAL_ACTION_BACK)
@@ -239,6 +257,11 @@ class MowerAccessibilityService : AccessibilityService() {
 
         @Volatile
         var instance: MowerAccessibilityService? = null
+            private set
+
+        /** 最近一次窗口状态变化的前台包名（供 GameLauncher 等待游戏就绪）。 */
+        @Volatile
+        var currentPackage: String? = null
             private set
     }
 }

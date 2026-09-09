@@ -54,6 +54,9 @@ class CaptureService : Service() {
     private var framesProcessed = 0L
     private var screenOff = false
     private var autoResumeRunnable: Runnable? = null
+    /** 授权结果暂存（拉起游戏后异步建流时使用；MediaProjection 授权有时效）。 */
+    private var pendingResultCode = Int.MIN_VALUE
+    private var pendingResultData: Intent? = null
     /** 当前节流间隔（plan §3.5 三档：HIGH/LOW/PAUSED 中的前两档动态切换）。 */
     @Volatile
     private var frameIntervalMs = FRAME_INTERVAL_LOW_MS
@@ -93,12 +96,56 @@ class CaptureService : Service() {
         }
     }
 
+    private var a11yWasDown = false
+
+    /**
+     * 无障碍断连看门狗（plan §12）。
+     *
+     * App 无法自行恢复（WRITE_SECURE_SETTINGS 是系统权限），恢复由宿主侧
+     * adb 循环负责（调试期）；此处只做「断 → 暂停动作」「恢复 → 自动续跑」。
+     */
+    private val a11yWatchdog = object : Runnable {
+        override fun run() {
+            val connected = MowerAccessibilityService.instance != null
+            if (!connected && RuntimeBus.state.value.capturing) {
+                if (!a11yWasDown) {
+                    a11yWasDown = true
+                    Log.e(TAG, "a11y 断连 → 暂停动作（等待恢复）")
+                    RuntimeBus.update { it.copy(message = "无障碍服务被系统关闭——恢复中…") }
+                    farm?.pause()
+                }
+            } else if (connected && a11yWasDown) {
+                a11yWasDown = false
+                Log.i(TAG, "a11y 已恢复 → 续跑")
+                RuntimeBus.update { it.copy(message = "无障碍已恢复，继续除草") }
+                farm?.resume()
+                MowerAccessibilityService.instance?.setBorder(RuntimeBus.state.value.border)
+            }
+            captureHandler.postDelayed(this, 2_000)
+        }
+    }
+
+    /** 屏幕旋转/尺寸变化 → 热切换捕获表面（事件驱动，不做时间猜测）。 */
+    private val displayListener = object : android.hardware.display.DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {}
+
+        override fun onDisplayRemoved(displayId: Int) {}
+
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId != android.view.Display.DEFAULT_DISPLAY) return
+            captureHandler.post { adaptToDisplay() }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         projectionManager = getSystemService(MediaProjectionManager::class.java)
         powerManager = getSystemService(PowerManager::class.java)
+        getSystemService(android.hardware.display.DisplayManager::class.java)
+            .registerDisplayListener(displayListener, captureHandler)
         createNotificationChannel()
         activeService = this
+        captureHandler.postDelayed(a11yWatchdog, 3_000)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -120,7 +167,22 @@ class CaptureService : Service() {
 
         RuntimeBus.update { it.copy(capturing = true, message = "捕获启动中") }
         try {
-            startCapture(resultCode, resultData)
+            // 立即建流（授权数据有时效，不能等）；方向自适应交给事件回调：
+            // DisplayListener 捕获旋转、onCapturedContentResize 捕获内容尺寸变化。
+            startCaptureSafely(resultCode, resultData)
+
+            // 建流后拉起游戏：此时服务已在前台，不受后台启动限制。
+            val gamePkg = intent?.getStringExtra(EXTRA_GAME_PACKAGE)
+            if (gamePkg != null && farm != null) {
+                RuntimeBus.update { it.copy(message = "正在启动游戏…") }
+                val ok = dev.j4ger.mower.GameLauncher.launch(this, gamePkg)
+                Log.i(TAG, "launch game $gamePkg → $ok")
+                if (!ok) {
+                    RuntimeBus.update { it.copy(message = "无法启动游戏，请手动打开") }
+                }
+                // 就绪判定交给 FSM：它每帧跑 T1，识别出已知屏即开始导航
+                // （比查包名可靠——包名在前台但画面还在 loading 时会误判）。
+            }
         } catch (e: Exception) {
             Log.e(TAG, "capture setup failed", e)
             RuntimeBus.update { it.copy(capturing = false, message = "捕获启动失败：${e.message}") }
@@ -132,6 +194,10 @@ class CaptureService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        runCatching {
+            getSystemService(android.hardware.display.DisplayManager::class.java)
+                .unregisterDisplayListener(displayListener)
+        }
         captureHandler.removeCallbacksAndMessages(null)
         runCatching { imageReader?.close() }
         runCatching { virtualDisplay?.release() }
@@ -203,12 +269,71 @@ class CaptureService : Service() {
         }.onFailure { Log.w(TAG, "notification update failed: ${it.message}") }
     }
 
+    /** 统一异常兜底：回调路径抛异常时不会静默丢失。 */
+    private fun startCaptureSafely(resultCode: Int, resultData: Intent?) {
+        if (resultData == null) {
+            Log.e(TAG, "startCaptureSafely: resultData 为空，无法建流")
+            RuntimeBus.update { it.copy(message = "授权数据丢失，请重试") }
+            stopSelf()
+            return
+        }
+        try {
+            startCapture(resultCode, resultData)
+        } catch (e: Exception) {
+            Log.e(TAG, "startCapture failed", e)
+            RuntimeBus.update { it.copy(capturing = false, message = "捕获启动失败：${e.message}") }
+            stopSelf()
+        }
+    }
+
+    /** 读取显示器当前尺寸（含旋转），返回 (宽, 高, 旋转角)。 */
+    private fun currentDisplaySize(): Triple<Int, Int, Int> {
+        val dm = getSystemService(android.hardware.display.DisplayManager::class.java)
+        val display = dm.getDisplay(android.view.Display.DEFAULT_DISPLAY)
+        val metrics = android.util.DisplayMetrics()
+        @Suppress("DEPRECATION")
+        display?.getRealMetrics(metrics)
+        val rot = display?.rotation ?: android.view.Surface.ROTATION_0
+        val landscape = rot == android.view.Surface.ROTATION_90 ||
+            rot == android.view.Surface.ROTATION_270
+        val longSide = maxOf(metrics.widthPixels, metrics.heightPixels)
+        val shortSide = minOf(metrics.widthPixels, metrics.heightPixels)
+        val w = if (landscape) longSide else shortSide
+        val h = if (landscape) shortSide else longSide
+        return Triple(w, h, rot)
+    }
+
+    /**
+     * 方向自适应（plan §3.4「virtualDisplay.resize() 热切换」）。
+     * 由 DisplayListener 驱动，不做时间猜测。尺寸未变则跳过。
+     */
+    private fun adaptToDisplay() {
+        if (virtualDisplay == null || imageReader == null) return
+        val (w, h, rot) = currentDisplaySize()
+        if (w == displayWidth && h == displayHeight) return
+        displayWidth = w
+        displayHeight = h
+        frameWidth = w / 2
+        frameHeight = h / 2
+        Log.i(TAG, "display changed rot=$rot → resize ${frameWidth}×${frameHeight}")
+        runCatching {
+            // 重建 reader 尺寸并热挂载（不 release VirtualDisplay，遵守 plan 铁律）
+            imageReader?.close()
+            val reader = android.media.ImageReader.newInstance(
+                frameWidth, frameHeight, android.graphics.PixelFormat.RGBA_8888, MAX_IMAGES,
+            )
+            imageReader = reader
+            virtualDisplay?.resize(frameWidth, frameHeight, resources.displayMetrics.densityDpi)
+            virtualDisplay?.surface = reader.surface
+        }.onFailure { Log.e(TAG, "adaptToDisplay failed: ${it.message}") }
+    }
+
     private fun startCapture(resultCode: Int, resultData: Intent) {
-        val wm = getSystemService(android.view.WindowManager::class.java)
-        val bounds = wm.maximumWindowMetrics.bounds
-        displayWidth = bounds.width()
-        displayHeight = bounds.height()
-        // 同比例整数倍缩降（plan §3.4）：1220×2656 → 610×1328，内存/带宽约降 75%
+        val (w, h, rot) = currentDisplaySize()
+        displayWidth = w
+        displayHeight = h
+        Log.i(TAG, "display: ${displayWidth}×${displayHeight} rot=$rot")
+        // 同比例整数倍缩降（plan §3.4）
         frameWidth = displayWidth / 2
         frameHeight = displayHeight / 2
 
@@ -220,6 +345,12 @@ class CaptureService : Service() {
                 override fun onStop() {
                     Log.i(TAG, "projection stopped by system/user")
                     stopSelf()
+                }
+
+                /** API 34+：捕获内容尺寸变化（单应用捕获/旋转）→ 热切换。 */
+                override fun onCapturedContentResize(width: Int, height: Int) {
+                    Log.i(TAG, "onCapturedContentResize $width×$height")
+                    captureHandler.post { adaptToDisplay() }
                 }
             },
             captureHandler,
@@ -400,21 +531,65 @@ class CaptureService : Service() {
         Log.i(TAG, "frame rate → ${fps}fps (interval=${target}ms, mode=$mode)")
     }
 
-    /** 农场 Action 执行：帧坐标 → 屏幕坐标换算后交由无障碍注入。 */
+    /**
+     * 非阻塞等待游戏前台：每 500ms 检查一次，就绪后回调 [onReady]。
+     * 检测走「无障碍前台包名 + ActivityManager 双信号」，任一命中即就绪
+     * （单纯依赖无障碍事件可能收不到，真机实测漏触发）。
+     */
+    private fun pollGameReady(gamePkg: String, deadline: Long, onReady: () -> Unit) {
+        var started = false
+        val check = object : Runnable {
+            override fun run() {
+                if (started) return
+                val byA11y = dev.j4ger.mower.GameLauncher.isForeground(gamePkg)
+                val byAm = isForegroundViaAm(gamePkg)
+                if (byA11y || byAm) {
+                    started = true
+                    Log.i(TAG, "game foreground ready (a11y=$byA11y am=$byAm)")
+                    RuntimeBus.update { it.copy(message = "游戏已就绪，开始除草") }
+                    captureHandler.postDelayed({
+                        try {
+                            startCaptureSafely(pendingResultCode, pendingResultData)
+                        } catch (e: Exception) {
+                            Log.e(TAG, "startCapture after launch failed", e)
+                            RuntimeBus.update { it.copy(message = "捕获启动失败：${e.message}") }
+                            stopSelf()
+                        }
+                    }, ORIENTATION_SETTLE_MS)
+                    return
+                }
+                if (System.currentTimeMillis() >= deadline) {
+                    started = true
+                    Log.w(TAG, "game not foreground within timeout, continue anyway")
+                    RuntimeBus.update { it.copy(message = "游戏未就绪，仍继续尝试") }
+                    startCaptureSafely(pendingResultCode, pendingResultData)
+                    return
+                }
+                captureHandler.postDelayed(this, 500)
+            }
+        }
+        captureHandler.postDelayed(check, 500)
+    }
+
+    /** ActivityManager 兜底判断（无障碍事件可能漏）。 */
+    private fun isForegroundViaAm(pkg: String): Boolean {
+        val am = getSystemService(android.app.ActivityManager::class.java) ?: return false
+        @Suppress("DEPRECATION")
+        val tasks = am.getRunningTasks(1)
+        return tasks.firstOrNull()?.topActivity?.packageName == pkg
+    }
+
+    /**
+     * 农场 Action 执行。注意：NAV_1_7 里的坐标来自真机实测的**屏幕坐标**
+     * （docs/battleflow-1-7.md），与回环模式输出的帧坐标不同，此处不做缩放换算。
+     */
     private fun dispatchFarmAction(action: Action) {
         when (action) {
-            is Action.Tap -> {
-                val sx = (action.x.toLong() * displayWidth / frameWidth).toInt()
-                val sy = (action.y.toLong() * displayHeight / frameHeight).toInt()
-                dispatchTap(sx, sy)
-            }
-            is Action.Swipe -> {
-                val x0 = (action.x0.toLong() * displayWidth / frameWidth).toInt()
-                val y0 = (action.y0.toLong() * displayHeight / frameHeight).toInt()
-                val x1 = (action.x1.toLong() * displayWidth / frameWidth).toInt()
-                val y1 = (action.y1.toLong() * displayHeight / frameHeight).toInt()
-                MowerAccessibilityService.instance?.swipe(x0, y0, x1, y1, action.ms)
-            }
+            is Action.Tap -> dispatchTap(action.x.toInt(), action.y.toInt())
+            is Action.Swipe -> MowerAccessibilityService.instance?.swipe(
+                action.x0.toInt(), action.y0.toInt(),
+                action.x1.toInt(), action.y1.toInt(), action.ms,
+            )
             Action.Back -> MowerAccessibilityService.instance?.globalBack()
             else -> Unit
         }
@@ -423,7 +598,12 @@ class CaptureService : Service() {
     private fun dispatchTap(x: Int, y: Int) {
         val service = dev.j4ger.mower.accessibility.MowerAccessibilityService.instance
         if (service == null) {
-            Log.w(TAG, "tap($x,$y) dropped: accessibility service not connected")
+            // 无障碍不可用 = 无法执行任何动作，立即停机（plan §12 失败即 FAIL_SAFE）
+            Log.w(TAG, "tap($x,$y) dropped: accessibility 不可用 → 停机")
+            RuntimeBus.update {
+                it.copy(message = "无障碍服务不可用，已停止——请在设置中重新启用")
+            }
+            farm?.pause()
             return
         }
         service.tap(x, y)
@@ -492,6 +672,7 @@ class CaptureService : Service() {
         // LOW 模式 ~4fps（plan §3.5）；战斗监视 HIGH / 挂机 PAUSED 后续按状态机转移下发
         private const val FRAME_INTERVAL_LOW_MS = 250L   // ~4fps：导航/交互
         private const val FRAME_INTERVAL_IDLE_MS = 1000L // ~1fps：战斗等待/收工
+        private const val ORIENTATION_SETTLE_MS = 1500L  // 等待游戏完成横屏切换
         private const val AUTO_RESUME_MS = 10 * 60 * 1000L
         // 农场模式参数（1-7 关卡）
         private const val FARM_SANITY_COST = 6u
@@ -499,12 +680,19 @@ class CaptureService : Service() {
         private const val FARM_BATTLE_TIMEOUT_MS = 240_000uL
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
+        const val EXTRA_GAME_PACKAGE = "game_package"
         const val ACTION_STOP = "dev.j4ger.mower.capture.STOP"
 
-        fun start(activity: android.app.Activity, resultCode: Int, resultData: Intent) {
+        fun start(
+            activity: android.app.Activity,
+            resultCode: Int,
+            resultData: Intent,
+            gamePackage: String? = null,
+        ) {
             val intent = Intent(activity, CaptureService::class.java)
                 .putExtra(EXTRA_RESULT_CODE, resultCode)
                 .putExtra(EXTRA_RESULT_DATA, resultData)
+            if (gamePackage != null) intent.putExtra(EXTRA_GAME_PACKAGE, gamePackage)
             ContextCompat.startForegroundService(activity, intent)
         }
 

@@ -17,9 +17,18 @@ trap 'rm -rf "$TMP"' EXIT
 
 # 映射表：素材文件名前缀 → FSM 状态名
 # 只收录能稳定对应 FSM 期望屏的素材；未知/过渡态不入库（宁缺勿错）
+# 注意：tour_bf_home_final / tour_bf_home_check 曾误标为 home，
+# 实为导航浮层/中间态（2026-09-09 用 pHash 离群检测发现），故不收录。
+# 真主页样本：tour_back_home*（8 张，彼此距离 ≤6/64）
 declare -A MAP=(
-  [tour_bf_home_final]=home
-  [tour_bf_home_check]=home
+  [tour_back_home]=home
+  [tour_back_home2]=home
+  [tour_back_home3]=home
+  [tour_back_home4]=home
+  [tour_back_home5]=home
+  [tour_back_home6]=home
+  [tour_back_home7]=home
+  [diag_home]=home
   [tour_bf_terminal]=terminal
   [tour_bf_maintheme]=maintheme
   [tour_bf_maintheme_check]=maintheme

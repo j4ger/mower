@@ -68,11 +68,8 @@ class FarmDriver(
             null
         }
 
-        // FSM 推进：先喂观测，再按需补发导航动作（脱轨重发）
-        var tick = engine.onObs(screen, changed = true, nowMs = now)
-        if (tick.phase == "nav" && engine.shouldIssue(now)) {
-            tick = engine.issueCurrent(now)
-        }
+        // 边表驱动：喂观测即出动作（认屏即推，无需单独"发步"）
+        val tick = engine.onObs(screen, changed = true, nowMs = now)
         handle(tick)
         return screen
     }

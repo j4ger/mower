@@ -30,8 +30,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.lifecycleScope
 import dev.j4ger.mower.capture.CaptureService
 import dev.j4ger.mower.core.MowerCore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
@@ -42,7 +46,8 @@ class MainActivity : ComponentActivity() {
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             val data = result.data
             if (result.resultCode == RESULT_OK && data != null) {
-                CaptureService.start(this, result.resultCode, data)
+                val client = pendingClient
+                CaptureService.start(this, result.resultCode, data, client?.packageName)
             } else {
                 RuntimeBus.update { it.copy(message = "屏幕捕获授权被拒绝") }
             }
@@ -65,12 +70,44 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * 开始除草：先探测客户端，再请求捕获授权，最后才拉起游戏。
+     *
+     * 顺序很关键（Android 10+ 后台启动 Activity 受限）：授权弹窗必须在除草机
+     * 仍处前台时弹出；授权成功后由 CaptureService 负责拉起游戏并等它就绪。
+     */
+    fun startFarming() {
+        val clients = GameLauncher.installed(this)
+        when {
+            clients.isEmpty() -> {
+                RuntimeBus.update { it.copy(message = "未检测到明日方舟（官服/B服），请先安装") }
+            }
+            clients.size == 1 -> selectClient(clients.first())
+            else -> RuntimeBus.update { it.copy(clientChoices = clients) }
+        }
+    }
+
+    /** 选定客户端：记录目标包名 → 请求授权（仍在前台）→ 授权后服务接管。 */
+    fun selectClient(client: GameLauncher.Client) {
+        pendingClient = client
+        RuntimeBus.update {
+            it.copy(clientChoices = emptyList(), message = "将启动${client.label}，请授权屏幕捕获")
+        }
+        startProjectionFlow()
+    }
+
     /** 发起屏幕捕获授权弹窗（MediaProjection consent）。 */
     fun startProjectionFlow() {
         val intent = getSystemService(
             android.media.projection.MediaProjectionManager::class.java,
         )?.createScreenCaptureIntent() ?: return
         requestProjection.launch(intent)
+    }
+
+    companion object {
+        /** 待拉起的客户端（授权回调时传给服务）。 */
+        @Volatile
+        var pendingClient: GameLauncher.Client? = null
     }
 }
 
@@ -139,12 +176,25 @@ private fun ControlPanel() {
             }
         }
 
+        // 多客户端选择（官服/B服同时安装时）
+        if (state.clientChoices.isNotEmpty()) {
+            Text("检测到多个明日方舟客户端，请选择：", fontSize = 13.sp)
+            state.clientChoices.forEach { client ->
+                Button(onClick = { activity?.selectClient(client) }) {
+                    Text("启动${client.label}")
+                }
+            }
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
         ) {
             Button(
-                onClick = { activity?.startProjectionFlow() },
+                onClick = {
+                    if (state.farmMode) activity?.startFarming()
+                    else activity?.startProjectionFlow()
+                },
                 enabled = !state.capturing,
             ) {
                 Text(if (state.capturing) "除草中…" else "开始除草")
