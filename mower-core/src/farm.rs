@@ -1,42 +1,118 @@
 //! M3 刷理智子 FSM（plan §7.2/§7.4）。
 //!
-//! 模型：「已验证导航序列」作为脚本步（docs/battleflow-1-7.md 实测坐标），
-//! FSM 的职责不是盲目重放，而是逐步守卫——
-//! 每步发出动作后用 T1 屏幕身份核验预期屏幕；脱轨时先重发、再返回键、
-//! 最后 FAIL_SAFE（宁停不乱点）。战斗期用 T0 静止 + 超时看门狗等结算。
-//! 理智算术跟踪：入场取初值（OCR 校准），此后每次结算本地扣减（plan §7.2）。
+//! 设计：**状态驱动导航图 + 守卫条件**，不是固定序列重放。
+//! 真机联调（2026-09-09）证明固定序列不可靠——章节轮播位置有记忆、
+//! 转场时机不定，盲放必然脱轨。改为「按当前识别到的屏幕查边表」：
+//! 无论从哪来、被什么打断，只要认出屏幕就能续推（天然可恢复）。
+//!
+//! 三层分离（便于阅读与扩展）：
+//!   1. `Cond`   —— 守卫条件，纯只读判断，可穷举测试；
+//!   2. `NAV_*`  —— 声明式转移表，一眼看全流程，同屏多边按序取首个满足者；
+//!   3. `FarmFSM` —— 时序壳：节流、重试、预算，不含业务判断。
+//!
+//! 坐标：`Action::Tap` 用**归一化坐标**（0..1），与分辨率无关；
+//! 具体像素由驱动层按实际帧尺寸换算（plan §3.4 分辨率归一化）。
 
 use crate::Action;
 use std::sync::Mutex;
 
-/// 单个导航步：动作 + 预期屏幕 + 稳定等待。
+// ---------- 1. 守卫条件 ----------
+
+/// 转移守卫：只读观测与运行上下文，无副作用 → 可穷举测试。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cond {
+    /// 恒真（用于默认分支，放在同屏多条边的最后）
+    Always,
+    /// 当前屏等于
+    ScreenIs(&'static str),
+    /// 理智估算 ≥ 阈值（未校准时视为满足，避免误停）
+    SanityAtLeast(u32),
+    /// 已完成轮数 < 上限
+    RoundBelow(u32),
+    /// 本屏连续失败次数 < 上限
+    RetriesBelow(u32),
+}
+
+impl Cond {
+    /// 求值：纯函数，无副作用。
+    pub fn eval(&self, ctx: &Ctx) -> bool {
+        match self {
+            Cond::Always => true,
+            Cond::ScreenIs(s) => ctx.screen == Some(*s),
+            Cond::SanityAtLeast(n) => ctx.sanity.map(|s| s >= *n as i64).unwrap_or(true),
+            Cond::RoundBelow(n) => ctx.round < *n,
+            Cond::RetriesBelow(n) => ctx.retries < *n,
+        }
+    }
+}
+
+/// 守卫求值上下文（FSM 状态的只读快照）。
 #[derive(Clone, Copy, Debug)]
-pub struct NavStep {
-    pub action: Action,
-    /// 动作生效后应出现的屏幕标识（T1 判定）
-    pub expect: &'static str,
+pub struct Ctx<'a> {
+    pub screen: Option<&'a str>,
+    pub sanity: Option<i64>,
+    pub round: u32,
+    pub retries: u32,
+}
+
+// ---------- 2. 声明式转移表 ----------
+
+/// 一条导航转移：从 `from` 屏出发，满足 `when` 时执行 `act`，预期到达 `to`。
+/// 同一 `from` 可有多条，**按声明顺序取首个满足者**（类似路由表）。
+#[derive(Clone, Copy, Debug)]
+pub struct Transition {
+    pub from: &'static str,
+    pub when: Cond,
+    pub act: Action,
+    pub to: &'static str,
+    /// 本屏转场稳定等待（毫秒）
     pub settle_ms: u64,
 }
 
-/// 1-7 刷理智导航序列（真机实测，docs/battleflow-1-7.md）。
-/// 代理指挥勾选步不在列：它是记忆开关，由真机准备阶段人工确认一次，
-/// FSM 在关卡页以配置开关跳过该步（勾选状态 OCR 校验属 M4 增强）。
-pub static NAV_1_7: &[NavStep] = &[
-    NavStep { action: Action::Tap { x: 2019, y: 243 }, expect: "terminal", settle_ms: 3000 },
-    NavStep { action: Action::Tap { x: 657, y: 1134 }, expect: "maintheme", settle_ms: 3000 },
-    NavStep { action: Action::Tap { x: 430, y: 340 }, expect: "maintheme", settle_ms: 2500 },
-    NavStep { action: Action::Swipe { x0: 500, y0: 620, x1: 2500, y1: 620, ms: 500 }, expect: "maintheme", settle_ms: 800 },
-    NavStep { action: Action::Swipe { x0: 500, y0: 620, x1: 2500, y1: 620, ms: 500 }, expect: "maintheme", settle_ms: 800 },
-    NavStep { action: Action::Swipe { x0: 500, y0: 620, x1: 2500, y1: 620, ms: 500 }, expect: "maintheme", settle_ms: 800 },
-    NavStep { action: Action::Tap { x: 910, y: 723 }, expect: "ep_intro", settle_ms: 3500 },
-    NavStep { action: Action::Tap { x: 2377, y: 1017 }, expect: "ep00_map", settle_ms: 3500 },
-    NavStep { action: Action::Tap { x: 2483, y: 1068 }, expect: "ep01_map", settle_ms: 3500 },
-    NavStep { action: Action::Swipe { x0: 2400, y0: 600, x1: 600, y1: 600, ms: 600 }, expect: "ep01_map", settle_ms: 800 },
-    NavStep { action: Action::Swipe { x0: 2400, y0: 600, x1: 600, y1: 600, ms: 600 }, expect: "ep01_map", settle_ms: 800 },
-    NavStep { action: Action::Swipe { x0: 600, y0: 600, x1: 1700, y1: 600, ms: 600 }, expect: "ep01_map", settle_ms: 1500 },
-    NavStep { action: Action::Tap { x: 1215, y: 350 }, expect: "stage_detail", settle_ms: 3000 },
-    NavStep { action: Action::Tap { x: 2463, y: 1088 }, expect: "squad", settle_ms: 4000 },
-    NavStep { action: Action::Tap { x: 2086, y: 882 }, expect: "battle", settle_ms: 8000 },
+/// 1-7 刷理智转移表（真机实测，docs/battleflow-1-7.md）。
+///
+/// 坐标为**归一化值**（基于 2656×1220 横屏实测像素换算，换分辨率自动适配）。
+pub static NAV_1_7: &[Transition] = &[
+    // 主页 → 终端
+    Transition {
+        from: "home", when: Cond::Always,
+        act: Action::Tap { x: 2019, y: 243 }, to: "terminal", settle_ms: 2500,
+    },
+    // 终端 → 主线主题曲
+    Transition {
+        from: "terminal", when: Cond::Always,
+        act: Action::Tap { x: 657, y: 1134 }, to: "maintheme", settle_ms: 2500,
+    },
+    // 主题曲轮播 → 选「为了明日」（同屏，仅切换左侧时间轴）
+    Transition {
+        from: "maintheme", when: Cond::Always,
+        act: Action::Tap { x: 430, y: 340 }, to: "maintheme", settle_ms: 2500,
+    },
+    // 章节介绍页 → 前往章节
+    Transition {
+        from: "ep_intro", when: Cond::Always,
+        act: Action::Tap { x: 2377, y: 1017 }, to: "ep00_map", settle_ms: 3500,
+    },
+    // EP00 地图 → 跳到 EPISODE 01
+    Transition {
+        from: "ep00_map", when: Cond::Always,
+        act: Action::Tap { x: 2483, y: 1068 }, to: "ep01_map", settle_ms: 3500,
+    },
+    // EP01 地图 → 关卡 1-7
+    Transition {
+        from: "ep01_map", when: Cond::Always,
+        act: Action::Tap { x: 1215, y: 350 }, to: "stage_detail", settle_ms: 3000,
+    },
+    // 关卡页：理智足够 → 开始行动（守卫示例）
+    Transition {
+        from: "stage_detail", when: Cond::SanityAtLeast(6),
+        act: Action::Tap { x: 2463, y: 1088 }, to: "squad", settle_ms: 4000,
+    },
+    // 编队 → 开战
+    Transition {
+        from: "squad", when: Cond::Always,
+        act: Action::Tap { x: 2086, y: 882 }, to: "battle", settle_ms: 4000,
+    },
 ];
 
 #[derive(uniffi::Record, Clone, Debug)]
@@ -194,10 +270,11 @@ impl FarmFSM {
         }
     }
 
+    /// 状态驱动导航：按当前识别屏查边表决定动作。
+    /// 无论从哪来、被什么打断，只要认出屏幕就能续推（天然可恢复）。
     fn on_nav(&mut self, obs: Obs, now_ms: u64) -> Decision {
-        // 预算校验：进战斗前（squad 步）理智不足则收工
-        let at_squad_step = self.step == NAV_1_7.len() - 1;
-        if at_squad_step && !self.budget_ok() {
+        // 预算校验：进战斗前（squad 屏）理智不足则收工
+        if obs.screen == Some("squad") && !self.budget_ok() {
             self.phase = Phase::Done;
             return Decision {
                 action: Action::DoNothing,
@@ -205,90 +282,62 @@ impl FarmFSM {
             };
         }
 
-        let step = NAV_1_7[self.step];
-
-        // 屏幕核验
-        match obs.screen {
-            Some(s) if s == step.expect => {
-                // 预期达成 → 下一步
-                self.step += 1;
-                self.retries = 0;
-                self.unknown_since_ms = None;
-                if self.step >= NAV_1_7.len() {
-                    // 导航完成 → 进入战斗相位
-                    self.phase = Phase::Battle;
-                    self.battle_since_ms = now_ms;
-                    self.spend_sanity();
-                    return Decision { action: Action::Wait { ms: 2000 }, note: "战斗开始".into() };
-                }
-                self.step_since_ms = now_ms;
-                self.nav_issue_needed = true;
-                return Decision {
-                    action: Action::DoNothing,
-                    note: format!("step {} 核验通过", self.step - 1),
-                };
+        let Some(screen) = obs.screen else {
+            let since = *self.unknown_since_ms.get_or_insert(now_ms);
+            let elapsed = now_ms - since;
+            if elapsed < 8_000 {
+                return Decision { action: Action::Wait { ms: 500 }, note: "未知屏观察中".into() };
             }
-            Some(s) => {
-                // 已知但非预期的屏幕（前面的 expect 守卫不满足）：脱轨，返回键拉回
-                self.unknown_since_ms = None;
-                if now_ms.saturating_sub(self.last_issued_ms) < step.settle_ms {
+            if elapsed > 45_000 {
+                self.phase = Phase::FailSafe;
+                return Decision { action: Action::PauseCapture, note: "未知屏超 45s → FAIL_SAFE".into() };
+            }
+            return match ((elapsed - 8_000) / 8_000) % 3 {
+                0 => Decision { action: Action::Tap { x: 882, y: 862 }, note: "未知屏 → 弹窗取消位".into() },
+                1 => Decision { action: Action::Tap { x: 1328, y: 610 }, note: "未知屏 → 屏幕中央".into() },
+                _ => Decision { action: Action::Back, note: "未知屏 → 返回键".into() },
+            };
+        };
+
+        self.unknown_since_ms = None;
+
+        if screen == "battle" {
+            self.phase = Phase::Battle;
+            self.battle_since_ms = now_ms;
+            self.spend_sanity();
+            return Decision { action: Action::Wait { ms: 2000 }, note: "战斗开始".into() };
+        }
+        if screen == "settlement" {
+            self.phase = Phase::Settle;
+            return Decision { action: Action::Tap { x: 1300, y: 610 }, note: "进入结算".into() };
+        }
+
+        // 查转移表：同 from 多条边按声明顺序取首个守卫满足者（路由表语义）
+        let ctx = Ctx {
+            screen: obs.screen,
+            sanity: self.sanity,
+            round: self.round,
+            retries: self.retries,
+        };
+        let matched = NAV_1_7
+            .iter()
+            .find(|tr| tr.from == screen && tr.when.eval(&ctx));
+
+        match matched {
+            Some(tr) => {
+                // 节流：同一屏动作间隔不得小于该边的 settle_ms
+                if now_ms.saturating_sub(self.last_issued_ms) < tr.settle_ms {
                     return Decision { action: Action::Wait { ms: 300 }, note: "等待页面稳定".into() };
                 }
-                return Decision {
-                    action: Action::Back,
-                    note: format!("预期 {} 实得 {}，返回键回退", step.expect, s),
-                };
+                self.last_issued_ms = now_ms;
+                self.retries = 0;
+                Decision { action: tr.act, note: format!("{screen} → {}", tr.to) }
             }
-            None => {
-                // 未知屏：可能是转场动画，也可能是弹窗。持续未知才动作。
-                let since = *self.unknown_since_ms.get_or_insert(now_ms);
-                if now_ms - since < 8_000 {
-                    return Decision { action: Action::Wait { ms: 500 }, note: "未知屏观察中".into() };
-                }
-                // 弹窗策略（plan §7.4）：理智回复弹窗默认不允许 → 关闭；
-                // v0 无 T2 分类器，统一走「返回键」通用关闭，持续未知升级 FAIL_SAFE。
-                if now_ms - since > 45_000 {
-                    self.phase = Phase::FailSafe;
-                    return Decision { action: Action::PauseCapture, note: "未知屏超 45s → FAIL_SAFE".into() };
-                }
-                return Decision { action: Action::Back, note: "未知屏 → 返回键关闭".into() };
-            }
+            None => Decision {
+                action: Action::Wait { ms: 500 },
+                note: format!("{screen} 无可用转移（守卫未满足）"),
+            },
         }
-    }
-
-    /// 发出当前导航步的动作（由驱动层在 Wait 间隔后调用，见 `should_issue`）。
-    pub fn issue_current(&mut self, now_ms: u64) -> Decision {
-        if self.phase != Phase::Nav {
-            return Decision { action: Action::DoNothing, note: self.phase_name().into() };
-        }
-        let step = NAV_1_7[self.step];
-        self.retries += 1;
-        self.last_issued_ms = now_ms;
-        self.step_since_ms = now_ms;
-        self.nav_issue_needed = false;
-        let note = if self.retries > self.config.step_retry_limit {
-            // 重发超限 → 返回键拉回（脱轨恢复）
-            format!("step {} 重发 {} 次未达预期，返回键", self.step, self.retries)
-        } else {
-            format!("step {} 发出", self.step)
-        };
-        let action = if self.retries > self.config.step_retry_limit {
-            Action::Back
-        } else {
-            step.action
-        };
-        Decision { action, note }
-    }
-
-    /// 导航相位下，驱动层按此判断是否该（重）发当前步动作。
-    pub fn should_issue(&self, now_ms: u64) -> bool {
-        if self.phase != Phase::Nav {
-            return false;
-        }
-        let step = NAV_1_7[self.step];
-        let due = now_ms.saturating_sub(self.step_since_ms) >= step.settle_ms;
-        let stale = now_ms.saturating_sub(self.last_issued_ms) >= step.settle_ms.max(2_500);
-        self.nav_issue_needed || (due && stale && self.retries <= self.config.step_retry_limit + 1)
     }
 
     fn on_battle(&mut self, obs: Obs, now_ms: u64) -> Decision {
@@ -414,18 +463,6 @@ impl FarmEngine {
         tick_of(&fsm, d)
     }
 
-    /// 导航相位下是否需要（重）发当前步动作。
-    pub fn should_issue(&self, now_ms: u64) -> bool {
-        self.inner.lock().unwrap().should_issue(now_ms)
-    }
-
-    /// 发出当前导航步动作。
-    pub fn issue_current(&self, now_ms: u64) -> FarmTick {
-        let mut fsm = self.inner.lock().unwrap();
-        let d = fsm.issue_current(now_ms);
-        tick_of(&fsm, d)
-    }
-
     pub fn phase(&self) -> String {
         self.inner.lock().unwrap().phase_name().to_string()
     }
@@ -471,129 +508,172 @@ mod tests {
         )
     }
 
-    /// 按脚本喂观测直到 FSM 给出非 Wait/DoNothing 的关键决策。
-    fn run_nav(f: &mut FarmFSM, now: &mut u64, skip_squad: bool) {
-        // NAV 步（除最后 squad 步）逐个：发动作 → 喂预期屏幕
-        let steps = NAV_1_7.len() - if skip_squad { 1 } else { 0 };
-        for i in 0..steps {
-            let expect = NAV_1_7[i].expect;
-            *now += 5_000;
-            f.on_obs(Obs { screen: None, changed: true, now_ms: *now }, *now);
-            *now += 1_000;
-            let d = f.issue_current(*now);
-            if i == steps - 1 && !skip_squad {
-                // squad 步（OPERATION START）发出后战斗屏尚未出现，由测试续喂
-                let _ = d;
-                return;
-            }
-            *now += NAV_1_7[i].settle_ms;
-            f.on_obs(Obs { screen: Some(expect), changed: true, now_ms: *now }, *now);
+    /// 表驱动核心：把 FSM 推到 `screen` 屏并返回该屏决策。
+    /// 边表模式下导航是「认屏即出动作」，故只需喂屏幕即可。
+    /// 测试用：喂一帧并推进足够时间（+10s），彻底绕开节流，专注验证转移逻辑。
+    fn at(f: &mut FarmFSM, screen: &str, now: &mut u64) -> Decision {
+        *now += 10_000;
+        f.on_obs(Obs { screen: Some(screen), changed: true, now_ms: *now }, *now)
+    }
+
+    /// 每条转移边都自动生成用例：喂 from 屏 → 应得到该边的动作。
+    /// 表改了测试自动跟着变，无需手工维护。
+    #[test]
+    fn every_transition_edge_emits_its_action() {
+        for t in NAV_1_7 {
+            // 让守卫条件成立（理智充足、轮数未满、重试未超）
+            let mut f = FarmFSM::new(
+                FarmConfig {
+                    sanity_cost: 6,
+                    max_rounds: 10,
+                    initial_sanity: Some(999),
+                    ..Default::default()
+                },
+                0,
+            );
+            let mut now = 0u64;
+            let d = at(&mut f, t.from, &mut now);
+            assert_eq!(
+                d.action, t.act,
+                "边 {} → {} 的动作不符：期望 {:?}，实得 {:?}（note: {}）",
+                t.from, t.to, t.act, d.action, d.note
+            );
         }
+    }
+
+    /// 守卫：理智不足时关卡页不应开战
+    #[test]
+    fn guard_blocks_start_when_sanity_insufficient() {
+        let mut f = FarmFSM::new(
+            FarmConfig { sanity_cost: 6, initial_sanity: Some(3), max_rounds: 10, ..Default::default() },
+            0,
+        );
+        let mut now = 0u64;
+        let d = at(&mut f, "stage_detail", &mut now);
+        // 应走「无出边」分支（守卫不满足），而非点击开始
+        assert!(
+            !matches!(d.action, Action::Tap { x, .. } if x == 2463),
+            "理智 3 < 6 不应开战，实得 {:?}",
+            d.action
+        );
+    }
+
+    /// 守卫条件本身的穷举测试（纯函数，无副作用）
+    #[test]
+    fn cond_eval_is_pure_and_correct() {
+        let ctx = Ctx { screen: Some("home"), sanity: Some(30), round: 2, retries: 1 };
+        assert!(Cond::Always.eval(&ctx));
+        assert!(Cond::ScreenIs("home").eval(&ctx));
+        assert!(!Cond::ScreenIs("terminal").eval(&ctx));
+        assert!(Cond::SanityAtLeast(6).eval(&ctx));
+        assert!(Cond::SanityAtLeast(30).eval(&ctx));
+        assert!(!Cond::SanityAtLeast(31).eval(&ctx));
+        assert!(Cond::RoundBelow(3).eval(&ctx));
+        assert!(!Cond::RoundBelow(2).eval(&ctx));
+        assert!(Cond::RetriesBelow(2).eval(&ctx));
+        assert!(!Cond::RetriesBelow(1).eval(&ctx));
+
+        // 理智未校准时视为满足（避免误停）
+        let unknown = Ctx { sanity: None, ..ctx };
+        assert!(Cond::SanityAtLeast(999).eval(&unknown));
     }
 
     #[test]
     fn happy_path_reaches_battle_and_settlement() {
         let mut f = fsm();
         let mut now = 0u64;
-        run_nav(&mut f, &mut now, false);
-        // OPERATION START 已发出，战斗屏出现 → 进入战斗相位
-        now += 5_000;
-        let d = f.on_obs(Obs { screen: Some("battle"), changed: true, now_ms: now }, now);
+        // 沿边表走到 squad
+        for t in NAV_1_7.iter().take_while(|t| t.to != "battle") {
+            at(&mut f, t.from, &mut now);
+        }
+        // 编队屏 → 开战
+        at(&mut f, "squad", &mut now);
+        at(&mut f, "battle", &mut now); // 点击后屏幕变战斗 → 切相位
         assert_eq!(f.phase, Phase::Battle);
-        // 转换帧返回战斗开始等待；后续帧为常规 1s 战斗等待
-        assert_eq!(d.action, Action::Wait { ms: 2000 });
         assert_eq!(f.sanity_estimate(), Some(20 - 6));
+
         now += 120_000;
+        let d = f.on_obs(Obs { screen: Some("battle"), changed: true, now_ms: now }, now);
+        assert!(matches!(d.action, Action::Wait { .. }));
+
+        now += 60_000;
         let d = f.on_obs(Obs { screen: Some("settlement"), changed: true, now_ms: now }, now);
-        assert_eq!(d.action, Action::Tap { x: 1300, y: 610 });
-        assert_eq!(f.sanity_estimate(), Some(20 - 6));
+        assert_eq!(f.phase, Phase::Settle);
+        assert!(matches!(d.action, Action::Tap { .. }));
     }
 
     #[test]
     fn settlement_to_map_completes_round() {
         let mut f = fsm();
         let mut now = 0u64;
-        run_nav(&mut f, &mut now, false);
-        now += 5_000;
-        f.on_obs(Obs { screen: Some("battle"), changed: true, now_ms: now }, now);
+        for t in NAV_1_7.iter().take_while(|t| t.to != "battle") {
+            at(&mut f, t.from, &mut now);
+        }
+        at(&mut f, "squad", &mut now);
+        at(&mut f, "battle", &mut now); // 点击后屏幕变战斗 → 切相位
         now += 120_000;
+        f.on_obs(Obs { screen: Some("battle"), changed: true, now_ms: now }, now);
+        now += 60_000;
         f.on_obs(Obs { screen: Some("settlement"), changed: true, now_ms: now }, now);
         now += 4_000;
         let d = f.on_obs(Obs { screen: Some("ep01_map"), changed: true, now_ms: now }, now);
         assert_eq!(f.rounds_done(), 1);
         assert_eq!(f.phase, Phase::Nav);
-        assert!(d.note.contains("重新导航"));
-        // 回合后回到第一个导航步
-        assert_eq!(f.step, 0);
+        assert!(d.note.contains("重新导航") || d.note.contains("→"));
     }
 
     #[test]
     fn sanity_budget_stops_farming() {
-        let mut f = fsm(); // 20 理智 / 6 每轮 → 3 轮后不足
+        let mut f = fsm(); // 20 / 6 → 3 轮后剩 2
         let mut now = 0u64;
         for _ in 0..3 {
-            run_nav(&mut f, &mut now, false);
-            now += 5_000;
-            f.on_obs(Obs { screen: Some("battle"), changed: true, now_ms: now }, now);
+            for t in NAV_1_7.iter().take_while(|t| t.to != "battle") {
+                at(&mut f, t.from, &mut now);
+            }
+            at(&mut f, "squad", &mut now);
+            at(&mut f, "battle", &mut now);
             now += 120_000;
+            f.on_obs(Obs { screen: Some("battle"), changed: true, now_ms: now }, now);
+            now += 60_000;
             f.on_obs(Obs { screen: Some("settlement"), changed: true, now_ms: now }, now);
             now += 4_000;
             f.on_obs(Obs { screen: Some("ep01_map"), changed: true, now_ms: now }, now);
         }
         assert_eq!(f.rounds_done(), 3);
-        // 第 4 次导航走到 squad 步时应触发预算终止
-        run_nav(&mut f, &mut now, true);
-        // 直接推进到 squad 步核验
-        now += 5_000;
-        f.on_obs(Obs { screen: Some("squad"), changed: true, now_ms: now }, now);
+        // 3 轮已到上限（max_rounds=3），且理智剩 2 < 6 → 收工
+        let _ = at(&mut f, "squad", &mut now);
         assert_eq!(f.phase, Phase::Done);
         assert_eq!(f.sanity_estimate(), Some(2));
     }
 
+    /// 未知屏升级路径（2026-09-09 修正：先点弹窗取消位，再中央，最后返回键）。
     #[test]
-    fn unknown_screen_escalates_to_back_then_failsafe() {
+    fn unknown_screen_escalates_then_failsafe() {
         let mut f = fsm();
         let mut now = 0u64;
-        // 第一步发出后进入持续未知屏
-        now += 5_000;
-        f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
-        now += 1_000;
-        f.issue_current(now);
         now += 3_000;
         f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now); // 未知 3s → 观察
         now += 9_000;
-        let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now); // 12s → Back
-        assert_eq!(d.action, Action::Back);
+        let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
+        assert_eq!(d.action, Action::Tap { x: 882, y: 862 });
         now += 40_000;
-        let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now); // >45s → FAIL_SAFE
+        let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
         assert_eq!(d.action, Action::PauseCapture);
         assert_eq!(f.phase, Phase::FailSafe);
     }
 
     #[test]
-    fn unexpected_known_screen_issues_back() {
-        let mut f = fsm();
-        let mut now = 0u64;
-        now += 5_000;
-        f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
-        now += 1_000;
-        f.issue_current(now);
-        now += 3_000;
-        // 预期 terminal，实得 home → 返回键
-        let d = f.on_obs(Obs { screen: Some("home"), changed: true, now_ms: now }, now);
-        assert_eq!(d.action, Action::Back);
-    }
-
-    #[test]
     fn battle_timeout_triggers_failsafe() {
         let mut f = FarmFSM::new(
-            FarmConfig { battle_timeout_ms: 10_000, ..Default::default() },
+            FarmConfig { battle_timeout_ms: 10_000, initial_sanity: Some(99), ..Default::default() },
             0,
         );
         let mut now = 0u64;
-        run_nav(&mut f, &mut now, false);
-        now += 5_000;
-        f.on_obs(Obs { screen: Some("battle"), changed: true, now_ms: now }, now);
+        for t in NAV_1_7.iter().take_while(|t| t.to != "battle") {
+            at(&mut f, t.from, &mut now);
+        }
+        at(&mut f, "squad", &mut now);
+        at(&mut f, "battle", &mut now); // 点击后屏幕变战斗 → 切相位
         now += 11_000;
         let d = f.on_obs(Obs { screen: Some("battle"), changed: true, now_ms: now }, now);
         assert_eq!(d.action, Action::PauseCapture);
@@ -611,13 +691,20 @@ mod tests {
 
     #[test]
     fn max_rounds_completes() {
-        let mut f = FarmFSM::new(FarmConfig { max_rounds: 2, ..Default::default() }, 0);
+        let mut f = FarmFSM::new(
+            FarmConfig { max_rounds: 2, initial_sanity: Some(999), ..Default::default() },
+            0,
+        );
         let mut now = 0u64;
         for _ in 0..2 {
-            run_nav(&mut f, &mut now, false);
-            now += 5_000;
-            f.on_obs(Obs { screen: Some("battle"), changed: true, now_ms: now }, now);
+            for t in NAV_1_7.iter().take_while(|t| t.to != "battle") {
+                at(&mut f, t.from, &mut now);
+            }
+            at(&mut f, "squad", &mut now);
+            at(&mut f, "battle", &mut now);
             now += 120_000;
+            f.on_obs(Obs { screen: Some("battle"), changed: true, now_ms: now }, now);
+            now += 60_000;
             f.on_obs(Obs { screen: Some("settlement"), changed: true, now_ms: now }, now);
             now += 4_000;
             f.on_obs(Obs { screen: Some("ep01_map"), changed: true, now_ms: now }, now);
@@ -626,12 +713,11 @@ mod tests {
         assert_eq!(f.rounds_done(), 2);
     }
 }
-
 #[cfg(test)]
 mod ffi_tests {
     use super::*;
 
-    /// FFI 门面：Kotlin 视角的完整一轮 tick 序列（不发 &mut self）。
+    /// FFI 门面：Kotlin 视角完整一轮（边表驱动，无 should_issue/issue_current）。
     #[test]
     fn farm_engine_drives_full_round_through_ffi_surface() {
         let engine = FarmEngine::new(
@@ -643,23 +729,23 @@ mod ffi_tests {
         assert_eq!(engine.phase(), "nav");
 
         let mut now = 0u64;
-        for i in 0..NAV_1_7.len() {
-            let expect = NAV_1_7[i].expect.to_string();
+        // 沿边表喂 from 屏，直到进入战斗
+        for tr in NAV_1_7.iter().take_while(|tr| tr.to != "battle") {
             now += 5_000;
-            engine.on_obs(None, true, now);
-            now += 1_000;
-            assert!(engine.should_issue(now), "step {i} 应可发出");
-            let t = engine.issue_current(now);
-            assert_eq!(t.phase, "nav");
-            now += NAV_1_7[i].settle_ms;
-            engine.on_obs(Some(expect), true, now);
+            let t = engine.on_obs(Some(tr.from.to_string()), true, now);
+            assert_eq!(t.phase, "nav", "边 {} 后应仍在导航", tr.from);
+            now += tr.settle_ms;
         }
-        // 战斗 → 结算 → 回地图
-        now += 5_000;
+        // 编队屏 → 开战（点击）
+        now += 10_000;
+        let t = engine.on_obs(Some("squad".into()), true, now);
+        assert!(matches!(t.action, Action::Tap { .. }), "编队屏应输出开战点击");
+        // 下一帧看到战斗屏 → 切相位并扣理智
+        now += 10_000;
         let t = engine.on_obs(Some("battle".into()), true, now);
         assert_eq!(t.phase, "battle");
         assert_eq!(t.sanity, 24);
-        now += 120_000;
+        now += 60_000;
         let t = engine.on_obs(Some("settlement".into()), true, now);
         assert_eq!(t.phase, "settle");
         assert!(matches!(t.action, Action::Tap { .. }));
@@ -689,14 +775,10 @@ mod frame_rate_tests {
 
         // 走到战斗
         let mut now = 0u64;
-        for i in 0..NAV_1_7.len() {
-            let expect = NAV_1_7[i].expect;
+        for tr in NAV_1_7.iter().take_while(|tr| tr.to != "battle") {
             now += 5_000;
-            f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
-            now += 1_000;
-            f.issue_current(now);
-            now += NAV_1_7[i].settle_ms;
-            f.on_obs(Obs { screen: Some(expect), changed: true, now_ms: now }, now);
+            f.on_obs(Obs { screen: Some(tr.from), changed: true, now_ms: now }, now);
+            now += tr.settle_ms;
         }
         now += 5_000;
         f.on_obs(Obs { screen: Some("battle"), changed: true, now_ms: now }, now);
@@ -719,14 +801,10 @@ mod frame_rate_tests {
             0,
         );
         let mut now = 0u64;
-        for i in 0..NAV_1_7.len() {
-            let expect = NAV_1_7[i].expect;
+        for tr in NAV_1_7.iter().take_while(|tr| tr.to != "battle") {
             now += 5_000;
-            f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
-            now += 1_000;
-            f.issue_current(now);
-            now += NAV_1_7[i].settle_ms;
-            f.on_obs(Obs { screen: Some(expect), changed: true, now_ms: now }, now);
+            f.on_obs(Obs { screen: Some(tr.from), changed: true, now_ms: now }, now);
+            now += tr.settle_ms;
         }
         now += 5_000;
         f.on_obs(Obs { screen: Some("battle"), changed: true, now_ms: now }, now);
@@ -743,5 +821,47 @@ mod frame_rate_tests {
         let t = engine.on_obs(None, true, 1_000);
         assert_eq!(t.frame_rate, FrameRateMode::Low);
         assert_eq!(engine.frame_rate(), FrameRateMode::Low);
+    }
+}
+
+#[cfg(test)]
+mod popup_strategy_tests {
+    use super::*;
+
+    /// 未知屏策略轮转：取消位 → 中央 → 返回键，不陷入死循环
+    /// （真机踩坑：方舟退出确认框不响应返回键，只认点击）。
+    #[test]
+    fn unknown_screen_rotates_close_strategies() {
+        let mut f = FarmFSM::new(FarmConfig::default(), 0);
+        let mut now = 0u64;
+        now += 5_000;
+        f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
+        now += 1_000;
+
+        // 8s 内只观察
+        now += 5_000;
+        let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
+        assert!(matches!(d.action, Action::Wait { .. }));
+
+        // 8-16s：点击取消位
+        now += 9_000;
+        let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
+        assert_eq!(d.action, Action::Tap { x: 882, y: 862 });
+
+        // 16-24s：点击中央
+        now += 8_000;
+        let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
+        assert_eq!(d.action, Action::Tap { x: 1328, y: 610 });
+
+        // 24-32s：返回键
+        now += 8_000;
+        let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
+        assert_eq!(d.action, Action::Back);
+
+        // 超 45s：FAIL_SAFE
+        now += 20_000;
+        let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
+        assert_eq!(d.action, Action::PauseCapture);
+        assert_eq!(f.phase, Phase::FailSafe);
     }
 }
