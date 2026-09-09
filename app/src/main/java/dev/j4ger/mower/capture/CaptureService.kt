@@ -166,28 +166,26 @@ class CaptureService : Service() {
         startAsForeground()
 
         RuntimeBus.update { it.copy(capturing = true, message = "捕获启动中") }
-        try {
-            // 立即建流（授权数据有时效，不能等）；方向自适应交给事件回调：
-            // DisplayListener 捕获旋转、onCapturedContentResize 捕获内容尺寸变化。
-            startCaptureSafely(resultCode, resultData)
-
-            // 建流后拉起游戏：此时服务已在前台，不受后台启动限制。
-            val gamePkg = intent?.getStringExtra(EXTRA_GAME_PACKAGE)
-            if (gamePkg != null && farm != null) {
-                RuntimeBus.update { it.copy(message = "正在启动游戏…") }
-                val ok = dev.j4ger.mower.GameLauncher.launch(this, gamePkg)
-                Log.i(TAG, "launch game $gamePkg → $ok")
-                if (!ok) {
-                    RuntimeBus.update { it.copy(message = "无法启动游戏，请手动打开") }
+        // 先拉起游戏：投影会话建立时必须让**游戏**作为捕获源，
+        // 否则会连同除草机自身窗口一起捕获（真机 dump 帧实测 2026-09-10）。
+        val gamePkg = intent?.getStringExtra(EXTRA_GAME_PACKAGE)
+        if (gamePkg != null) {
+            pendingResultCode = resultCode
+            pendingResultData = resultData
+            RuntimeBus.update { it.copy(message = "正在启动游戏…") }
+            val ok = dev.j4ger.mower.GameLauncher.launch(this, gamePkg)
+            Log.i(TAG, "launch game $gamePkg → $ok")
+            if (ok) {
+                // 事件驱动等待游戏前台（无障碍窗口事件 + ActivityManager 双信号），
+                // 就绪后建流——不做时间猜测。
+                pollGameReady(gamePkg, deadline = System.currentTimeMillis() + 30_000) {
+                    startCaptureSafely(pendingResultCode, pendingResultData)
                 }
-                // 就绪判定交给 FSM：它每帧跑 T1，识别出已知屏即开始导航
-                // （比查包名可靠——包名在前台但画面还在 loading 时会误判）。
+                return START_NOT_STICKY
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "capture setup failed", e)
-            RuntimeBus.update { it.copy(capturing = false, message = "捕获启动失败：${e.message}") }
-            stopSelf()
+            RuntimeBus.update { it.copy(message = "无法启动游戏，请手动打开") }
         }
+        startCaptureSafely(resultCode, resultData)
         return START_NOT_STICKY
     }
 
@@ -286,7 +284,13 @@ class CaptureService : Service() {
         }
     }
 
-    /** 读取显示器当前尺寸（含旋转），返回 (宽, 高, 旋转角)。 */
+    /**
+     * 读取显示器**当前逻辑尺寸**（随旋转变化）与旋转角。
+     *
+     * 真机实测（2026-09-10 dump 帧）：VirtualDisplay 尺寸必须跟随逻辑朝向，
+     * 否则横屏游戏会被镜像进竖屏表面导致内容旋转 90°、指纹全部失配。
+     * 返回 (逻辑宽, 逻辑高, 旋转角)。
+     */
     private fun currentDisplaySize(): Triple<Int, Int, Int> {
         val dm = getSystemService(android.hardware.display.DisplayManager::class.java)
         val display = dm.getDisplay(android.view.Display.DEFAULT_DISPLAY)
@@ -310,7 +314,7 @@ class CaptureService : Service() {
     private fun adaptToDisplay() {
         if (virtualDisplay == null || imageReader == null) return
         val (w, h, rot) = currentDisplaySize()
-        if (w == displayWidth && h == displayHeight) return
+        if (w == displayWidth && h == displayHeight) return  // 朝向未变
         displayWidth = w
         displayHeight = h
         frameWidth = w / 2
@@ -436,19 +440,24 @@ class CaptureService : Service() {
 
     private fun processImage(image: android.media.Image) {
         val rgba = rgbaBytes(image)
+        // 以帧自身尺寸为准：resize 是异步的，字段可能与实际帧不一致（真机踩坑）
+        val fw = image.width
+        val fh = image.height
 
         // 农场模式优先：T1 识别 + FSM 决策（plan §7.2）
         farm?.let { driver ->
             framesProcessed++
-            val screen = driver.onFrame(rgba, frameWidth, frameHeight)
+            // 诊断：每 200 帧落一帧到磁盘，供宿主机用回放工具比对
+            if (framesProcessed % 200L == 1L) dumpFrame(rgba, fw, fh, framesProcessed)
+            val screen = driver.onFrame(rgba, fw, fh)
             if (framesProcessed % 20L == 0L) {
-                Log.i(TAG, "frame #$framesProcessed screen=${screen ?: "UNKNOWN"} phase=${driver.phase()}")
+                Log.i(TAG, "frame #$framesProcessed ${fw}x$fh screen=${screen ?: "UNKNOWN"} phase=${driver.phase()}")
             }
             return
         }
 
         val core = core ?: return
-        val decision = core.processFrame(rgba, frameWidth.toUInt(), frameHeight.toUInt())
+        val decision = core.processFrame(rgba, fw.toUInt(), fh.toUInt())
         framesProcessed++
         val stats = decision.stats
         val actionDesc = when (val a = decision.action) {
@@ -483,6 +492,19 @@ class CaptureService : Service() {
                     "still=${stats.stillFrames} → $actionDesc",
             )
         }
+    }
+
+    /** 诊断用：把帧写成 PNG 到 app 私有目录，宿主机可 adb pull 比对。 */
+    private fun dumpFrame(rgba: ByteArray, w: Int, h: Int, n: Long) {
+        runCatching {
+            val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+            val buf = java.nio.ByteBuffer.wrap(rgba)
+            bmp.copyPixelsFromBuffer(buf)
+            val f = java.io.File(getExternalFilesDir(null), "frame_\$n.png")
+            java.io.FileOutputStream(f).use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 90, it) }
+            Log.i(TAG, "dumpFrame → \${f.absolutePath}")
+            bmp.recycle()
+        }.onFailure { Log.w(TAG, "dumpFrame failed: \${it.message}") }
     }
 
     /** RGBA_8888 帧字节，处理 rowStride 对齐填充（不能假设 stride == width*4）。 */
@@ -537,12 +559,14 @@ class CaptureService : Service() {
      * （单纯依赖无障碍事件可能收不到，真机实测漏触发）。
      */
     private fun pollGameReady(gamePkg: String, deadline: Long, onReady: () -> Unit) {
+        Log.i(TAG, "pollGameReady start pkg=$gamePkg")
         var started = false
         val check = object : Runnable {
             override fun run() {
                 if (started) return
                 val byA11y = dev.j4ger.mower.GameLauncher.isForeground(gamePkg)
                 val byAm = isForegroundViaAm(gamePkg)
+                Log.d(TAG, "poll: a11y=$byA11y am=$byAm pkg=$gamePkg")
                 if (byA11y || byAm) {
                     started = true
                     Log.i(TAG, "game foreground ready (a11y=$byA11y am=$byAm)")

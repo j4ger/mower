@@ -285,16 +285,47 @@ impl ScreenClassifier {
             )));
         }
         let luma = rgba_to_luma(&frame);
-        let sig = anchor_signature(&luma, width as usize, height as usize, &self.matcher.anchors);
-        Ok(self
-            .matcher
-            .identify(&sig)
-            .map(|(screen, score)| ScreenHit { screen: screen.to_string(), score }))
+        let (w, h) = (width as usize, height as usize);
+        let sig = anchor_signature(&luma, w, h, &self.matcher.anchors);
+        if let Some((screen, score)) = self.matcher.identify(&sig) {
+            return Ok(Some(ScreenHit { screen: screen.to_string(), score }));
+        }
+        // 方向自适应：捕获表面可能是物理竖屏而指纹库按横屏建，
+        // 识别失败时双向旋转 90° 重试（真机踩坑 2026-09-10）。
+        for rot in [rotate_cw(&luma, w, h), rotate_ccw(&luma, w, h)] {
+            let sig_r = anchor_signature(&rot, h, w, &self.matcher.anchors);
+            if let Some((screen, score)) = self.matcher.identify(&sig_r) {
+                return Ok(Some(ScreenHit { screen: screen.to_string(), score }));
+            }
+        }
+        Ok(None)
     }
 
     pub fn screen_count(&self) -> u32 {
         self.matcher.entries.len() as u32
     }
+}
+
+/// 顺时针旋转 90°（w×h → h×w）。
+pub fn rotate_cw(luma: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut out = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            out[x * h + (h - 1 - y)] = luma[y * w + x];
+        }
+    }
+    out
+}
+
+/// 逆时针旋转 90°（w×h → h×w）。
+pub fn rotate_ccw(luma: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut out = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            out[(w - 1 - x) * h + y] = luma[y * w + x];
+        }
+    }
+    out
 }
 
 /// RGBA_8888 → luma（与 lib.rs 帧处理同系数）。
@@ -554,5 +585,52 @@ mod classifier_tests {
         // 噪点画面 → 未命中
         let noise = make_img(256, 256, |x, y| ((x * 31 + y * 17) % 2 * 255) as u8);
         assert!(clf.identify(rgba_of(&noise), 256, 256).unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+
+    fn make_img(w: usize, h: usize, f: impl Fn(usize, usize) -> u8) -> Vec<u8> {
+        let mut out = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                out.push(f(x, y));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn rotate90_transposes_dimensions_and_content() {
+        // 2×3 图：每格值 = 索引
+        let img = make_img(2, 3, |x, y| (y * 2 + x) as u8);
+        let r = rotate_cw(&img, 2, 3);
+        assert_eq!(r.len(), 6);
+        // 旋转后为 3×2：(x,y) → (h-1-y, x) 即原 (0,0)→(2,0), (1,0)→(2,1)…
+        assert_eq!(r[0], img[4]); // 新(0,0) = 原(0,2)
+        assert_eq!(r[5], img[1]); // 新(2,1) = 原(1,0)
+    }
+
+    /// 竖屏帧旋转后应能被横屏指纹库识别（真机踩坑回归）
+    #[test]
+    fn classifier_matches_rotated_frame() {
+        // 横屏"屏幕"：左半白右半黑
+        let landscape = make_img(256, 128, |x, _| if x < 128 { 240 } else { 20 });
+        let anchors = [Anchor { x: 0.0, y: 0.0, w: 1.0, h: 1.0, weight: 1.0 }];
+        let sig = anchor_signature(&landscape, 256, 128, &anchors);
+        let db = format!(
+            "# anchors=0.0,0.0,1.0,1.0\n{} home\n",
+            sig.iter().map(|h| format!("{h:016x}")).collect::<String>()
+        );
+        let clf = ScreenClassifier::from_db_text(db).unwrap();
+
+        // 把横屏图逆时针转 90° 得到"竖屏捕获帧"
+        let portrait = rotate_ccw(&landscape, 256, 128); // 128×256
+        let rgba: Vec<u8> = portrait.iter().flat_map(|&v| [v, v, v, 255]).collect();
+        let hit = clf.identify(rgba, 128, 256).unwrap();
+        assert!(hit.is_some(), "旋转帧应能通过 fallback 匹配");
+        assert_eq!(hit.unwrap().screen, "home");
     }
 }

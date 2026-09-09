@@ -192,32 +192,44 @@ class MowerAccessibilityService : AccessibilityService() {
     }
 
     fun setBorder(mode: BorderMode) {
-        val border = borderView ?: return
+        // overlay View 可能因服务重连而失效（token 无效）——失效则重建，
+        // 否则 setBackground 会抛 IllegalStateException 并杀死进程（真机踩坑）。
+        val border = borderView
+        if (border == null || !border.isAttachedToWindow) {
+            if (borderView != null) {
+                Log.w(TAG, "border view detached → rebuild overlay")
+                removeOverlay()
+            }
+            addOverlay()
+        }
+        val view = borderView ?: return
         breathAnimator?.cancel()
         breathAnimator = null
         when (mode) {
             BorderMode.IDLE -> {
-                border.visibility = View.GONE
+                view.visibility = View.GONE
                 handleView?.visibility = View.GONE
             }
             BorderMode.MOWING -> {
-                showBorder(border, BORDER_GREEN)
+                showBorder(view, BORDER_GREEN)
                 startBreathing()
             }
-            BorderMode.DETOUR -> showBorder(border, BORDER_AMBER)
+            BorderMode.DETOUR -> showBorder(view, BORDER_AMBER)
             BorderMode.FAIL_SAFE -> {
-                showBorder(border, BORDER_RED)
-                border.alpha = 1f // 红色常亮
+                showBorder(view, BORDER_RED)
+                view.alpha = 1f // 红色常亮
             }
         }
     }
 
     private fun showBorder(border: View, color: Int) {
-        border.background = GradientDrawable().apply {
-            setStroke((5 * dp).toInt(), color)
-            setColor(Color.TRANSPARENT)
-        }
-        border.visibility = View.VISIBLE
+        runCatching {
+            border.background = GradientDrawable().apply {
+                setStroke((5 * dp).toInt(), color)
+                setColor(Color.TRANSPARENT)
+            }
+            border.visibility = View.VISIBLE
+        }.onFailure { Log.e(TAG, "showBorder failed: ${it.message}") }
         handleView?.visibility = View.VISIBLE
     }
 

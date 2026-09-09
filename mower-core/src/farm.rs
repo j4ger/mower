@@ -83,10 +83,31 @@ pub static NAV_1_7: &[Transition] = &[
         from: "terminal", when: Cond::Always,
         act: Action::Tap { x: 657, y: 1134 }, to: "maintheme", settle_ms: 2500,
     },
-    // 主题曲轮播 → 选「为了明日」（同屏，仅切换左侧时间轴）
+    // 主题曲轮播 → 选「为了明日」并归位到 EP01（轮播位置有记忆，
+    // 用「拖到最左」把 EP01 卡片拉到可点位置，再点它；plan §7.2 每步验证）
+    Transition {
+        from: "maintheme", when: Cond::RetriesBelow(1),
+        act: Action::Tap { x: 430, y: 340 }, to: "maintheme", settle_ms: 2000,
+    },
+    Transition {
+        from: "maintheme", when: Cond::RetriesBelow(2),
+        act: Action::Swipe { x0: 500, y0: 620, x1: 2500, y1: 620, ms: 500 },
+        to: "maintheme", settle_ms: 1500,
+    },
+    Transition {
+        from: "maintheme", when: Cond::RetriesBelow(3),
+        act: Action::Swipe { x0: 500, y0: 620, x1: 2500, y1: 620, ms: 500 },
+        to: "maintheme", settle_ms: 1500,
+    },
+    Transition {
+        from: "maintheme", when: Cond::RetriesBelow(4),
+        act: Action::Swipe { x0: 500, y0: 620, x1: 2500, y1: 620, ms: 500 },
+        to: "maintheme", settle_ms: 1500,
+    },
+    // 归位后点 EP01 卡片 → 章节介绍页
     Transition {
         from: "maintheme", when: Cond::Always,
-        act: Action::Tap { x: 430, y: 340 }, to: "maintheme", settle_ms: 2500,
+        act: Action::Tap { x: 910, y: 723 }, to: "ep_intro", settle_ms: 3500,
     },
     // 章节介绍页 → 前往章节
     Transition {
@@ -516,27 +537,33 @@ mod tests {
         f.on_obs(Obs { screen: Some(screen), changed: true, now_ms: *now }, *now)
     }
 
-    /// 每条转移边都自动生成用例：喂 from 屏 → 应得到该边的动作。
-    /// 表改了测试自动跟着变，无需手工维护。
+    /// 表驱动核心断言：对每个 from 屏，FSM 输出的动作必须等于
+    /// **该屏首个守卫满足的边**的动作（路由表语义）。
+    /// 表改了测试自动跟随，无需手工维护。
     #[test]
-    fn every_transition_edge_emits_its_action() {
-        for t in NAV_1_7 {
-            // 让守卫条件成立（理智充足、轮数未满、重试未超）
+    fn first_matching_edge_wins_for_every_screen() {
+        // 收集边表中出现的所有 from 屏（去重）
+        let mut screens: Vec<&str> = NAV_1_7.iter().map(|t| t.from).collect();
+        screens.dedup();
+
+        for screen in screens {
+            // 重试次数置 0：此时该屏首个 RetriesBelow(n>0) 边成立
             let mut f = FarmFSM::new(
-                FarmConfig {
-                    sanity_cost: 6,
-                    max_rounds: 10,
-                    initial_sanity: Some(999),
-                    ..Default::default()
-                },
+                FarmConfig { initial_sanity: Some(999), max_rounds: 10, ..Default::default() },
                 0,
             );
             let mut now = 0u64;
-            let d = at(&mut f, t.from, &mut now);
+            let d = at(&mut f, screen, &mut now);
+
+            // 期望：该屏首个 when 在当前上下文成立的边
+            let ctx = Ctx { screen: Some(screen), sanity: Some(999), round: 0, retries: 0 };
+            let expect = NAV_1_7
+                .iter()
+                .find(|tr| tr.from == screen && tr.when.eval(&ctx))
+                .map(|tr| tr.act);
             assert_eq!(
-                d.action, t.act,
-                "边 {} → {} 的动作不符：期望 {:?}，实得 {:?}（note: {}）",
-                t.from, t.to, t.act, d.action, d.note
+                Some(d.action), expect,
+                "{screen} 屏的动作不符（note: {}）", d.note
             );
         }
     }

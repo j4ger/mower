@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# 一键构建安装 + 自动恢复无障碍（绕过 MIUI 重装后需手动重开的问题）。
+#
+# 用法: training/collect/deploy.sh [serial]
+# 流程：gradlew assembleDebug → adb install → 恢复无障碍声明 → 拉起 App
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+DEV="${DEV:-e11d78a9}"
+SELF="dev.j4ger.mower/dev.j4ger.mower.accessibility.MowerAccessibilityService"
+MIUI="com.miui.securitycenter/com.miui.gamebooster.gbservices.AntiMsgAccessibilityService"
+APK="app/build/outputs/apk/debug/app-debug.apk"
+
+echo "[1/4] 构建 APK"
+nix develop .#android -c ./gradlew assembleDebug --console=plain 2>&1 | grep -E "^e:|BUILD" || true
+[ -f "$APK" ] || { echo "构建失败：$APK 不存在"; exit 1; }
+
+echo "[2/4] 安装"
+nix develop .#android -c adb -s "$DEV" install -r "$APK" 2>&1 | tail -1
+
+echo "[3/4] 恢复无障碍（重装后系统会清除，需重设）"
+nix develop .#android -c sh -c "
+  adb -s $DEV shell 'settings put secure enabled_accessibility_services $SELF:$MIUI'
+  adb -s $DEV shell 'settings put secure accessibility_enabled 1'
+  adb -s $DEV shell 'svc power stayon usb'
+  adb -s $DEV shell 'settings put system screen_off_timeout 600000'
+" >/dev/null 2>&1
+
+echo "[4/4] 拉起 App"
+nix develop .#android -c sh -c "
+  adb -s $DEV logcat -c
+  adb -s $DEV shell 'am force-stop dev.j4ger.mower'
+  adb -s $DEV shell 'am start -n dev.j4ger.mower/.MainActivity'
+" >/dev/null 2>&1
+
+sleep 3
+echo "--- 无障碍状态 ---"
+nix develop .#android -c adb -s "$DEV" shell "settings get secure enabled_accessibility_services" 2>/dev/null
+echo "部署完成"
