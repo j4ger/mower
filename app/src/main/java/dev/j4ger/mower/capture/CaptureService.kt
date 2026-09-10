@@ -391,13 +391,14 @@ class CaptureService : Service() {
             }
             if (dbText != null) {
                 farm = dev.j4ger.mower.core.FarmDriver(
+                    task = TASK_FARM_1_7,
                     dbText = dbText,
                     config = uniffi.mower_core.FarmConfig(
-                        sanityCost = FARM_SANITY_COST,
+                        costPerRound = FARM_SANITY_COST,
                         maxRounds = RuntimeBus.state.value.maxRounds.toUInt(),
-                        battleTimeoutMs = FARM_BATTLE_TIMEOUT_MS,
+                        waitTimeoutMs = FARM_BATTLE_TIMEOUT_MS,
                         allowRefill = false,
-                        initialSanity = RuntimeBus.state.value.sanityInput.toUInt(),
+                        initialCount = RuntimeBus.state.value.sanityInput.toUInt(),
                         stepRetryLimit = 2u,
                     ),
                     routeScript = readRouteScript(),
@@ -408,7 +409,7 @@ class CaptureService : Service() {
                             it.copy(
                                 farmPhase = tick.phase,
                                 farmRound = tick.roundsDone.toLong(),
-                                farmSanity = tick.sanity,
+                                farmSanity = tick.count,
                                 message = tick.note,
                             )
                         }
@@ -772,6 +773,8 @@ class CaptureService : Service() {
         // 农场模式参数（1-7 关卡）；最大轮数改由 RuntimeState.maxRounds 提供（UI/CLI 可调）
         private const val FARM_SANITY_COST = 6u
         private const val FARM_BATTLE_TIMEOUT_MS = 240_000uL
+        /** 已注册任务 id（mower-core 任务注册表，见 farm.rs） */
+        private const val TASK_FARM_1_7 = "farm_1_7"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         const val EXTRA_GAME_PACKAGE = "game_package"

@@ -195,8 +195,8 @@ private fun StatusDot(state: RuntimeState) {
 private fun PhaseBadge(phase: String) {
     val (label, bg) = when (phase) {
         "nav" -> phaseLabel(phase) to MaterialTheme.colorScheme.primaryContainer
-        "battle" -> phaseLabel(phase) to MaterialTheme.colorScheme.surfaceVariant
-        "settle" -> phaseLabel(phase) to MaterialTheme.colorScheme.secondaryContainer
+        "wait" -> phaseLabel(phase) to MaterialTheme.colorScheme.surfaceVariant
+        "dismiss" -> phaseLabel(phase) to MaterialTheme.colorScheme.secondaryContainer
         "done" -> phaseLabel(phase) to MaterialTheme.colorScheme.primaryContainer
         "failsafe" -> phaseLabel(phase) to MaterialTheme.colorScheme.error
         else -> "待命" to MaterialTheme.colorScheme.surfaceVariant

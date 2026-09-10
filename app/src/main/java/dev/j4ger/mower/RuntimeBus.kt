@@ -74,8 +74,8 @@ object RuntimeBus {
 /** 农场阶段 → 中文标签（面板状态卡与常驻通知共用同一映射）。 */
 fun phaseLabel(phase: String): String = when (phase) {
     "nav" -> "导航中"
-    "battle" -> "战斗进行中"
-    "settle" -> "结算中"
+    "wait" -> "战斗进行中"
+    "dismiss" -> "结算中"
     "done" -> "已完成"
     "failsafe" -> "已停机（需人工介入）"
     else -> "准备中"

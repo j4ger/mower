@@ -180,6 +180,45 @@ pub static NAV_1_7: &[Transition] = &[
     },
 ];
 
+// ---------- 2.5 任务声明（核心零任务词汇：阶段语义全部来自数据） ----------
+
+/// 任务声明：阶段触发屏 / 退出连点位 / 完成屏 / 预算闸全部是数据，
+/// 解释器（FarmFSM 壳）不含任何具体任务词汇——加任务 = 加一份声明。
+/// 屏幕名来自指纹库（T1），坐标为 NAV 基准像素（docs/device/battleflow-1-7.md）。
+pub struct TaskDef {
+    pub name: &'static str,
+    pub nav: &'static [Transition],
+    /// 进入即等待阶段（战斗）：只等声明屏离开或超时，降帧到 IDLE
+    pub wait_screens: &'static [&'static str],
+    /// 进入即退出阶段（结算/掉落/多页领取）：连点 [dismiss_tap] 直到 done
+    pub dismiss_screens: &'static [&'static str],
+    /// 退出连点目标（基准像素，发边时归一化）
+    pub dismiss_tap_px: (u32, u32),
+    /// 一轮完成的到达屏（回到导航）
+    pub done_screens: &'static [&'static str],
+    /// 预算止付闸：到达这些屏且计数不足 → 收工（开战前最后闸口）
+    pub budget_gates: &'static [&'static str],
+}
+
+/// 1-7 刷理智任务（唯一已注册任务；新任务 = 新 TaskDef + 注册表加一行）。
+pub static FARM_1_7: TaskDef = TaskDef {
+    name: "farm_1_7",
+    nav: NAV_1_7,
+    wait_screens: &["battle"],
+    dismiss_screens: &["settlement"],
+    dismiss_tap_px: (1300, 610),
+    done_screens: &["ep01_map", "home"],
+    budget_gates: &["stage_detail", "squad"],
+};
+
+/// 任务注册表：UniFFI 按 id 选取；未注册任务拒绝启动（宁停不乱点）。
+pub fn task_def(id: &str) -> Option<&'static TaskDef> {
+    match id {
+        "farm_1_7" => Some(&FARM_1_7),
+        _ => None,
+    }
+}
+
 // ---------- 3. 路由器抽象（实验分支：静态表与 Lua 脚本共享同一契约） ----------
 
 /// 一条路由决策：动作 + 预期屏 + 转场稳定窗口（路由表行的运行期投影）。
@@ -208,13 +247,22 @@ pub trait Router: Send {
     fn route(&mut self, screen: Option<&str>, ctx: &Ctx) -> Result<Option<RouteOut>, String>;
 }
 
-/// 静态边表路由（默认实现，行为与重构前逐位一致）。
-pub struct StaticRouter;
+/// 静态边表路由：导航图取自任务声明（默认实现，行为与此前逐位一致）。
+pub struct StaticRouter {
+    nav: &'static [Transition],
+}
+
+impl StaticRouter {
+    pub fn new(def: &'static TaskDef) -> Self {
+        StaticRouter { nav: def.nav }
+    }
+}
 
 impl Router for StaticRouter {
     fn route(&mut self, screen: Option<&str>, ctx: &Ctx) -> Result<Option<RouteOut>, String> {
         let Some(s) = screen else { return Ok(None) };
-        Ok(NAV_1_7
+        Ok(self
+            .nav
             .iter()
             .find(|tr| tr.from == s && tr.when.eval(ctx))
             .map(|tr| RouteOut {
@@ -227,16 +275,16 @@ impl Router for StaticRouter {
 
 #[derive(uniffi::Record, Clone, Debug)]
 pub struct FarmConfig {
-    /// 单次行动理智消耗（1-7 = 6）
-    pub sanity_cost: u32,
+    /// 每轮资源消耗（1-7 = 6 理智；任务包语义：理智/次数/招募位均为计数器）
+    pub cost_per_round: u32,
     /// 最大轮数（M3 验收：10 轮无人值守）
     pub max_rounds: u32,
-    /// 战斗超时（代理 1-7 实测 ~2min，留裕量）
-    pub battle_timeout_ms: u64,
-    /// 理智不足弹窗是否允许碎石/喝药（宁停不乱点：默认 false）
+    /// 等待阶段超时（代理 1-7 实测 ~2min，留裕量）
+    pub wait_timeout_ms: u64,
+    /// 资源不足弹窗是否允许代充（宁停不乱点：默认 false）
     pub allow_refill: bool,
-    /// 初始理智（入场 OCR 校准值；None = 无预算限制，仅按轮数）
-    pub initial_sanity: Option<u32>,
+    /// 初始计数（入场校准值；None = 无预算限制，仅按轮数）
+    pub initial_count: Option<u32>,
     /// 每步重发上限，超过改用返回键
     pub step_retry_limit: u32,
 }
@@ -244,11 +292,11 @@ pub struct FarmConfig {
 impl Default for FarmConfig {
     fn default() -> Self {
         FarmConfig {
-            sanity_cost: 6,
+            cost_per_round: 6,
             max_rounds: 10,
-            battle_timeout_ms: 240_000,
+            wait_timeout_ms: 240_000,
             allow_refill: false,
-            initial_sanity: None,
+            initial_count: None,
             step_retry_limit: 2,
         }
     }
@@ -282,9 +330,9 @@ pub struct Obs<'a> {
 }
 
 /// 结算页连点最小间隔（掉落摘要多页需要连点，但不能以帧率狂点）
-const SETTLE_TAP_INTERVAL_MS: u64 = 1_500;
+const DISMISS_TAP_INTERVAL_MS: u64 = 1_500;
 /// 结算退出超时：从**进入结算**起算（多页摘要 + 升级弹窗的裕量）
-const SETTLE_TIMEOUT_MS: u64 = 90_000;
+const DISMISS_TIMEOUT_MS: u64 = 90_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Decision {
@@ -296,20 +344,22 @@ pub struct Decision {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Phase {
     Nav,
-    Battle,
-    Settle,
+    Wait,
+    Dismiss,
     Done,
     FailSafe,
 }
 
-/// 刷理智 FSM。`on_obs` 每帧调用一次（LOW 节流下 ~4fps）。
+/// 任务 FSM 壳。`on_obs` 每帧调用一次（LOW 节流下 ~4fps）。
+/// 壳内零任务词汇：阶段触发屏 / 退出连点 / 完成屏 / 预算闸全部查 [TaskDef]。
 pub struct FarmFSM {
     pub config: FarmConfig,
+    def: &'static TaskDef,
     phase: Phase,
     round: u32,
-    sanity: Option<i64>,
-    battle_since_ms: u64,
-    settle_since_ms: u64,
+    count: Option<i64>,
+    wait_since_ms: u64,
+    dismiss_since_ms: u64,
     unknown_since_ms: Option<u64>,
     /// 路由器来源（静态表 / Lua 脚本，实验分支可注入）
     router: Box<dyn Router>,
@@ -335,20 +385,26 @@ struct LastEdge {
 }
 
 impl FarmFSM {
-    pub fn new(config: FarmConfig, now_ms: u64) -> Self {
-        FarmFSM::with_router(config, now_ms, Box::new(StaticRouter))
+    pub fn new(def: &'static TaskDef, config: FarmConfig, now_ms: u64) -> Self {
+        FarmFSM::with_router(def, config, now_ms, Box::new(StaticRouter::new(def)))
     }
 
-    pub fn with_router(config: FarmConfig, now_ms: u64, router: Box<dyn Router>) -> Self {
-        let sanity = config.initial_sanity.map(|s| s as i64);
+    pub fn with_router(
+        def: &'static TaskDef,
+        config: FarmConfig,
+        now_ms: u64,
+        router: Box<dyn Router>,
+    ) -> Self {
+        let count = config.initial_count.map(|s| s as i64);
         FarmFSM {
             config,
+            def,
             phase: Phase::Nav,
             round: 0,
-            sanity,
+            count,
             router,
-            battle_since_ms: now_ms,
-            settle_since_ms: now_ms,
+            wait_since_ms: now_ms,
+            dismiss_since_ms: now_ms,
             unknown_since_ms: None,
             last_edge: None,
             retries: 0,
@@ -361,8 +417,8 @@ impl FarmFSM {
     pub fn phase_name(&self) -> &'static str {
         match self.phase {
             Phase::Nav => "nav",
-            Phase::Battle => "battle",
-            Phase::Settle => "settle",
+            Phase::Wait => "wait",
+            Phase::Dismiss => "dismiss",
             Phase::Done => "done",
             Phase::FailSafe => "failsafe",
         }
@@ -375,18 +431,18 @@ impl FarmFSM {
     /// 当前阶段的帧率档位（plan §3.5/§7.4：转移即下发帧率模式）。
     pub fn frame_rate_mode(&self) -> FrameRateMode {
         match self.phase {
-            Phase::Nav | Phase::Settle => FrameRateMode::Low,
-            Phase::Battle | Phase::Done | Phase::FailSafe => FrameRateMode::Idle,
+            Phase::Nav | Phase::Dismiss => FrameRateMode::Low,
+            Phase::Wait | Phase::Done | Phase::FailSafe => FrameRateMode::Idle,
         }
     }
 
-    pub fn sanity_estimate(&self) -> Option<i64> {
-        self.sanity
+    pub fn count_estimate(&self) -> Option<i64> {
+        self.count
     }
 
     fn budget_ok(&self) -> bool {
-        match self.sanity {
-            Some(s) => s >= self.config.sanity_cost as i64,
+        match self.count {
+            Some(s) => s >= self.config.cost_per_round as i64,
             None => true,
         }
     }
@@ -412,8 +468,8 @@ impl FarmFSM {
                 action: Action::PauseCapture,
                 note: "failsafe: 需要人工介入（plan §7.4）".into(),
             },
-            Phase::Battle => self.on_battle(obs, now_ms),
-            Phase::Settle => self.on_settle(obs, now_ms),
+            Phase::Wait => self.on_wait(obs, now_ms),
+            Phase::Dismiss => self.on_dismiss(obs, now_ms),
             Phase::Nav => self.on_nav(obs, now_ms, view),
         }
     }
@@ -426,13 +482,15 @@ impl FarmFSM {
         now_ms: u64,
         view: Option<&crate::locate::FrameView>,
     ) -> Decision {
-        // 预算校验：开战前最后两道闸都查——只在 squad 查会漏（stage_detail 的
-        // SanityAtLeast 守卫失败后落入「无可用转移」死等，永远到不了收工）
-        if matches!(obs.screen, Some("stage_detail") | Some("squad")) && !self.budget_ok() {
+        // 预算闸：到达声明屏且计数不足 → 收工（多闸防漏——单闸失败后
+        // 守卫不满足会落入「无可用转移」死等，永远到不了收工）
+        if obs.screen.map(|s| self.def.budget_gates.contains(&s)).unwrap_or(false)
+            && !self.budget_ok()
+        {
             self.phase = Phase::Done;
             return Decision {
                 action: Action::DoNothing,
-                note: format!("理智不足（剩 {:?} < {}），收工", self.sanity, self.config.sanity_cost),
+                note: format!("预算不足（剩 {:?} < {}），收工", self.count, self.config.cost_per_round),
             };
         }
 
@@ -455,20 +513,20 @@ impl FarmFSM {
 
         self.unknown_since_ms = None;
 
-        if screen == "battle" {
-            self.phase = Phase::Battle;
-            self.battle_since_ms = now_ms;
-            self.spend_sanity();
+        if self.def.wait_screens.contains(&screen) {
+            self.phase = Phase::Wait;
+            self.wait_since_ms = now_ms;
+            self.spend_round();
             self.last_edge = None;
             self.retries = 0;
             self.issued_same_edge = 0;
             return Decision { action: Action::Wait { ms: 2000 }, note: "战斗开始".into() };
         }
-        if screen == "settlement" {
-            self.phase = Phase::Settle;
-            self.settle_since_ms = now_ms;
+        if self.def.dismiss_screens.contains(&screen) {
+            self.phase = Phase::Dismiss;
+            self.dismiss_since_ms = now_ms;
             self.last_issued_ms = now_ms; // 首击即起算节流窗口
-            return Decision { action: tap_px(1300, 610), note: "进入结算".into() };
+            return Decision { action: tap_px(self.def.dismiss_tap_px.0, self.def.dismiss_tap_px.1), note: "进入结算".into() };
         }
 
         // 上一步的核验窗口：settle 内等转场；窗口过了仍停在出发屏（或自环边
@@ -499,7 +557,7 @@ impl FarmFSM {
         // Lua 实验分支替换此入口，安全壳不变）
         let ctx = Ctx {
             screen: obs.screen,
-            sanity: self.sanity,
+            sanity: self.count,
             round: self.round,
             retries: self.retries,
         };
@@ -574,19 +632,23 @@ impl FarmFSM {
         }
     }
 
-    fn on_battle(&mut self, obs: Obs, now_ms: u64) -> Decision {
-        // 理智回复弹窗策略：允许且识别到 refill 屏 → 点确认由 T2 负责（M4）；
+    fn on_wait(&mut self, obs: Obs, now_ms: u64) -> Decision {
+        // 资源回复弹窗策略：允许且识别到 refill 屏 → 点确认由 T2 负责（M4）；
         // 不允许则按未知屏返回键处理（宁停不乱点）。
         match obs.screen {
-            Some("settlement") => {
-                self.phase = Phase::Settle;
-                self.settle_since_ms = now_ms;
+            Some(s) if self.def.dismiss_screens.contains(&s) => {
+                self.phase = Phase::Dismiss;
+                self.dismiss_since_ms = now_ms;
                 self.last_issued_ms = now_ms; // 首击即起算节流窗口
-                return Decision { action: tap_px(1300, 610), note: "战斗胜利 → 关闭结算".into() };
+                return Decision {
+                    action: tap_px(self.def.dismiss_tap_px.0, self.def.dismiss_tap_px.1),
+                    note: "战斗胜利 → 关闭结算".into(),
+                };
             }
-            Some("battle") | None => {}
+            Some(s) if self.def.wait_screens.contains(&s) => {}
+            None => {}
             Some(other) => {
-                // 战斗中出现的其他已知屏：弹窗或意外跳转
+                // 等待阶段出现的其他已知屏：弹窗或意外跳转
                 if !self.config.allow_refill {
                     self.unknown_since_ms.get_or_insert(now_ms);
                     if now_ms - self.unknown_since_ms.unwrap() > 20_000 {
@@ -600,7 +662,7 @@ impl FarmFSM {
                 }
             }
         }
-        if now_ms.saturating_sub(self.battle_since_ms) > self.config.battle_timeout_ms {
+        if now_ms.saturating_sub(self.wait_since_ms) > self.config.wait_timeout_ms {
             self.phase = Phase::FailSafe;
             return Decision {
                 action: Action::PauseCapture,
@@ -611,18 +673,18 @@ impl FarmFSM {
         Decision { action: Action::Wait { ms: 1000 }, note: "战斗进行中".into() }
     }
 
-    fn on_settle(&mut self, obs: Obs, now_ms: u64) -> Decision {
+    fn on_dismiss(&mut self, obs: Obs, now_ms: u64) -> Decision {
         match obs.screen {
-            Some("settlement") => {
-                // 结算页仍在：节流后继续点击关闭（掉落摘要可能多页；
+            Some(s) if self.def.dismiss_screens.contains(&s) => {
+                // 退出页仍在：节流后继续点击关闭（掉落摘要可能多页；
                 // 不节流会以帧率连点，真机上等于狂点）
-                if now_ms.saturating_sub(self.last_issued_ms) < SETTLE_TAP_INTERVAL_MS {
+                if now_ms.saturating_sub(self.last_issued_ms) < DISMISS_TAP_INTERVAL_MS {
                     return Decision { action: Action::Wait { ms: 500 }, note: "结算点击节流".into() };
                 }
                 self.last_issued_ms = now_ms;
-                Decision { action: tap_px(1300, 610), note: "关闭结算/掉落摘要".into() }
+                Decision { action: tap_px(self.def.dismiss_tap_px.0, self.def.dismiss_tap_px.1), note: "关闭结算/掉落摘要".into() }
             }
-            Some(s) if s == "ep01_map" || s == "home" => {
+            Some(s) if self.def.done_screens.contains(&s) => {
                 // 回到地图/主页：一轮完成
                 self.round += 1;
                 if self.round >= self.config.max_rounds {
@@ -644,40 +706,40 @@ impl FarmFSM {
                 };
             }
             Some(_) | None => {
-                // 掉落摘要多页/未知：低频继续点；超时基准是**进入结算的时刻**
-                // （用战斗开始时刻会把整场战斗耗时算进结算窗口）
-                if now_ms.saturating_sub(self.settle_since_ms) > SETTLE_TIMEOUT_MS {
+                // 掉落摘要多页/未知：低频继续点；超时基准是**进入退出的时刻**
+                // （用等待开始时刻会把整场等待耗时算进退出窗口）
+                if now_ms.saturating_sub(self.dismiss_since_ms) > DISMISS_TIMEOUT_MS {
                     self.phase = Phase::FailSafe;
                     return Decision { action: Action::PauseCapture, note: "结算退出超时 → FAIL_SAFE".into() };
                 }
-                if now_ms.saturating_sub(self.last_issued_ms) < SETTLE_TAP_INTERVAL_MS {
+                if now_ms.saturating_sub(self.last_issued_ms) < DISMISS_TAP_INTERVAL_MS {
                     return Decision { action: Action::Wait { ms: 500 }, note: "结算点击节流".into() };
                 }
                 self.last_issued_ms = now_ms;
-                Decision { action: tap_px(1300, 610), note: "继续点击离开结算".into() }
+                Decision { action: tap_px(self.def.dismiss_tap_px.0, self.def.dismiss_tap_px.1), note: "继续点击离开结算".into() }
             }
         }
     }
 
-    fn spend_sanity(&mut self) {
-        if let Some(s) = self.sanity.as_mut() {
-            *s -= self.config.sanity_cost as i64;
+    fn spend_round(&mut self) {
+        if let Some(s) = self.count.as_mut() {
+            *s -= self.config.cost_per_round as i64;
         }
     }
 
     /// OCR 校准入口：外部识别到理智数值时调用（plan §7.2 本地算术跟踪 + 校准）。
     pub fn calibrate_sanity(&mut self, value: u32) {
-        self.sanity = Some(value as i64);
+        self.count = Some(value as i64);
     }
 
     /// 恢复一律重同步（plan 铁律：不对暂停期间的世界做任何假设）。
     /// INTERACTIVE / TARGET_HIDDEN 恢复后调用：时间基线整体平移到 now
-    /// （否则暂停前的 battle/settle/unknown 计时会让恢复首帧即误判超时）；
-    /// 阶段/轮数/理智保留——它们是已完成的事实，不是对世界的假设。
+    /// （否则暂停前的 wait/dismiss/unknown 计时会让恢复首帧即误判超时）；
+    /// 阶段/轮数/计数保留——它们是已完成的事实，不是对世界的假设。
     pub fn resync(&mut self, now_ms: u64) {
         self.unknown_since_ms = None;
-        self.battle_since_ms = now_ms;
-        self.settle_since_ms = now_ms;
+        self.wait_since_ms = now_ms;
+        self.dismiss_since_ms = now_ms;
         self.last_issued_ms = now_ms;
         self.last_edge = None;
         self.retries = 0;
@@ -694,10 +756,24 @@ pub struct FarmTick {
     pub note: String,
     pub phase: String,
     pub rounds_done: u32,
-    /// 理智估算值；未校准时为 -1
-    pub sanity: i64,
+    /// 计数估算值（理智/次数等任务资源）；未校准时为 -1
+    pub count: i64,
     /// 本阶段建议帧率档位（plan §3.5）
     pub frame_rate: FrameRateMode,
+}
+
+/// 任务 id 未注册（宁停不乱点：拒绝启动，不猜测任务）。
+#[derive(uniffi::Error, Debug)]
+pub enum FarmError {
+    UnknownTask,
+}
+
+impl std::fmt::Display for FarmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FarmError::UnknownTask => write!(f, "任务 id 未注册"),
+        }
+    }
 }
 
 /// FarmFSM 的 FFI 门面：内部 Mutex 承载可变状态（UniFFI 导出对象不可 &mut self）。
@@ -714,19 +790,21 @@ pub struct FarmEngine {
 impl FarmEngine {
     #[uniffi::constructor]
     pub fn new(
+        task: String,
         config: FarmConfig,
         now_ms: u64,
         route_script: Option<String>,
         templates: Vec<Vec<u8>>,
-    ) -> Self {
+    ) -> Result<Self, FarmError> {
+        let def = task_def(&task).ok_or(FarmError::UnknownTask)?;
         let (router, backend): (Box<dyn Router>, &'static str) = match route_script.as_deref() {
-            None => (Box::new(StaticRouter), "static"),
+            None => (Box::new(StaticRouter::new(def)), "static"),
             Some(script) => match crate::lua_router::LuaRouter::new(script) {
                 Ok(l) => (Box::new(l), "lua"),
                 // 脚本坏 → 降级静态表（宁停不乱点：不用半残脚本决策）
                 Err(e) => {
                     eprintln!("mower-core: Lua 路由加载失败，降级静态表: {e}");
-                    (Box::new(StaticRouter), "static")
+                    (Box::new(StaticRouter::new(def)), "static")
                 }
             },
         };
@@ -739,7 +817,11 @@ impl FarmEngine {
             }
         }
         let pack = crate::locate::TemplatePack::from_entries(entries);
-        FarmEngine { inner: Mutex::new(FarmFSM::with_router(config, now_ms, router)), backend, pack }
+        Ok(FarmEngine {
+            inner: Mutex::new(FarmFSM::with_router(def, config, now_ms, router)),
+            backend,
+            pack,
+        })
     }
 
     /// 路由后端标识（Kotlin 侧显示与降级验证用）。
@@ -789,8 +871,8 @@ impl FarmEngine {
         self.inner.lock().unwrap().rounds_done()
     }
 
-    pub fn sanity_estimate(&self) -> i64 {
-        self.inner.lock().unwrap().sanity_estimate().unwrap_or(-1)
+    pub fn count_estimate(&self) -> i64 {
+        self.inner.lock().unwrap().count_estimate().unwrap_or(-1)
     }
 
     /// 当前建议帧率档位（plan §3.5）。
@@ -798,8 +880,8 @@ impl FarmEngine {
         self.inner.lock().unwrap().frame_rate_mode()
     }
 
-    /// OCR 校准入口（入场读一次理智即可）。
-    pub fn calibrate_sanity(&self, value: u32) {
+    /// OCR 校准入口（入场读一次计数即可）。
+    pub fn calibrate_count(&self, value: u32) {
         self.inner.lock().unwrap().calibrate_sanity(value);
     }
 
@@ -834,7 +916,7 @@ fn tick_of(fsm: &FarmFSM, d: Decision) -> FarmTick {
         note: d.note,
         phase: fsm.phase_name().to_string(),
         rounds_done: fsm.rounds_done(),
-        sanity: fsm.sanity_estimate().unwrap_or(-1),
+        count: fsm.count_estimate().unwrap_or(-1),
         frame_rate: fsm.frame_rate_mode(),
     }
 }
@@ -844,8 +926,8 @@ mod tests {
     use super::*;
 
     fn fsm() -> FarmFSM {
-        FarmFSM::new(
-            FarmConfig { sanity_cost: 6, max_rounds: 3, initial_sanity: Some(20), ..Default::default() },
+        FarmFSM::new(&FARM_1_7,
+            FarmConfig { cost_per_round: 6, max_rounds: 3, initial_count: Some(20), ..Default::default() },
             0,
         )
     }
@@ -869,8 +951,8 @@ mod tests {
 
         for screen in screens {
             // 重试次数置 0：此时该屏首个 RetriesBelow(n>0) 边成立
-            let mut f = FarmFSM::new(
-                FarmConfig { initial_sanity: Some(999), max_rounds: 10, ..Default::default() },
+            let mut f = FarmFSM::new(&FARM_1_7,
+                FarmConfig { initial_count: Some(999), max_rounds: 10, ..Default::default() },
                 0,
             );
             let mut now = 0u64;
@@ -892,8 +974,8 @@ mod tests {
     /// 守卫：理智不足时关卡页不应开战（预算闸在 stage_detail 即收工）
     #[test]
     fn guard_blocks_start_when_sanity_insufficient() {
-        let mut f = FarmFSM::new(
-            FarmConfig { sanity_cost: 6, initial_sanity: Some(3), max_rounds: 10, ..Default::default() },
+        let mut f = FarmFSM::new(&FARM_1_7,
+            FarmConfig { cost_per_round: 6, initial_count: Some(3), max_rounds: 10, ..Default::default() },
             0,
         );
         let mut now = 0u64;
@@ -938,8 +1020,8 @@ mod tests {
         // 编队屏 → 开战
         at(&mut f, "squad", &mut now);
         at(&mut f, "battle", &mut now); // 点击后屏幕变战斗 → 切相位
-        assert_eq!(f.phase, Phase::Battle);
-        assert_eq!(f.sanity_estimate(), Some(20 - 6));
+        assert_eq!(f.phase, Phase::Wait);
+        assert_eq!(f.count_estimate(), Some(20 - 6));
 
         now += 120_000;
         let d = f.on_obs(Obs { screen: Some("battle"), changed: true, now_ms: now }, now);
@@ -947,7 +1029,7 @@ mod tests {
 
         now += 60_000;
         let d = f.on_obs(Obs { screen: Some("settlement"), changed: true, now_ms: now }, now);
-        assert_eq!(f.phase, Phase::Settle);
+        assert_eq!(f.phase, Phase::Dismiss);
         assert!(matches!(d.action, Action::Tap { .. }));
     }
 
@@ -992,13 +1074,13 @@ mod tests {
         // 3 轮已到上限（max_rounds=3），且理智剩 2 < 6 → 收工
         let _ = at(&mut f, "squad", &mut now);
         assert_eq!(f.phase, Phase::Done);
-        assert_eq!(f.sanity_estimate(), Some(2));
+        assert_eq!(f.count_estimate(), Some(2));
     }
 
     /// 未知屏升级路径（2026-09-09 修正：先点弹窗取消位，再中央，最后返回键）。
     #[test]
     fn unknown_screen_escalates_then_failsafe() {
-        let mut f = FarmFSM::new(FarmConfig::default(), 0);
+        let mut f = FarmFSM::new(&FARM_1_7, FarmConfig::default(), 0);
         let mut now = 0u64;
         now += 3_000;
         f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now); // 未知 3s → 观察
@@ -1015,8 +1097,8 @@ mod tests {
     /// 停在 maintheme 时必须逐边推进：点标签 → 滑 ×3 → 点 EP01 卡片。
     #[test]
     fn carousel_edges_advance_on_stuck_screen() {
-        let mut f = FarmFSM::new(
-            FarmConfig { initial_sanity: Some(999), ..Default::default() },
+        let mut f = FarmFSM::new(&FARM_1_7,
+            FarmConfig { initial_count: Some(999), ..Default::default() },
             0,
         );
         let mut now = 0u64;
@@ -1035,8 +1117,8 @@ mod tests {
     /// 同一条边反复无进展：重发超过 step_retry_limit → FAIL_SAFE（宁停不乱点）。
     #[test]
     fn stuck_same_edge_escalates_to_failsafe() {
-        let mut f = FarmFSM::new(
-            FarmConfig { initial_sanity: Some(999), step_retry_limit: 2, ..Default::default() },
+        let mut f = FarmFSM::new(&FARM_1_7,
+            FarmConfig { initial_count: Some(999), step_retry_limit: 2, ..Default::default() },
             0,
         );
         let mut now = 0u64;
@@ -1053,8 +1135,8 @@ mod tests {
     /// 理智不足在 stage_detail 即收工（旧逻辑只查 squad，守卫失败后死等不到收工）。
     #[test]
     fn budget_stops_at_stage_detail() {
-        let mut f = FarmFSM::new(
-            FarmConfig { sanity_cost: 6, initial_sanity: Some(3), max_rounds: 10, ..Default::default() },
+        let mut f = FarmFSM::new(&FARM_1_7,
+            FarmConfig { cost_per_round: 6, initial_count: Some(3), max_rounds: 10, ..Default::default() },
             0,
         );
         let mut now = 0u64;
@@ -1086,8 +1168,8 @@ mod tests {
     /// 恢复一律重同步（2026-09-10 审查修复：暂停期间的墙钟会让恢复首帧误判超时）。
     #[test]
     fn resync_shifts_time_baselines() {
-        let mut f = FarmFSM::new(
-            FarmConfig { battle_timeout_ms: 240_000, initial_sanity: Some(99), ..Default::default() },
+        let mut f = FarmFSM::new(&FARM_1_7,
+            FarmConfig { wait_timeout_ms: 240_000, initial_count: Some(99), ..Default::default() },
             0,
         );
         let mut now = 0u64;
@@ -1101,13 +1183,13 @@ mod tests {
         f.resync(now);
         let d = f.on_obs(Obs { screen: Some("battle"), changed: true, now_ms: now + 1_000 }, now + 1_000);
         assert!(matches!(d.action, Action::Wait { .. }), "重同步后不应立刻超时: {:?}", d.action);
-        assert_eq!(f.phase, Phase::Battle);
+        assert_eq!(f.phase, Phase::Wait);
     }
 
     #[test]
     fn battle_timeout_triggers_failsafe() {
-        let mut f = FarmFSM::new(
-            FarmConfig { battle_timeout_ms: 10_000, initial_sanity: Some(99), ..Default::default() },
+        let mut f = FarmFSM::new(&FARM_1_7,
+            FarmConfig { wait_timeout_ms: 10_000, initial_count: Some(99), ..Default::default() },
             0,
         );
         let mut now = 0u64;
@@ -1126,15 +1208,15 @@ mod tests {
     fn ocr_calibration_updates_budget() {
         let mut f = fsm();
         f.calibrate_sanity(100);
-        assert_eq!(f.sanity_estimate(), Some(100));
-        f.spend_sanity();
-        assert_eq!(f.sanity_estimate(), Some(94));
+        assert_eq!(f.count_estimate(), Some(100));
+        f.spend_round();
+        assert_eq!(f.count_estimate(), Some(94));
     }
 
     #[test]
     fn max_rounds_completes() {
-        let mut f = FarmFSM::new(
-            FarmConfig { max_rounds: 2, initial_sanity: Some(999), ..Default::default() },
+        let mut f = FarmFSM::new(&FARM_1_7,
+            FarmConfig { max_rounds: 2, initial_count: Some(999), ..Default::default() },
             0,
         );
         let mut now = 0u64;
@@ -1163,13 +1245,14 @@ mod ffi_tests {
     #[test]
     fn farm_engine_drives_full_round_through_ffi_surface() {
         let engine = FarmEngine::new(
-            FarmConfig { max_rounds: 1, initial_sanity: Some(30), ..Default::default() },
+            "farm_1_7".into(),
+            FarmConfig { max_rounds: 1, initial_count: Some(30), ..Default::default() },
             0,
             None,
             vec![],
-        );
-        engine.calibrate_sanity(30);
-        assert_eq!(engine.sanity_estimate(), 30);
+        ).unwrap();
+        engine.calibrate_count(30);
+        assert_eq!(engine.count_estimate(), 30);
         assert_eq!(engine.phase(), "nav");
 
         let mut now = 0u64;
@@ -1187,11 +1270,11 @@ mod ffi_tests {
         // 下一帧看到战斗屏 → 切相位并扣理智
         now += 10_000;
         let t = engine.on_obs(Some("battle".into()), true, now);
-        assert_eq!(t.phase, "battle");
-        assert_eq!(t.sanity, 24);
+        assert_eq!(t.phase, "wait");
+        assert_eq!(t.count, 24);
         now += 60_000;
         let t = engine.on_obs(Some("settlement".into()), true, now);
-        assert_eq!(t.phase, "settle");
+        assert_eq!(t.phase, "dismiss");
         assert!(matches!(t.action, Action::Tap { .. }));
         now += 4_000;
         let t = engine.on_obs(Some("ep01_map".into()), true, now);
@@ -1206,11 +1289,12 @@ mod ffi_tests {
     fn lua_engine_drives_the_same_full_round() {
         const SCRIPT: &str = include_str!("../../app/src/main/assets/task_1_7.lua");
         let engine = FarmEngine::new(
-            FarmConfig { max_rounds: 1, initial_sanity: Some(30), ..Default::default() },
+            "farm_1_7".into(),
+            FarmConfig { max_rounds: 1, initial_count: Some(30), ..Default::default() },
             0,
             Some(SCRIPT.to_string()),
             vec![],
-        );
+        ).unwrap();
         assert_eq!(engine.route_backend(), "lua", "脚本应成功加载");
 
         let mut now = 0u64;
@@ -1224,11 +1308,11 @@ mod ffi_tests {
         assert!(matches!(t.action, Action::Tap { .. }), "编队屏应输出开战点击");
         now += 10_000;
         let t = engine.on_obs(Some("battle".into()), true, now);
-        assert_eq!(t.phase, "battle");
-        assert_eq!(t.sanity, 24);
+        assert_eq!(t.phase, "wait");
+        assert_eq!(t.count, 24);
         now += 60_000;
         let t = engine.on_obs(Some("settlement".into()), true, now);
-        assert_eq!(t.phase, "settle");
+        assert_eq!(t.phase, "dismiss");
         assert!(matches!(t.action, Action::Tap { .. }));
         now += 4_000;
         let t = engine.on_obs(Some("ep01_map".into()), true, now);
@@ -1248,7 +1332,7 @@ mod lua_router_tests {
     fn lua_routes_match_static_routes() {
         const SCRIPT: &str = include_str!("../../app/src/main/assets/task_1_7.lua");
         let mut lua = crate::lua_router::LuaRouter::new(SCRIPT).unwrap();
-        let mut stat = StaticRouter;
+        let mut stat = StaticRouter::new(&FARM_1_7);
 
         // NAV 表出现过的屏 + 一个未收录屏
         let mut screens: Vec<&str> = NAV_1_7.iter().map(|t| t.from).collect();
@@ -1276,7 +1360,7 @@ mod lua_router_tests {
     /// 坏脚本 → 降级静态表（宁停不乱点：不用半残脚本决策）
     #[test]
     fn broken_script_degrades_to_static() {
-        let engine = FarmEngine::new(FarmConfig::default(), 0, Some("function rou).unwrap_err".into()), vec![]);
+        let engine = FarmEngine::new("farm_1_7".into(), FarmConfig::default(), 0, Some("function rou).unwrap_err".into()), vec![]).unwrap();
         assert_eq!(engine.route_backend(), "static");
     }
 
@@ -1289,7 +1373,7 @@ mod lua_router_tests {
                 Err("boom".into())
             }
         }
-        let mut f = FarmFSM::with_router(FarmConfig::default(), 0, Box::new(BrokenRouter));
+        let mut f = FarmFSM::with_router(&FARM_1_7, FarmConfig::default(), 0, Box::new(BrokenRouter));
         let mut now = 0u64;
         for _ in 0..2 {
             now += 10_000;
@@ -1335,7 +1419,7 @@ end
         let view = crate::locate::FrameView { luma: &frame, w: fw, h: fh, pack: &pack };
 
         // 命中：先验给偏（40,40 像素中心=0.333/0.5）→ 解算仍应点真实中心
-        let mut f = FarmFSM::with_router(
+        let mut f = FarmFSM::with_router(&FARM_1_7,
             FarmConfig::default(),
             0,
             Box::new(crate::lua_router::LuaRouter::new(SCRIPT).unwrap()),
@@ -1354,7 +1438,7 @@ end
         // 未命中：模板不在帧内 → Wait + note 说明，不点、不记边
         let empty = crate::locate::TemplatePack::default();
         let empty_view = crate::locate::FrameView { luma: &frame, w: fw, h: fh, pack: &empty };
-        let mut f2 = FarmFSM::with_router(
+        let mut f2 = FarmFSM::with_router(&FARM_1_7,
             FarmConfig::default(),
             0,
             Box::new(crate::lua_router::LuaRouter::new(SCRIPT).unwrap()),
@@ -1382,7 +1466,7 @@ mod frame_rate_tests {
     /// plan §7.4：阶段转移即下发帧率模式。
     #[test]
     fn fsm_downsamples_during_battle_and_recovers_after() {
-        let mut f = FarmFSM::new(FarmConfig::default(), 0);
+        let mut f = FarmFSM::new(&FARM_1_7, FarmConfig::default(), 0);
         assert_eq!(f.frame_rate_mode(), FrameRateMode::Low, "导航期应 LOW");
 
         // 走到战斗
@@ -1408,8 +1492,8 @@ mod frame_rate_tests {
     /// FAIL_SAFE 后应降到 IDLE（不再空转烧电）
     #[test]
     fn failsafe_downsamples() {
-        let mut f = FarmFSM::new(
-            FarmConfig { battle_timeout_ms: 5_000, ..Default::default() },
+        let mut f = FarmFSM::new(&FARM_1_7,
+            FarmConfig { wait_timeout_ms: 5_000, ..Default::default() },
             0,
         );
         let mut now = 0u64;
@@ -1429,7 +1513,7 @@ mod frame_rate_tests {
     /// FarmTick 携带档位，Kotlin 单次回调即可完成动作+降帧
     #[test]
     fn tick_carries_frame_rate() {
-        let engine = FarmEngine::new(FarmConfig::default(), 0, None, vec![]);
+        let engine = FarmEngine::new("farm_1_7".into(), FarmConfig::default(), 0, None, vec![]).unwrap();
         let t = engine.on_obs(None, true, 1_000);
         assert_eq!(t.frame_rate, FrameRateMode::Low);
         assert_eq!(engine.frame_rate(), FrameRateMode::Low);
@@ -1444,7 +1528,7 @@ mod popup_strategy_tests {
     /// （真机踩坑：方舟退出确认框不响应返回键，只认点击）。
     #[test]
     fn unknown_screen_rotates_close_strategies() {
-        let mut f = FarmFSM::new(FarmConfig::default(), 0);
+        let mut f = FarmFSM::new(&FARM_1_7, FarmConfig::default(), 0);
         let mut now = 0u64;
         now += 5_000;
         f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
