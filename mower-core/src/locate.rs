@@ -40,7 +40,7 @@ impl TemplateEntry {
     }
 }
 
-/// 模板包：全部已知模板的注册表（来自 assets/templates/*.tpl）。
+/// 模板包：全部已知模板的注册表（来自 `.tpl` 素材；本地采集、不入库，见 .gitignore）。
 #[derive(Clone, Debug, Default)]
 pub struct TemplatePack {
     entries: Vec<TemplateEntry>,
@@ -304,13 +304,18 @@ mod tests {
         assert!(TemplatePack::parse(&flat).is_err());
     }
 
-    /// 仓库内已采的模板必须全部可解析（坏模板若混进 assets，真机上表现为
-    /// 「模板未命中 → 守卫失败」，排查成本远高于在这里挡住）。
+    /// 本地已采的模板必须全部可解析（坏模板只会在真机上表现为「模板未命中 →
+    /// 守卫失败」，排查成本远高于在这里挡住）。
+    ///
+    /// 模板不入库（`.tpl` 内是游戏画面派生的亮度面，属采集素材，见 .gitignore），
+    /// 所以仓库里通常没有这个目录——目录缺失时跳过，不当作失败；存在则必须全部合格。
     #[test]
-    fn shipped_templates_parse_and_are_usable() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../app/src/main/assets/templates");
-        assert!(dir.is_dir(), "模板目录缺失: {}", dir.display());
+    fn local_templates_parse_and_are_usable() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../training/templates");
+        if !dir.is_dir() {
+            eprintln!("跳过：{} 不存在（模板为本地采集素材，不入库）", dir.display());
+            return;
+        }
         let mut names = Vec::new();
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
@@ -323,7 +328,6 @@ mod tests {
             assert!(t.is_usable(), "{} 方差过小，无法定位", path.display());
             names.push(t.name.clone());
         }
-        assert!(!names.is_empty(), "模板包为空");
         // 重名会让整包被弃用（TemplatePack::from_entries），必须在这里拦住
         let mut sorted = names.clone();
         sorted.sort();

@@ -92,14 +92,19 @@ case "$cmd" in
       "${A[@]}" push "$ROOT/app/src/main/assets/task_1_7.lua" "$EXT/task_1_7.lua" >/dev/null
       echo "已推送 task_1_7.lua"
     fi
-    if ls "$ROOT"/app/src/main/assets/templates/*.tpl >/dev/null 2>&1; then
+    # 模板为本地采集素材（不入库）：优先 training/templates/，其次旧的 assets 位置
+    tpl_dir="$ROOT/training/templates"
+    [ -d "$tpl_dir" ] || tpl_dir="$ROOT/app/src/main/assets/templates"
+    if ls "$tpl_dir"/*.tpl >/dev/null 2>&1; then
       # 先清空设备侧目录：否则删掉的模板会残留在设备上继续生效，排查时极易误判
       "${A[@]}" shell rm -rf "$EXT/templates" >/dev/null
       "${A[@]}" shell mkdir -p "$EXT/templates" >/dev/null
-      for f in "$ROOT"/app/src/main/assets/templates/*.tpl; do
+      for f in "$tpl_dir"/*.tpl; do
         "${A[@]}" push "$f" "$EXT/templates/" >/dev/null
       done
-      echo "已推送 templates/（$(ls "$ROOT"/app/src/main/assets/templates/*.tpl | wc -l) 个）"
+      echo "已推送 templates/（$(ls "$tpl_dir"/*.tpl | wc -l) 个，来源 ${tpl_dir##*/}）"
+    else
+      echo "未找到模板（$tpl_dir），跳过 templates 推送"
     fi
     bc --es cmd reload; sleep 1
     "${A[@]}" shell logcat -d -s Mower:I | grep -E "农场已重建|指纹库|模板包" | tail -3 ;;

@@ -10,7 +10,7 @@
 --   settle_ms：发出后等待转场的核验窗口（重复观测会被 Rust 壳节流）
 --   模板定位（ADR-0003，推荐新写法）：tap_tpl(name, x, y, to, settle_ms)，
 --     x/y 为基准像素先验中心；安全壳在帧上现场解算模板，**命中才点解算位置**，
---     未命中按守卫失败处理（绝不盲点先验）。模板包 = assets/templates/*.tpl。
+--     未命中按守卫失败处理（绝不盲点先验）。模板包 = training/templates/（本地采集素材，不入库），由 mowerctl.sh sync 推到设备。
 --   本表当前全部为坐标行（模板素材待真机采集后逐行替换为 tap_tpl）。
 
 local function tap(x, y, to, settle_ms) return tap_px(x, y, to, settle_ms) end

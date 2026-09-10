@@ -131,11 +131,17 @@ uv run --with pillow training/collect/fingerprint.py /tmp/frame_<n>.png <屏名>
 # 1. dump 两帧（确认目标区域在动画帧间是否稳定；可用逐像素差值挑稳定区）
 # 2. 裁模板（工具会报方差与饱和告警，并打印先验坐标）
 uv run --with pillow training/collect/make_template.py <frame.png> x0 y0 x1 y1 <名字> \
-    app/src/main/assets/templates/<名字>.tpl
+    training/templates/<名字>.tpl
 # 3. 把输出里的先验坐标填进 NAV 表 / task_1_7.lua 的 tap_tpl
 ```
 
-`cargo test` 会校验仓库内所有 `.tpl` 可解析、方差达标、无重名。
+`cargo test` 会校验本地 `training/templates/` 下的所有 `.tpl` 可解析、方差达标、无重名
+（目录不存在则跳过）。
+
+**模板不入库**，与 `training/data/`、`training/packs/` 同一策略：`.tpl` 里是游戏画面
+派生的亮度面，属采集素材。运行时由 `mowerctl.sh sync` 推到设备外部目录加载
+（`readTemplates()` 外部目录优先），所以仓库里没有 .tpl 也能正常构建与运行，
+只是没有模板可用（`tap_tpl` 会按守卫失败停机）。
 
 ## 决策路由（实验分支：`experiment/lua-decision`）
 
@@ -152,7 +158,7 @@ App 日志会报告 `route=static/lua`）：
 `tap_px(x, y, to, settle)` 写的是 2656×1220 基准像素；模板行
 `tap_tpl(name, x, y, to, settle)` 由安全壳在帧上现场解算——**命中才点
 解算位置**，未命中按守卫失败处理（绝不盲点先验）。模板包 =
-`assets/templates/*.tpl`（从 dump 帧裁剪，格式见 ADR-0003）。当前已入库
+`training/templates/` 下的 .tpl（从 dump 帧裁剪，格式见 ADR-0003）。当前本地已采
 `ep01_card`（轮播 EP01 卡片），其余待采；未用模板的动作仍是坐标行。
 
 阶段词汇（壳的五阶段，面板/日志通用）：
