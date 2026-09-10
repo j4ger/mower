@@ -28,6 +28,7 @@ docs/
 
 - [ADR-0001](adr/0001-ocr-engine-pp-ocrv6.md) OCR 引擎选型：PP-OCRv4/v5 → v6（2026-09）
 - [ADR-0002](adr/0002-fsm-state-driven-nav.md) 任务状态机：状态驱动导航图 + 守卫条件（2026-09）
+- [ADR-0003](adr/0003-locator-pipeline-no-dsl.md) 决策层扩展：任务表数据化（无 DSL）+ 定位器管线（2026-09）
 
 ## 其他文档
 

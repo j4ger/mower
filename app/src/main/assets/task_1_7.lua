@@ -8,9 +8,10 @@
 --   坐标书写用 tap_px/swipe_px（Rust 注入的基准像素换算，与
 --   docs/battleflow-1-7.md 逐条对照，基准 2656×1220）
 --   settle_ms：发出后等待转场的核验窗口（重复观测会被 Rust 壳节流）
---
--- 语义（必须与静态表一致，测试 lua_routes_match_static_routes 护航）：
---   同屏多条边按声明顺序取首个满足者；retries = 本屏连续未推进次数。
+--   模板定位（ADR-0003，推荐新写法）：tap_tpl(name, x, y, to, settle_ms)，
+--     x/y 为基准像素先验中心；安全壳在帧上现场解算模板，**命中才点解算位置**，
+--     未命中按守卫失败处理（绝不盲点先验）。模板包 = assets/templates/*.tpl。
+--   本表当前全部为坐标行（模板素材待真机采集后逐行替换为 tap_tpl）。
 
 local function tap(x, y, to, settle_ms) return tap_px(x, y, to, settle_ms) end
 local function swipe(x0, y0, x1, y1, ms, to, settle_ms)

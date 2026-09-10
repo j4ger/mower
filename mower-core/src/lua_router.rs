@@ -73,6 +73,12 @@ end
 back_px = function(to, settle_ms)
   return { action = "back", to = to, settle_ms = settle_ms }
 end
+-- 模板定位点击（ADR-0003）：name=模板名，x/y 为基准像素先验中心；
+-- 安全壳在帧上现场解算，未命中按守卫失败处理（不盲点先验）
+tap_tpl = function(name, x, y, to, settle_ms)
+  return { action = "tap_tpl", name = name,
+           px = x / NAV_BASE_W, py = y / NAV_BASE_H, to = to, settle_ms = settle_ms }
+end
 "#;
 
 impl Router for LuaRouter {
@@ -110,19 +116,24 @@ fn parse_route(t: &mlua::Table) -> Result<RouteOut, String> {
     let action_kind: String = t.get("action").map_err(|_| "lua: 缺字段 action".to_string())?;
     let to: String = t.get("to").map_err(|_| "lua: 缺字段 to".to_string())?;
     let settle_ms = get_f("settle_ms")? as u64;
-    let action = match action_kind.as_str() {
-        "tap" => Action::Tap { x: get_f("x")?, y: get_f("y")? },
-        "swipe" => Action::Swipe {
+    use crate::farm::RouteAct;
+    let act = match action_kind.as_str() {
+        "tap" => RouteAct::Act(Action::Tap { x: get_f("x")?, y: get_f("y")? }),
+        "swipe" => RouteAct::Act(Action::Swipe {
             x0: get_f("x0")?,
             y0: get_f("y0")?,
             x1: get_f("x1")?,
             y1: get_f("y1")?,
             ms: get_f("ms")? as u32,
+        }),
+        "back" => RouteAct::Act(Action::Back),
+        "tap_tpl" => RouteAct::TapTpl {
+            name: t.get("name").map_err(|_| "lua: 缺字段 name".to_string())?,
+            prior: (get_f("px")?, get_f("py")?),
         },
-        "back" => Action::Back,
         other => return Err(format!("lua: 未知动作 {other}")),
     };
-    Ok(RouteOut { action, to, settle_ms })
+    Ok(RouteOut { act, to, settle_ms })
 }
 
 #[cfg(test)]

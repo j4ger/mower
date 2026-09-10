@@ -401,6 +401,7 @@ class CaptureService : Service() {
                         stepRetryLimit = 2u,
                     ),
                     routeScript = readRouteScript(),
+                    templates = readTemplates(),
                     dispatch = ::dispatchFarmAction,
                     onProgress = { tick ->
                         RuntimeBus.update {
@@ -698,6 +699,13 @@ class CaptureService : Service() {
         return runCatching { assets.open("task_1_7.lua").bufferedReader().use { it.readText() } }
             .getOrNull()
     }
+
+    /** 读模板包（assets 的 templates 目录下各 .tpl；目录缺失 = 空包）。 */
+    private fun readTemplates(): List<ByteArray> = runCatching {
+        assets.list("templates")?.mapNotNull { name ->
+            runCatching { assets.open("templates/$name").use { it.readBytes() } }.getOrNull()
+        } ?: emptyList()
+    }.getOrDefault(emptyList())
 
     // ---------- INTERACTIVE：展开即暂停（plan §4.2） ----------
 

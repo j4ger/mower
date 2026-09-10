@@ -185,10 +185,20 @@ pub static NAV_1_7: &[Transition] = &[
 /// 一条路由决策：动作 + 预期屏 + 转场稳定窗口（路由表行的运行期投影）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct RouteOut {
-    pub action: Action,
+    pub act: RouteAct,
     /// 预期到达屏（诊断与边核验用）
     pub to: String,
     pub settle_ms: u64,
+}
+
+/// 路由行动作：直接动作，或待现场解算的模板定位点击（ADR-0003 定位器管线）。
+#[derive(Clone, Debug, PartialEq)]
+pub enum RouteAct {
+    Act(Action),
+    /// 点「语义目标」而非坐标：name = 模板名，prior = 归一化先验中心
+    /// （区域由安全壳按先验 ± 模板尺寸×3 推导）。未命中按守卫失败处理，
+    /// **绝不回退盲点先验**——盲点正是定位器要消灭的东西。
+    TapTpl { name: String, prior: (f64, f64) },
 }
 
 /// 路由器：把「屏幕 + 上下文」翻译为路由行。
@@ -208,7 +218,7 @@ impl Router for StaticRouter {
             .iter()
             .find(|tr| tr.from == s && tr.when.eval(ctx))
             .map(|tr| RouteOut {
-                action: tr.act.action(),
+                act: RouteAct::Act(tr.act.action()),
                 to: tr.to.to_string(),
                 settle_ms: tr.settle_ms,
             }))
@@ -383,6 +393,16 @@ impl FarmFSM {
 
     /// 每帧推进。FSM 只在有新观测时被调用；动作发出后进入等待核验窗口。
     pub fn on_obs(&mut self, obs: Obs, now_ms: u64) -> Decision {
+        self.on_obs_view(obs, now_ms, None)
+    }
+
+    /// 同 [on_obs]，附本帧感知面（TapTpl 定位解算需要；纯逻辑测试传 None）。
+    pub fn on_obs_view(
+        &mut self,
+        obs: Obs,
+        now_ms: u64,
+        view: Option<&crate::locate::FrameView>,
+    ) -> Decision {
         match self.phase {
             Phase::Done => Decision {
                 action: Action::DoNothing,
@@ -394,13 +414,18 @@ impl FarmFSM {
             },
             Phase::Battle => self.on_battle(obs, now_ms),
             Phase::Settle => self.on_settle(obs, now_ms),
-            Phase::Nav => self.on_nav(obs, now_ms),
+            Phase::Nav => self.on_nav(obs, now_ms, view),
         }
     }
 
     /// 状态驱动导航：按当前识别屏查边表决定动作。
     /// 无论从哪来、被什么打断，只要认出屏幕就能续推（天然可恢复）。
-    fn on_nav(&mut self, obs: Obs, now_ms: u64) -> Decision {
+    fn on_nav(
+        &mut self,
+        obs: Obs,
+        now_ms: u64,
+        view: Option<&crate::locate::FrameView>,
+    ) -> Decision {
         // 预算校验：开战前最后两道闸都查——只在 squad 查会漏（stage_detail 的
         // SanityAtLeast 守卫失败后落入「无可用转移」死等，永远到不了收工）
         if matches!(obs.screen, Some("stage_detail") | Some("squad")) && !self.budget_ok() {
@@ -483,6 +508,23 @@ impl FarmFSM {
         match matched {
             Ok(Some(out)) => {
                 self.router_errors = 0;
+                // TapTpl 现场解算（ADR-0003）：模板命中 → 点解算位置；
+                // 未命中 → 本帧不动作（不盲点先验），等同守卫失败由
+                // 未推进机制自然升级。
+                let resolved = match out.act {
+                    RouteAct::Act(a) => Ok(a),
+                    RouteAct::TapTpl { name, prior } => match view {
+                        None => Err(format!("tap_tpl {name}: 本帧无感知面")),
+                        Some(v) => v
+                            .resolve(&name, prior)
+                            .map(|(x, y)| Action::Tap { x, y })
+                            .ok_or_else(|| format!("tap_tpl {name}: 模板未命中")),
+                    },
+                };
+                let action = match resolved {
+                    Ok(a) => a,
+                    Err(e) => return Decision { action: Action::Wait { ms: 500 }, note: e },
+                };
                 // 同一条边重发多次仍无进展 → 升级 FAIL_SAFE（宁停不乱点；
                 // 轮播序列的每条边只发一次，不受此限制）
                 let same = self
@@ -511,7 +553,7 @@ impl FarmFSM {
                     to: out.to.clone(),
                     settle_ms: out.settle_ms,
                 });
-                Decision { action: out.action, note: format!("{screen} → {}", out.to) }
+                Decision { action, note: format!("{screen} → {}", out.to) }
             }
             Ok(None) => Decision {
                 action: Action::Wait { ms: 500 },
@@ -664,12 +706,19 @@ pub struct FarmEngine {
     inner: Mutex<FarmFSM>,
     /// 路由后端标识（"static" / "lua"），供 Kotlin 侧诊断显示
     backend: &'static str,
+    /// 模板包（TapTpl 定位用；空包 = 定位降级为守卫失败）
+    pack: crate::locate::TemplatePack,
 }
 
 #[uniffi::export]
 impl FarmEngine {
     #[uniffi::constructor]
-    pub fn new(config: FarmConfig, now_ms: u64, route_script: Option<String>) -> Self {
+    pub fn new(
+        config: FarmConfig,
+        now_ms: u64,
+        route_script: Option<String>,
+        templates: Vec<Vec<u8>>,
+    ) -> Self {
         let (router, backend): (Box<dyn Router>, &'static str) = match route_script.as_deref() {
             None => (Box::new(StaticRouter), "static"),
             Some(script) => match crate::lua_router::LuaRouter::new(script) {
@@ -681,7 +730,16 @@ impl FarmEngine {
                 }
             },
         };
-        FarmEngine { inner: Mutex::new(FarmFSM::with_router(config, now_ms, router)), backend }
+        // 坏模板宁可丢掉也不带病定位：逐个解析，失败项丢弃并记录
+        let mut entries = Vec::new();
+        for blob in &templates {
+            match crate::locate::TemplatePack::parse(blob) {
+                Ok(e) => entries.push(e),
+                Err(e) => eprintln!("mower-core: 丢弃坏模板（TapTpl 对其不可用）: {e}"),
+            }
+        }
+        let pack = crate::locate::TemplatePack::from_entries(entries);
+        FarmEngine { inner: Mutex::new(FarmFSM::with_router(config, now_ms, router)), backend, pack }
     }
 
     /// 路由后端标识（Kotlin 侧显示与降级验证用）。
@@ -691,12 +749,36 @@ impl FarmEngine {
 
     /// 每帧喂观测。`screen` 为 None 表示 T1 未识别（未知屏）。
     pub fn on_obs(&self, screen: Option<String>, changed: bool, now_ms: u64) -> FarmTick {
-        let mut fsm = self.inner.lock().unwrap();
-        let d = fsm.on_obs(
-            Obs { screen: screen.as_deref(), changed, now_ms },
-            now_ms,
-        );
-        tick_of(&fsm, d)
+        self.on_obs_impl(screen, changed, now_ms, None)
+    }
+
+    /// 每帧喂完整帧：识别屏由 Kotlin 传入（ScreenClassifier 已跨 FFI），
+    /// 帧在此转亮度面供 TapTpl 现场解算——模板定位不出 Rust 边界。
+    pub fn on_frame(
+        &self,
+        frame: Vec<u8>,
+        width: u32,
+        height: u32,
+        screen: Option<String>,
+        changed: bool,
+        now_ms: u64,
+    ) -> FarmTick {
+        // 帧尺寸校验失败 = 定位不可用（本帧按无感知面处理，不中止决策）
+        let luma;
+        let view = if self.pack.is_empty()
+            || frame.len() != width as usize * height as usize * 4
+        {
+            None
+        } else {
+            luma = crate::perception::rgba_to_luma(&frame);
+            Some(crate::locate::FrameView {
+                luma: &luma,
+                w: width,
+                h: height,
+                pack: &self.pack,
+            })
+        };
+        self.on_obs_impl(screen, changed, now_ms, view)
     }
 
     pub fn phase(&self) -> String {
@@ -724,6 +806,25 @@ impl FarmEngine {
     /// 恢复一律重同步（INTERACTIVE / TARGET_HIDDEN 恢复后由 Kotlin 调用）。
     pub fn resync(&self, now_ms: u64) {
         self.inner.lock().unwrap().resync(now_ms);
+    }
+}
+
+impl FarmEngine {
+    /// 内部推进（不出 FFI 面）：on_obs/on_frame 共用。
+    fn on_obs_impl(
+        &self,
+        screen: Option<String>,
+        changed: bool,
+        now_ms: u64,
+        view: Option<crate::locate::FrameView>,
+    ) -> FarmTick {
+        let mut fsm = self.inner.lock().unwrap();
+        let d = fsm.on_obs_view(
+            Obs { screen: screen.as_deref(), changed, now_ms },
+            now_ms,
+            view.as_ref(),
+        );
+        tick_of(&fsm, d)
     }
 }
 
@@ -1065,6 +1166,7 @@ mod ffi_tests {
             FarmConfig { max_rounds: 1, initial_sanity: Some(30), ..Default::default() },
             0,
             None,
+            vec![],
         );
         engine.calibrate_sanity(30);
         assert_eq!(engine.sanity_estimate(), 30);
@@ -1107,6 +1209,7 @@ mod ffi_tests {
             FarmConfig { max_rounds: 1, initial_sanity: Some(30), ..Default::default() },
             0,
             Some(SCRIPT.to_string()),
+            vec![],
         );
         assert_eq!(engine.route_backend(), "lua", "脚本应成功加载");
 
@@ -1173,7 +1276,7 @@ mod lua_router_tests {
     /// 坏脚本 → 降级静态表（宁停不乱点：不用半残脚本决策）
     #[test]
     fn broken_script_degrades_to_static() {
-        let engine = FarmEngine::new(FarmConfig::default(), 0, Some("function rou).unwrap_err".into()));
+        let engine = FarmEngine::new(FarmConfig::default(), 0, Some("function rou).unwrap_err".into()), vec![]);
         assert_eq!(engine.route_backend(), "static");
     }
 
@@ -1197,6 +1300,72 @@ mod lua_router_tests {
         let d = f.on_obs(Obs { screen: Some("home"), changed: true, now_ms: now }, now);
         assert_eq!(d.action, Action::PauseCapture);
         assert_eq!(f.phase, Phase::FailSafe);
+    }
+
+    /// 定位器端到端（ADR-0003）：Lua 路由行 tap_tpl → 安全壳现场解算。
+    /// 命中：点**解算出的模板中心**（不是先验坐标）；
+    /// 未命中：本帧不动作（等价守卫失败），绝不盲点先验。
+    #[test]
+    fn tap_tpl_resolves_on_frame_or_declines() {
+        // 先验 (928/2656, 671/1220) ≈ 帧内 (0.35, 0.55)——**故意给偏**
+        // （真实中心 0.5/0.425），验证安全壳按解算结果而非先验点击
+        const SCRIPT: &str = r#"
+function route(o)
+  if o.screen == "home" then return tap_tpl("btn_x", 928, 671, "terminal", 2500) end
+  return nil
+end
+"#;
+        // 合成帧：120×80，16×8 模板位于 (52,30)，中央亮块与模板一致 → 真实中心 (60,34)
+        let (fw, fh) = (120u32, 80u32);
+        let mut frame = vec![20u8; (fw * fh) as usize];
+        for y in 32..36 {
+            for x in 55..65 {
+                frame[y as usize * fw as usize + x as usize] = 190;
+            }
+        }
+        let mut tpl = b"btn_x 16 8 0.4333 0.3750 0.1333 0.1000\n".to_vec();
+        let mut luma = Vec::new();
+        for y in 30..38u32 {
+            for x in 52..68u32 {
+                luma.push(if (32..36).contains(&y) && (55..65).contains(&x) { 190 } else { 20 });
+            }
+        }
+        tpl.extend_from_slice(&luma);
+        let pack = crate::locate::TemplatePack::from_entries(vec![crate::locate::TemplatePack::parse(&tpl).unwrap()]);
+        let view = crate::locate::FrameView { luma: &frame, w: fw, h: fh, pack: &pack };
+
+        // 命中：先验给偏（40,40 像素中心=0.333/0.5）→ 解算仍应点真实中心
+        let mut f = FarmFSM::with_router(
+            FarmConfig::default(),
+            0,
+            Box::new(crate::lua_router::LuaRouter::new(SCRIPT).unwrap()),
+        );
+        let d = f.on_obs_view(
+            Obs { screen: Some("home"), changed: true, now_ms: 10_000 },
+            10_000,
+            Some(&view),
+        );
+        assert!(
+            matches!(d.action, Action::Tap { x, y }
+                if (x - 0.5).abs() < 0.02 && (y - 0.425).abs() < 0.02),
+            "命中应点解算中心: {:?} ({})", d.action, d.note
+        );
+
+        // 未命中：模板不在帧内 → Wait + note 说明，不点、不记边
+        let empty = crate::locate::TemplatePack::default();
+        let empty_view = crate::locate::FrameView { luma: &frame, w: fw, h: fh, pack: &empty };
+        let mut f2 = FarmFSM::with_router(
+            FarmConfig::default(),
+            0,
+            Box::new(crate::lua_router::LuaRouter::new(SCRIPT).unwrap()),
+        );
+        let d = f2.on_obs_view(
+            Obs { screen: Some("home"), changed: true, now_ms: 10_000 },
+            10_000,
+            Some(&empty_view),
+        );
+        assert!(matches!(d.action, Action::Wait { .. }), "未命中不应点击: {:?}", d.action);
+        assert!(d.note.contains("未命中"), "note 应说明未命中: {}", d.note);
     }
 }
 
@@ -1260,7 +1429,7 @@ mod frame_rate_tests {
     /// FarmTick 携带档位，Kotlin 单次回调即可完成动作+降帧
     #[test]
     fn tick_carries_frame_rate() {
-        let engine = FarmEngine::new(FarmConfig::default(), 0, None);
+        let engine = FarmEngine::new(FarmConfig::default(), 0, None, vec![]);
         let t = engine.on_obs(None, true, 1_000);
         assert_eq!(t.frame_rate, FrameRateMode::Low);
         assert_eq!(engine.frame_rate(), FrameRateMode::Low);

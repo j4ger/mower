@@ -22,14 +22,17 @@ class FarmDriver(
     config: FarmConfig,
     /** 决策路由脚本；null = 静态边表（默认） */
     routeScript: String?,
+    /** 模板包（.tpl 原始字节，TapTpl 定位用；空 = 定位不可用） */
+    templates: List<ByteArray>,
     /** 动作执行回调：Tap/Swipe 已换算为屏幕坐标；返回是否成功。 */
     private val dispatch: (Action) -> Unit,
     private val onProgress: (FarmTick) -> Unit,
 ) {
     private val configCopy: FarmConfig = config
+    private val templatesCopy: List<ByteArray> = templates
     private val classifier: ScreenClassifier?
     @Volatile
-    private var engine: FarmEngine = FarmEngine(config, nowMs(), routeScript)
+    private var engine: FarmEngine = FarmEngine(config, nowMs(), routeScript, templates)
     private var lastTick: FarmTick? = null
     private var paused = false
 
@@ -37,7 +40,7 @@ class FarmDriver(
         classifier = runCatching { ScreenClassifier.fromDbText(dbText) }
             .onFailure { Log.e(TAG, "指纹库加载失败，农场模式不可用: ${it.message}") }
             .getOrNull()
-        Log.i(TAG, "FarmDriver init: ${classifier?.screenCount() ?: 0} 个屏幕, route=${engine.routeBackend()}")
+        Log.i(TAG, "FarmDriver init: ${classifier?.screenCount() ?: 0} 个屏幕, ${templates.size} 模板, route=${engine.routeBackend()}")
     }
 
     val available: Boolean get() = classifier != null
@@ -50,7 +53,7 @@ class FarmDriver(
      * 不重启捕获、不重新授权——这是 Lua 路由的免重编译迭代收益。
      */
     fun reload(routeScript: String?) {
-        engine = FarmEngine(configCopy, nowMs(), routeScript)
+        engine = FarmEngine(configCopy, nowMs(), routeScript, templatesCopy)
         lastTick = null
         RuntimeBus.log("农场路由热换 → ${engine.routeBackend()}")
     }
@@ -94,8 +97,8 @@ class FarmDriver(
             null
         }
 
-        // 边表驱动：喂观测即出动作（认屏即推，无需单独"发步"）
-        val tick = engine.onObs(screen, changed = true, nowMs = now)
+        // 边表驱动：喂完整帧（TapTpl 定位在 Rust 侧现场解算，找到才点）
+        val tick = engine.onFrame(frame, width.toUInt(), height.toUInt(), screen, changed = true, nowMs = now)
         handle(tick)
         return screen
     }
