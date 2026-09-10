@@ -6,7 +6,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-DEV="${DEV:-e11d78a9}"
+# 设备探测：DEV 可覆盖；缺省取第一台在线设备
+DEV="${DEV:-$(nix develop .#android -c adb devices 2>/dev/null | awk '$2=="device"{print $1; exit}')}"
+[ -n "$DEV" ] || { echo "无在线设备（adb devices 为空），或设置 DEV=serial" >&2; exit 1; }
 SELF="dev.j4ger.mower/dev.j4ger.mower.accessibility.MowerAccessibilityService"
 MIUI="com.miui.securitycenter/com.miui.gamebooster.gbservices.AntiMsgAccessibilityService"
 APK="app/build/outputs/apk/debug/app-debug.apk"

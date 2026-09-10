@@ -54,6 +54,11 @@ class CaptureService : Service() {
     private var framesProcessed = 0L
     private var screenOff = false
     private var autoResumeRunnable: Runnable? = null
+    /** 手动转储请求（调试页 / CLI dump）：下一帧无条件落盘。 */
+    @Volatile
+    private var dumpRequested = false
+    /** 最近一次上报到 RuntimeBus 的屏幕 id（变化才更新/记流水，避免每帧刷写）。 */
+    private var lastReportedScreen: String? = null
     /** 授权结果暂存（拉起游戏后异步建流时使用；MediaProjection 授权有时效）。 */
     private var pendingResultCode = Int.MIN_VALUE
     private var pendingResultData: Intent? = null
@@ -70,11 +75,13 @@ class CaptureService : Service() {
             if (!interactiveNow && !screenOff) {
                 screenOff = true
                 RuntimeBus.update { it.copy(targetHidden = true, message = "屏幕熄灭——挂起中") }
+                RuntimeBus.log("看门狗：屏幕熄灭 → 挂起（TARGET_HIDDEN）")
                 Log.i(TAG, "watchdog: screen off → suspend")
             } else if (interactiveNow && screenOff) {
                 screenOff = false
-                core?.reset() // 恢复一律重同步，不对暂停期间的世界做假设
+                core?.reset() // 恢复一律重同步，不对暂停期间的世界做任何假设
                 RuntimeBus.update { it.copy(targetHidden = false, message = "已恢复（重同步）") }
+                RuntimeBus.log("看门狗：亮屏 → 重同步恢复")
                 Log.i(TAG, "watchdog: screen on → resync")
             }
             if (!screenOff) {
@@ -112,12 +119,14 @@ class CaptureService : Service() {
                     a11yWasDown = true
                     Log.e(TAG, "a11y 断连 → 暂停动作（等待恢复）")
                     RuntimeBus.update { it.copy(message = "无障碍服务被系统关闭——恢复中…") }
+                    RuntimeBus.log("无障碍断连（MIUI 抢占？）→ 暂停动作，等待 adb 恢复")
                     farm?.pause()
                 }
             } else if (connected && a11yWasDown) {
                 a11yWasDown = false
                 Log.i(TAG, "a11y 已恢复 → 续跑")
                 RuntimeBus.update { it.copy(message = "无障碍已恢复，继续除草") }
+                RuntimeBus.log("无障碍已恢复 → 续跑")
                 farm?.resume()
                 MowerAccessibilityService.instance?.setBorder(RuntimeBus.state.value.border)
             }
@@ -175,6 +184,7 @@ class CaptureService : Service() {
             RuntimeBus.update { it.copy(message = "正在启动游戏…") }
             val ok = dev.j4ger.mower.GameLauncher.launch(this, gamePkg)
             Log.i(TAG, "launch game $gamePkg → $ok")
+            RuntimeBus.log(if (ok) "拉起游戏 $gamePkg，等待前台就绪" else "无法启动游戏，请手动打开")
             if (ok) {
                 // 事件驱动等待游戏前台（无障碍窗口事件 + ActivityManager 双信号），
                 // 就绪后建流——不做时间猜测。
@@ -230,16 +240,9 @@ class CaptureService : Service() {
             PendingIntent.FLAG_IMMUTABLE,
         )
         val (title, text) = if (state.farmMode) {
-            val phaseLabel = when (state.farmPhase) {
-                "nav" -> "导航中"
-                "battle" -> "战斗进行中"
-                "settle" -> "结算中"
-                "done" -> "已完成"
-                "failsafe" -> "已停机（需人工介入）"
-                else -> "准备中"
-            }
             val sanity = if (state.farmSanity >= 0) state.farmSanity.toString() else "?"
-            "除草机：理智 $sanity · 第 ${state.farmRound}/$FARM_MAX_ROUNDS 轮" to phaseLabel
+            "除草机：理智 $sanity · 第 ${state.farmRound}/${state.maxRounds} 轮" to
+                dev.j4ger.mower.phaseLabel(state.farmPhase)
         } else {
             "除草机运行中" to "屏幕正在被机器操作——展开面板或点此停止"
         }
@@ -382,6 +385,7 @@ class CaptureService : Service() {
                 assets.open("screen_db.txt").bufferedReader().use { it.readText() }
             }.getOrElse {
                 Log.e(TAG, "指纹库缺失，农场模式降级为回环模式: ${it.message}")
+                RuntimeBus.log("指纹库缺失，农场模式降级为回环模式")
                 null
             }
             if (dbText != null) {
@@ -389,7 +393,7 @@ class CaptureService : Service() {
                     dbText = dbText,
                     config = uniffi.mower_core.FarmConfig(
                         sanityCost = FARM_SANITY_COST,
-                        maxRounds = FARM_MAX_ROUNDS,
+                        maxRounds = RuntimeBus.state.value.maxRounds.toUInt(),
                         battleTimeoutMs = FARM_BATTLE_TIMEOUT_MS,
                         allowRefill = false,
                         initialSanity = RuntimeBus.state.value.sanityInput.toUInt(),
@@ -411,8 +415,10 @@ class CaptureService : Service() {
                     },
                 )
                 Log.i(TAG, "farm mode: available=${farm?.available}")
+                RuntimeBus.log("农场模式就绪：${farm?.available == true}")
             }
         }
+        RuntimeBus.update { it.copy(farmAvailable = farm?.available == true) }
 
         // 增强：帧率建议（plan §3.5，API 31+，仅 hint）
         if (android.os.Build.VERSION.SDK_INT >= 31) {
@@ -428,13 +434,18 @@ class CaptureService : Service() {
                 frameSize = "$frameWidth×$frameHeight",
                 framesProcessed = 0,
                 lastAction = "—",
+                lastScreen = null,
                 message = "帧流已建立",
                 border = BorderMode.MOWING,
                 targetHidden = false,
+                interactive = false,
+                screenW = displayWidth,
+                screenH = displayHeight,
             )
         }
         MowerAccessibilityService.instance?.setBorder(BorderMode.MOWING)
         captureHandler.postDelayed(pollFrame, frameIntervalMs)
+        RuntimeBus.log("帧流建立：$frameWidth×$frameHeight（屏幕 $displayWidth×$displayHeight rot=$rot）")
         Log.i(TAG, "capture started: $frameWidth×$frameHeight (display $displayWidth×$displayHeight)")
     }
 
@@ -444,12 +455,25 @@ class CaptureService : Service() {
         val fw = image.width
         val fh = image.height
 
+        // 手动转储请求优先于两条处理路径（调试页 / CLI dump 命令）
+        if (dumpRequested) {
+            dumpRequested = false
+            dumpFrame(rgba, fw, fh, framesProcessed + 1)
+        }
+
         // 农场模式优先：T1 识别 + FSM 决策（plan §7.2）
         farm?.let { driver ->
             framesProcessed++
             // 诊断：每 200 帧落一帧到磁盘，供宿主机用回放工具比对
             if (framesProcessed % 200L == 1L) dumpFrame(rgba, fw, fh, framesProcessed)
             val screen = driver.onFrame(rgba, fw, fh)
+            if (screen != lastReportedScreen) {
+                lastReportedScreen = screen
+                RuntimeBus.update { it.copy(lastScreen = screen, framesProcessed = framesProcessed) }
+                RuntimeBus.log("屏幕: ${screen ?: "UNKNOWN"}")
+            } else if (framesProcessed % 20L == 0L) {
+                RuntimeBus.update { it.copy(framesProcessed = framesProcessed) }
+            }
             if (framesProcessed % 20L == 0L) {
                 Log.i(TAG, "frame #$framesProcessed ${fw}x$fh screen=${screen ?: "UNKNOWN"} phase=${driver.phase()}")
             }
@@ -500,11 +524,13 @@ class CaptureService : Service() {
             val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
             val buf = java.nio.ByteBuffer.wrap(rgba)
             bmp.copyPixelsFromBuffer(buf)
-            val f = java.io.File(getExternalFilesDir(null), "frame_\$n.png")
+            val f = java.io.File(getExternalFilesDir(null), "frame_$n.png")
             java.io.FileOutputStream(f).use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 90, it) }
-            Log.i(TAG, "dumpFrame → \${f.absolutePath}")
+            Log.i(TAG, "dumpFrame → ${f.absolutePath}")
+            RuntimeBus.update { it.copy(lastDumpPath = f.absolutePath) }
+            RuntimeBus.log("转储帧 #$n → ${f.name}")
             bmp.recycle()
-        }.onFailure { Log.w(TAG, "dumpFrame failed: \${it.message}") }
+        }.onFailure { Log.w(TAG, "dumpFrame failed: ${it.message}") }
     }
 
     /** RGBA_8888 帧字节，处理 rowStride 对齐填充（不能假设 stride == width*4）。 */
@@ -571,6 +597,7 @@ class CaptureService : Service() {
                     started = true
                     Log.i(TAG, "game foreground ready (a11y=$byA11y am=$byAm)")
                     RuntimeBus.update { it.copy(message = "游戏已就绪，开始除草") }
+                    RuntimeBus.log("游戏已前台就绪（a11y=$byA11y am=$byAm），${ORIENTATION_SETTLE_MS}ms 后建流")
                     captureHandler.postDelayed({
                         try {
                             startCaptureSafely(pendingResultCode, pendingResultData)
@@ -627,6 +654,7 @@ class CaptureService : Service() {
             RuntimeBus.update {
                 it.copy(message = "无障碍服务不可用，已停止——请在设置中重新启用")
             }
+            RuntimeBus.log("动作丢弃：无障碍不可用 → 停机（tap($x,$y)）")
             farm?.pause()
             return
         }
@@ -637,6 +665,12 @@ class CaptureService : Service() {
     /** 运行中切换心跳点击（M1 回环验证开关）。 */
     fun setHeartbeat(enabled: Boolean) {
         if (enabled) core?.enableHeartbeatTap()
+    }
+
+    /** 手动转储下一帧（调试页 / CLI dump 命令）。 */
+    fun dumpNextFrame() {
+        dumpRequested = true
+        RuntimeBus.log("已请求转储下一帧")
     }
 
     // ---------- INTERACTIVE：展开即暂停（plan §4.2） ----------
@@ -650,6 +684,7 @@ class CaptureService : Service() {
         RuntimeBus.update {
             it.copy(interactive = true, message = "除草机已暂停——收起面板继续工作")
         }
+        RuntimeBus.log("INTERACTIVE：帧流关断 + 手势取消")
         Log.i(TAG, "INTERACTIVE: frame flow off, gestures cancelled")
         scheduleAutoResume()
     }
@@ -660,6 +695,7 @@ class CaptureService : Service() {
         runCatching { virtualDisplay?.surface = imageReader?.surface }
         core?.reset() // 强制重同步：丢弃冻结差分基线
         RuntimeBus.update { it.copy(interactive = false, message = "已恢复（重同步）") }
+        RuntimeBus.log("恢复运行：surface 挂回 + 指纹重同步")
         Log.i(TAG, "resume: surface reattached, core resynced")
         captureHandler.postDelayed(pollFrame, frameIntervalMs)
     }
@@ -698,9 +734,8 @@ class CaptureService : Service() {
         private const val FRAME_INTERVAL_IDLE_MS = 1000L // ~1fps：战斗等待/收工
         private const val ORIENTATION_SETTLE_MS = 1500L  // 等待游戏完成横屏切换
         private const val AUTO_RESUME_MS = 10 * 60 * 1000L
-        // 农场模式参数（1-7 关卡）
+        // 农场模式参数（1-7 关卡）；最大轮数改由 RuntimeState.maxRounds 提供（UI/CLI 可调）
         private const val FARM_SANITY_COST = 6u
-        private const val FARM_MAX_ROUNDS = 10u
         private const val FARM_BATTLE_TIMEOUT_MS = 240_000uL
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
@@ -727,6 +762,13 @@ class CaptureService : Service() {
         /** 运行中切换心跳点击（服务未运行时仅记录开关状态，下次启动生效）。 */
         fun setHeartbeat(enabled: Boolean) {
             activeService?.setHeartbeat(enabled)
+        }
+
+        /** 手动转储下一帧（服务未运行时忽略并提示）。 */
+        fun dumpNextFrame(): Boolean {
+            val svc = activeService ?: return false
+            svc.dumpNextFrame()
+            return true
         }
 
         /** 进入 INTERACTIVE：帧流关断 + 手势取消（plan §4.2）。 */

@@ -1,43 +1,80 @@
 #!/usr/bin/env bash
 # 除草机 CLI 控制台（宿主机 ↔ App 直连，不依赖截图/模拟点击）。
 #
-# 用法:
-#   mowerctl.sh farm_on              开启刷理智模式
-#   mowerctl.sh farm_off             关闭刷理智模式
-#   mowerctl.sh sanity 171           设置入场理智
-#   mowerctl.sh status               打印 App 状态
-#   mowerctl.sh logs [n]             最近 n 条 Mower 日志（默认 30）
-#   mowerctl.sh tap x y              直接注入点击
-#   mowerctl.sh stop                 停止捕获
-#   mowerctl.sh a11y                 查看/恢复无障碍声明
+# 设备与 adb 自动探测：DEV / ADB_BIN 环境变量可覆盖。
+#   DEV=e11d78a9 mowerctl.sh status
+#
+# 命令一览（机内落点 = ControlReceiver，见 docs/debugging.md）：
+#   mowerctl.sh status                 状态快照（阶段/轮数/理智/识别屏/帧数）
+#   mowerctl.sh screen                 当前识别屏 + 转储路径
+#   mowerctl.sh events [n]             机内事件流水（默认 20 条）
+#   mowerctl.sh farm_on | farm_off     刷理智模式（下次启动生效）
+#   mowerctl.sh sanity 171             入场理智
+#   mowerctl.sh rounds 3               最大轮数
+#   mowerctl.sh pause | resume         INTERACTIVE 暂停 / 恢复
+#   mowerctl.sh dump                   转储下一帧 PNG（adb pull 路径见 screen）
+#   mowerctl.sh tap x y                立即注入点击
+#   mowerctl.sh swipe x0 y0 x1 y1 ms   注入滑动
+#   mowerctl.sh back                   系统返回键
+#   mowerctl.sh stop                   停止捕获
+#   mowerctl.sh logs [n]               最近 n 条 Mower 日志（默认 30）
+#   mowerctl.sh follow                 持续盯 logcat（Ctrl-C 退出）
+#   mowerctl.sh a11y                   检查/恢复无障碍声明（MIUI 抢占自愈）
 set -u
-DEV="${DEV:-e11d78a9}"
-ADB_BIN="${ADB_BIN:-/nix/store/9y7nkwp96rr7aprcypvpxlkn1g4799cc-androidsdk/libexec/android-sdk/platform-tools/adb}"
-A="\"$ADB_BIN\" -s $DEV"
+
+# adb 探测：PATH → ANDROID_HOME → 报错（devShell 内 adb 一定在 PATH）
+ADB_BIN="${ADB_BIN:-$(command -v adb || true)}"
+[ -n "$ADB_BIN" ] || ADB_BIN="${ANDROID_HOME:-}/platform-tools/adb"
+[ -x "$ADB_BIN" ] || { echo "adb 未找到：进入 nix devShell 或设置 ADB_BIN" >&2; exit 1; }
+
+# 设备探测：未设 DEV 时取第一台在线设备
+DEV="${DEV:-}"
+if [ -z "$DEV" ]; then
+  DEV=$("$ADB_BIN" devices | awk '$2=="device"{print $1; exit}')
+fi
+[ -n "$DEV" ] || { echo "无在线设备（adb devices 为空）" >&2; exit 1; }
+
+A=("$ADB_BIN" -s "$DEV")
+PKG="dev.j4ger.mower"
 CTRL="dev.j4ger.mower.CTRL"
-SELF="dev.j4ger.mower/dev.j4ger.mower.accessibility.MowerAccessibilityService"
+RECV="$PKG/.input.ControlReceiver"
+SELF="$PKG/dev.j4ger.mower.accessibility.MowerAccessibilityService"
 MIUI="com.miui.securitycenter/com.miui.gamebooster.gbservices.AntiMsgAccessibilityService"
+
+bc() { "${A[@]}" shell am broadcast -n "$RECV" -a "$CTRL" "$@" >/dev/null; }
 
 cmd="${1:-status}"
 shift || true
 
 case "$cmd" in
-  farm_on)  eval "$A shell am broadcast -n dev.j4ger.mower/.input.ControlReceiver -a $CTRL --es cmd farm_on" >/dev/null && echo "farm mode ON" ;;
-  farm_off) eval "$A shell am broadcast -n dev.j4ger.mower/.input.ControlReceiver -a $CTRL --es cmd farm_off" >/dev/null && echo "farm mode OFF" ;;
-  sanity)   eval "$A shell am broadcast -n dev.j4ger.mower/.input.ControlReceiver -a $CTRL --es cmd sanity --ei value ${1:-30}" >/dev/null && echo "sanity=${1:-30}" ;;
-  status)   eval "$A shell am broadcast -n dev.j4ger.mower/.input.ControlReceiver -a $CTRL --es cmd status" >/dev/null; sleep 1
-            eval "$A shell logcat -d -s Mower:I" | grep "status:" | tail -1 ;;
-  stop)     eval "$A shell am broadcast -n dev.j4ger.mower/.input.ControlReceiver -a $CTRL --es cmd stop" >/dev/null && echo "stopped" ;;
-  logs)     eval "$A shell logcat -d -s Mower:I" | tail -"${1:-30}" ;;
-  tap)      eval "$A shell am broadcast -n dev.j4ger.mower/.input.InjectionReceiver -a dev.j4ger.mower.TAP --ei x ${1:-0} --ei y ${2:-0}" >/dev/null && echo "tap(${1:-0},${2:-0})" ;;
+  status)  bc --es cmd status; sleep 1
+           "${A[@]}" shell logcat -d -s Mower:I | grep "status:" | tail -1 ;;
+  screen)  bc --es cmd screen; sleep 1
+           "${A[@]}" shell logcat -d -s Mower:I | grep "screen:" | tail -1 ;;
+  events)  bc --es cmd events ${1:+--ei value "$1"}; sleep 1
+           "${A[@]}" shell logcat -d -s Mower:I | grep "events:" | tail -"${1:-20}" ;;
+  farm_on)     bc --es cmd farm_on && echo "farm mode ON（下次启动生效）" ;;
+  farm_off)    bc --es cmd farm_off && echo "farm mode OFF" ;;
+  sanity)      bc --es cmd sanity --ei value "${1:-30}" && echo "sanity=${1:-30}" ;;
+  rounds)      bc --es cmd rounds --ei value "${1:-10}" && echo "rounds=${1:-10}" ;;
+  pause)       bc --es cmd pause && echo "已暂停（INTERACTIVE：帧流关断）" ;;
+  resume)      bc --es cmd resume && echo "已恢复（重同步）" ;;
+  dump)        bc --es cmd dump && echo "已请求转储，路径见: $0 screen / events" ;;
+  tap)         bc --es cmd tap --ei x "${1:-0}" --ei y "${2:-0}" && echo "tap(${1:-0},${2:-0})" ;;
+  swipe)       bc --es cmd swipe --ei x0 "${1:-0}" --ei y0 "${2:-0}" --ei x1 "${3:-0}" \
+                   --ei y1 "${4:-0}" --ei ms "${5:-300}" && echo "swipe($1,$2→$3,$4 ${5:-300}ms)" ;;
+  back)        bc --es cmd back && echo "back dispatched" ;;
+  stop)        bc --es cmd stop && echo "stopped" ;;
+  logs)        "${A[@]}" shell logcat -d -s Mower:I | tail -"${1:-30}" ;;
+  follow)      "${A[@]}" shell logcat -s Mower:I ;;
   a11y)
-    cur=$(eval "$A shell settings get secure enabled_accessibility_services" | tr -d '\r')
+    cur=$("${A[@]}" shell settings get secure enabled_accessibility_services | tr -d '\r')
     if [[ "$cur" != *"$SELF"* ]]; then
-      eval "$A shell settings put secure enabled_accessibility_services \"$SELF:$MIUI\"" >/dev/null
-      eval "$A shell settings put secure accessibility_enabled 1" >/dev/null
-      echo "无障碍已恢复"
+      "${A[@]}" shell settings put secure enabled_accessibility_services "$SELF:$MIUI" >/dev/null
+      "${A[@]}" shell settings put secure accessibility_enabled 1 >/dev/null
+      echo "无障碍已恢复（was: $cur）"
     else
-      echo "无障碍正常"
+      echo "无障碍正常（$cur）"
     fi ;;
-  *) echo "未知命令: $cmd" >&2; exit 1 ;;
+  *) echo "未知命令: $cmd（见脚本头部注释）" >&2; exit 1 ;;
 esac

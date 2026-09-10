@@ -5,49 +5,99 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import dev.j4ger.mower.RuntimeBus
+import dev.j4ger.mower.accessibility.MowerAccessibilityService
 import dev.j4ger.mower.capture.CaptureService
 
 /**
- * 调试控制通道（宿主机 CLI ↔ App）。
+ * 调试控制通道（宿主机 CLI ↔ App，mowerctl.sh 的机内落点）。
  *
  * 真机调试期用 adb 直接驱动 App，避免截图+模拟点击的低效路径。
- * 用法：
- *   adb shell am broadcast -a dev.j4ger.mower.CTRL --es cmd farm_on
- *   adb shell am broadcast -a dev.j4ger.mower.CTRL --es cmd farm_off
- *   adb shell am broadcast -a dev.j4ger.mower.CTRL --es cmd sanity --ei value 171
- *   adb shell am broadcast -a dev.j4ger.mower.CTRL --es cmd status
+ * 回复统一打 logcat（tag=Mower，前缀 status:/screen:/events:），
+ * CLI 侧 broadcast 完成后 grep 取末行。
+ *
+ * 用法（am broadcast --es cmd <命令>，参数用 --ei）：
+ *   status                      状态快照（阶段/轮数/理智/识别屏/帧数）
+ *   screen                      当前识别屏 + 最近一次决策
+ *   events [--ei value n]       机内事件流水（调试页同源），默认 20 条
+ *   farm_on / farm_off          切换刷理智模式（下次启动生效）
+ *   sanity --ei value 171       入场理智
+ *   rounds --ei value 3         最大轮数
+ *   pause / resume              INTERACTIVE 暂停 / 恢复（帧流关断/挂回）
+ *   dump                        转储下一帧 PNG（路径见 events）
+ *   tap --ei x --ei y           立即注入点击（无随机延迟）
+ *   swipe --ei x0 y0 x1 y1 ms   注入滑动
+ *   back                        系统返回键
+ *   ping                        无障碍真实可用性探测（probeBack）
+ *   stop                        停止捕获服务
  */
 class ControlReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val cmd = intent.getStringExtra("cmd") ?: return
         Log.i(TAG, "ctrl: $cmd")
+        val s = RuntimeBus.state.value
         when (cmd) {
-            "farm_on" -> {
-                RuntimeBus.update { it.copy(farmMode = true, message = "刷理智模式已开启") }
-            }
-            "farm_off" -> {
-                RuntimeBus.update { it.copy(farmMode = false, message = "刷理智模式已关闭") }
-            }
+            "farm_on" -> RuntimeBus.update { it.copy(farmMode = true, message = "刷理智模式已开启") }
+            "farm_off" -> RuntimeBus.update { it.copy(farmMode = false, message = "刷理智模式已关闭") }
             "sanity" -> {
                 val v = intent.getIntExtra("value", 30)
-                RuntimeBus.update { it.copy(sanityInput = v) }
+                RuntimeBus.update { it.copy(sanityInput = v.coerceIn(0, 999)) }
             }
-            "status" -> {
-                val s = RuntimeBus.state.value
-                Log.i(
-                    TAG,
-                    "status: capturing=${s.capturing} farm=${s.farmMode} sanity=${s.farmSanity} " +
-                        "phase=${s.farmPhase} round=${s.farmRound} msg=${s.message}",
-                )
+            "rounds" -> {
+                val v = intent.getIntExtra("value", 10)
+                RuntimeBus.update { it.copy(maxRounds = v.coerceIn(1, 99)) }
+            }
+            "status" -> Log.i(
+                TAG,
+                "status: capturing=${s.capturing} farm=${s.farmMode} available=${s.farmAvailable} " +
+                    "phase=${s.farmPhase} round=${s.farmRound}/${s.maxRounds} sanity=${s.farmSanity} " +
+                    "screen=${s.lastScreen ?: "UNKNOWN"} interactive=${s.interactive} " +
+                    "hidden=${s.targetHidden} frames=${s.framesProcessed} taps=${s.tapsDispatched} " +
+                    "msg=${s.message}",
+            )
+            "screen" -> Log.i(
+                TAG,
+                "screen: id=${s.lastScreen ?: "UNKNOWN"} phase=${s.farmPhase} " +
+                    "farmRound=${s.farmRound} sanity=${s.farmSanity} lastDump=${s.lastDumpPath}",
+            )
+            "events" -> {
+                val n = intent.getIntExtra("value", 20).coerceIn(1, RuntimeBus.MAX_EVENTS)
+                if (s.events.isEmpty()) {
+                    Log.i(TAG, "events: <empty>")
+                } else {
+                    s.events.takeLast(n).forEach { Log.i(TAG, "events: ${it.text}") }
+                }
             }
             "ping" -> {
-                val svc = dev.j4ger.mower.accessibility.MowerAccessibilityService.instance
-                Log.i(TAG, "ping: instance=${svc != null}")
+                val svc = MowerAccessibilityService.instance
+                Log.i(TAG, "ping: instance=${svc != null} capturing=${s.capturing}")
                 if (svc != null) {
                     Log.i(TAG, "ping: probeBack=${svc.probeBack()}")
                 }
             }
+            "pause" -> CaptureService.enterInteractive()
+            "resume" -> CaptureService.resumeFromInteractive()
+            "dump" -> {
+                if (!CaptureService.dumpNextFrame()) Log.w(TAG, "dump: capture service not running")
+            }
+            "tap" -> {
+                val x = intent.getIntExtra("x", -1)
+                val y = intent.getIntExtra("y", -1)
+                if (x >= 0 && y >= 0) MowerAccessibilityService.instance?.tapNow(x, y)
+                else Log.w(TAG, "tap: missing x/y")
+            }
+            "swipe" -> {
+                val svc = MowerAccessibilityService.instance
+                if (svc != null) {
+                    svc.swipe(
+                        intent.getIntExtra("x0", 0), intent.getIntExtra("y0", 0),
+                        intent.getIntExtra("x1", 0), intent.getIntExtra("y1", 0),
+                        intent.getIntExtra("ms", 300).toUInt(),
+                    )
+                } else Log.w(TAG, "swipe: accessibility not connected")
+            }
+            "back" -> MowerAccessibilityService.instance?.globalBack()
             "stop" -> CaptureService.stop(context)
+            else -> Log.w(TAG, "ctrl: unknown cmd $cmd")
         }
     }
 

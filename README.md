@@ -41,20 +41,28 @@ cd mower-core && ./build-android.sh
 
 # 真机安装
 adb install -r app/build/outputs/apk/debug/app-debug.apk
+
+# 一键构建安装（含无障碍恢复）：training/collect/deploy.sh
+# 调试控制台：status/screen/events/dump/... 见 training/collect/mowerctl.sh
 ```
 
 首次使用：`nix flake lock` 已提交；direnv 用户 `cd` 进目录即自动进入 `default` shell。
 
 ## 当前状态
 
-**M1 打地基已完成**（真机 HyperOS 验收通过）：
+**M3 刷理智联调中**（M1 打地基已真机验收，M2 感知链路可用）：
 - flake 三 devShell（mower-core / android / training），构建全走 cargo / gradlew 原生流程
-- Rust 空核 + UniFFI：T0 帧差分 + Action 契约，7/7 单测
-- 捕获链路：MediaProjection 全屏投影 → 半分辨率（1220×2656 → 610×1328）→ LOW ~4fps 节流 → 帧帧必 close
-- 无障碍注入：dispatchGesture + 随机延迟；帧坐标 → 屏幕坐标换算
-- 状态边框：TYPE_ACCESSIBILITY_OVERLAY 四态（绿呼吸/琥珀/红常亮/待机）+ 底边中央 48×24dp 把手
-- 展开即暂停：把手 → INTERACTIVE（setSurface(null) 关断帧流 + 取消手势）→ 收起恢复 + 重同步 + 10min 自动恢复
-- 可见性看门狗（锁屏挂起/恢复重同步，M1 简化版）+ API 31+ setFrameRate hint
+- Rust 核 + UniFFI：T0 帧差分、T1 屏幕指纹（pHash 锚区）、M3 刷理智 FSM（状态驱动导航图 + 守卫，ADR-0002）
+- 捕获链路：MediaProjection 全屏投影 → 半分辨率 → LOW/IDLE 两档节流（FSM 转移即下发）→ 帧帧必 close
+- 无障碍注入：dispatchGesture + 随机延迟；MIUI 游戏加速抢占由宿主机 adb 保活自愈
+- 状态边框四态 + 展开即暂停（INTERACTIVE：帧流关断 + 手势取消，恢复必重同步）
+- 控制面板 v2：运行/调试双页深色 UI；事件流水（机内决策视角）；展开面板自动暂停
+- 宿主机 CLI（`training/collect/mowerctl.sh`）：status/screen/events/dump/pause/resume/注入 等
+  adb 直达命令，联调工作流见 [docs/debugging.md](./docs/debugging.md)
 
-下一步 **M2 认识游戏**：真机采集 → T1/T1.5 指纹与模板 → 首帧身份校验 → 录制回放工作台；
-游戏窗口裁剪（无障碍 bounds → Rust 裁剪）随首帧校验一并落地。
+下一步 **M3 收尾**：补采 `ep_intro` 等缺口指纹 → 真机整轮跑通 → 10 轮无人值守验收。
+
+## 真机调试
+
+面板 + CLI 双通道操作参考见 [docs/debugging.md](./docs/debugging.md)；
+真机踩坑记录见 [docs/real-device-debug-2026-09-09.md](./docs/real-device-debug-2026-09-09.md)。

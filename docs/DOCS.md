@@ -10,6 +10,7 @@
 docs/
 ├── DOCS.md            本文件：文档体系导航与写作规范
 ├── battleflow-1-7.md  1-7 导航序列实测记录（M3 FSM 输入）
+├── debugging.md       真机调试工作台：App 面板 + 宿主机 CLI 参考
 ├── baselines/         感知基线评测报告（OCR/指纹，随迭代追加）
 └── adr/               架构决策记录（为什么选 X 不选 Y）
 ```
@@ -30,4 +31,5 @@ docs/
 
 ## 其他文档
 
+- [debugging](debugging.md) 真机调试工作台：App 面板 + 宿主机 CLI 参考
 - [real-device-debug-2026-09-09](real-device-debug-2026-09-09.md) M3 真机联调记录（7 个缺陷与修复）

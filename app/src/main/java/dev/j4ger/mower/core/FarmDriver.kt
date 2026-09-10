@@ -1,6 +1,7 @@
 package dev.j4ger.mower.core
 
 import android.util.Log
+import dev.j4ger.mower.RuntimeBus
 import uniffi.mower_core.Action
 import uniffi.mower_core.FarmConfig
 import uniffi.mower_core.FarmEngine
@@ -83,6 +84,7 @@ class FarmDriver(
                 "[farm] phase=${tick.phase} round=${tick.roundsDone} sanity=${tick.sanity} " +
                     "${tick.note} → ${describe(tick.action)}",
             )
+            RuntimeBus.log("[${tick.phase}] ${tick.note} → ${describe(tick.action)}")
         }
         onProgress(tick)
         when (tick.action) {
@@ -91,6 +93,7 @@ class FarmDriver(
             Action.DoNothing -> { /* 继续观察 */ }
             Action.PauseCapture -> {
                 Log.w(TAG, "[farm] FAIL_SAFE: ${tick.note}")
+                RuntimeBus.log("FAIL_SAFE：${tick.note}")
                 pause()
             }
             else -> Unit

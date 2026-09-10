@@ -7,8 +7,14 @@
 # 用法: training/collect/debug_pipeline.sh [serial]
 #   ctrl-c 退出（会同时停掉保活）
 set -u
-DEV="${1:-e11d78a9}"
-ADB_BIN="${ADB_BIN:-/nix/store/9y7nkwp96rr7aprcypvpxlkn1g4799cc-androidsdk/libexec/android-sdk/platform-tools/adb}"
+# adb 探测：PATH → ANDROID_HOME → 报错（devShell 内 adb 一定在 PATH）
+ADB_BIN="${ADB_BIN:-$(command -v adb || true)}"
+[ -n "$ADB_BIN" ] || ADB_BIN="${ANDROID_HOME:-}/platform-tools/adb"
+[ -x "$ADB_BIN" ] || { echo "adb 未找到：进入 nix devShell 或设置 ADB_BIN" >&2; exit 1; }
+# 设备：第一参数可指定；缺省取第一台在线设备
+DEV="${1:-}"
+[ -n "$DEV" ] || DEV=$("$ADB_BIN" devices | awk '$2=="device"{print $1; exit}')
+[ -n "$DEV" ] || { echo "无在线设备（adb devices 为空）" >&2; exit 1; }
 SELF="dev.j4ger.mower/dev.j4ger.mower.accessibility.MowerAccessibilityService"
 MIUI="com.miui.securitycenter/com.miui.gamebooster.gbservices.AntiMsgAccessibilityService"
 LOG=/tmp/mower_debug_pipeline.log
