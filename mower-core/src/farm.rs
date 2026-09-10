@@ -10,8 +10,9 @@
 //!   2. `NAV_*`  —— 声明式转移表，一眼看全流程，同屏多边按序取首个满足者；
 //!   3. `FarmFSM` —— 时序壳：节流、重试、预算，不含业务判断。
 //!
-//! 坐标：`Action::Tap` 用**归一化坐标**（0..1），与分辨率无关；
-//! 具体像素由驱动层按实际帧尺寸换算（plan §3.4 分辨率归一化）。
+//! 坐标：`Action::Tap`/`Swipe` 用**屏幕像素坐标**，基准为真机实测的
+//! 2656×1220 横屏（docs/battleflow-1-7.md）；驱动层（Kotlin）按实际屏幕
+//! 尺寸等比缩放后注入。
 
 use crate::Action;
 use std::sync::Mutex;
@@ -29,7 +30,8 @@ pub enum Cond {
     SanityAtLeast(u32),
     /// 已完成轮数 < 上限
     RoundBelow(u32),
-    /// 本屏连续失败次数 < 上限
+    /// 本屏连续未推进次数 < 上限（发出动作后 settle 窗口过了仍停在本屏则 +1；
+    /// 到达预期屏或跳到其他屏则清零。轮播归位序列靠它逐边推进）
     RetriesBelow(u32),
 }
 
@@ -192,6 +194,11 @@ pub struct Obs<'a> {
     pub now_ms: u64,
 }
 
+/// 结算页连点最小间隔（掉落摘要多页需要连点，但不能以帧率狂点）
+const SETTLE_TAP_INTERVAL_MS: u64 = 1_500;
+/// 结算退出超时：从**进入结算**起算（多页摘要 + 升级弹窗的裕量）
+const SETTLE_TIMEOUT_MS: u64 = 90_000;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Decision {
     pub action: Action,
@@ -212,14 +219,17 @@ enum Phase {
 pub struct FarmFSM {
     pub config: FarmConfig,
     phase: Phase,
-    step: usize,
     round: u32,
     sanity: Option<i64>,
-    step_since_ms: u64,
     battle_since_ms: u64,
+    settle_since_ms: u64,
     unknown_since_ms: Option<u64>,
+    /// 上一次发出的转移边（核验窗口与重试计数的依据）
+    last_edge: Option<&'static Transition>,
+    /// 本屏连续未推进次数（RetriesBelow 守卫的输入）
     retries: u32,
-    nav_issue_needed: bool,
+    /// 同一条边连续重发次数（超过 step_retry_limit → FAIL_SAFE）
+    issued_same_edge: u32,
     last_issued_ms: u64,
 }
 
@@ -229,14 +239,14 @@ impl FarmFSM {
         FarmFSM {
             config,
             phase: Phase::Nav,
-            step: 0,
             round: 0,
             sanity,
-            step_since_ms: now_ms,
-            battle_since_ms: 0,
+            battle_since_ms: now_ms,
+            settle_since_ms: now_ms,
             unknown_since_ms: None,
+            last_edge: None,
             retries: 0,
-            nav_issue_needed: true,
+            issued_same_edge: 0,
             last_issued_ms: now_ms,
         }
     }
@@ -294,8 +304,9 @@ impl FarmFSM {
     /// 状态驱动导航：按当前识别屏查边表决定动作。
     /// 无论从哪来、被什么打断，只要认出屏幕就能续推（天然可恢复）。
     fn on_nav(&mut self, obs: Obs, now_ms: u64) -> Decision {
-        // 预算校验：进战斗前（squad 屏）理智不足则收工
-        if obs.screen == Some("squad") && !self.budget_ok() {
+        // 预算校验：开战前最后两道闸都查——只在 squad 查会漏（stage_detail 的
+        // SanityAtLeast 守卫失败后落入「无可用转移」死等，永远到不了收工）
+        if matches!(obs.screen, Some("stage_detail") | Some("squad")) && !self.budget_ok() {
             self.phase = Phase::Done;
             return Decision {
                 action: Action::DoNothing,
@@ -326,11 +337,40 @@ impl FarmFSM {
             self.phase = Phase::Battle;
             self.battle_since_ms = now_ms;
             self.spend_sanity();
+            self.last_edge = None;
+            self.retries = 0;
+            self.issued_same_edge = 0;
             return Decision { action: Action::Wait { ms: 2000 }, note: "战斗开始".into() };
         }
         if screen == "settlement" {
             self.phase = Phase::Settle;
+            self.settle_since_ms = now_ms;
+            self.last_issued_ms = now_ms; // 首击即起算节流窗口
             return Decision { action: Action::Tap { x: 1300, y: 610 }, note: "进入结算".into() };
+        }
+
+        // 上一步的核验窗口：settle 内等转场；窗口过了仍停在出发屏（或自环边
+        // 停留原地）→ 计一次未推进，守卫随之换下一条边（轮播归位即此原理）
+        if let Some(edge) = self.last_edge {
+            if now_ms.saturating_sub(self.last_issued_ms) < edge.settle_ms {
+                return Decision { action: Action::Wait { ms: 300 }, note: "转场中".into() };
+            }
+            if edge.from != edge.to {
+                if screen == edge.to {
+                    self.retries = 0;
+                    self.last_edge = None;
+                } else if screen == edge.from {
+                    self.retries += 1;
+                } else {
+                    self.retries = 0;
+                    self.last_edge = None;
+                }
+            } else if screen == edge.from {
+                self.retries += 1;
+            } else {
+                self.retries = 0;
+                self.last_edge = None;
+            }
         }
 
         // 查转移表：同 from 多条边按声明顺序取首个守卫满足者（路由表语义）
@@ -346,12 +386,25 @@ impl FarmFSM {
 
         match matched {
             Some(tr) => {
-                // 节流：同一屏动作间隔不得小于该边的 settle_ms
-                if now_ms.saturating_sub(self.last_issued_ms) < tr.settle_ms {
-                    return Decision { action: Action::Wait { ms: 300 }, note: "等待页面稳定".into() };
+                // 同一条边重发多次仍无进展 → 升级 FAIL_SAFE（宁停不乱点；
+                // 轮播序列的每条边只发一次，不受此限制）
+                if self.last_edge.map(|e| std::ptr::eq(e, tr)).unwrap_or(false) {
+                    self.issued_same_edge += 1;
+                    if self.issued_same_edge > self.config.step_retry_limit {
+                        self.phase = Phase::FailSafe;
+                        return Decision {
+                            action: Action::PauseCapture,
+                            note: format!(
+                                "{screen} 步骤重发 {} 次无进展 → FAIL_SAFE",
+                                self.issued_same_edge
+                            ),
+                        };
+                    }
+                } else {
+                    self.issued_same_edge = 0;
                 }
                 self.last_issued_ms = now_ms;
-                self.retries = 0;
+                self.last_edge = Some(tr);
                 Decision { action: tr.act, note: format!("{screen} → {}", tr.to) }
             }
             None => Decision {
@@ -367,6 +420,8 @@ impl FarmFSM {
         match obs.screen {
             Some("settlement") => {
                 self.phase = Phase::Settle;
+                self.settle_since_ms = now_ms;
+                self.last_issued_ms = now_ms; // 首击即起算节流窗口
                 return Decision { action: Action::Tap { x: 1300, y: 610 }, note: "战斗胜利 → 关闭结算".into() };
             }
             Some("battle") | None => {}
@@ -399,8 +454,13 @@ impl FarmFSM {
     fn on_settle(&mut self, obs: Obs, now_ms: u64) -> Decision {
         match obs.screen {
             Some("settlement") => {
-                // 结算页仍在：继续点击关闭（掉落摘要可能多页）
-                return Decision { action: Action::Tap { x: 1300, y: 610 }, note: "关闭结算/掉落摘要".into() };
+                // 结算页仍在：节流后继续点击关闭（掉落摘要可能多页；
+                // 不节流会以帧率连点，真机上等于狂点）
+                if now_ms.saturating_sub(self.last_issued_ms) < SETTLE_TAP_INTERVAL_MS {
+                    return Decision { action: Action::Wait { ms: 500 }, note: "结算点击节流".into() };
+                }
+                self.last_issued_ms = now_ms;
+                Decision { action: Action::Tap { x: 1300, y: 610 }, note: "关闭结算/掉落摘要".into() }
             }
             Some(s) if s == "ep01_map" || s == "home" => {
                 // 回到地图/主页：一轮完成
@@ -414,21 +474,26 @@ impl FarmFSM {
                 }
                 // v0 循环点：回主页从头导航（已验证序列）；地图循环点优化留 M4
                 self.phase = Phase::Nav;
-                self.step = 0;
                 self.retries = 0;
-                self.nav_issue_needed = true;
-                self.step_since_ms = now_ms;
+                self.last_edge = None;
+                self.issued_same_edge = 0;
+                self.last_issued_ms = now_ms;
                 return Decision {
                     action: Action::DoNothing,
                     note: format!("第 {} 轮完成，重新导航", self.round),
                 };
             }
             Some(_) | None => {
-                // 掉落摘要多页：继续点击；长时间不离开交由超时保护
-                if now_ms.saturating_sub(self.battle_since_ms) > self.config.battle_timeout_ms + 30_000 {
+                // 掉落摘要多页/未知：低频继续点；超时基准是**进入结算的时刻**
+                // （用战斗开始时刻会把整场战斗耗时算进结算窗口）
+                if now_ms.saturating_sub(self.settle_since_ms) > SETTLE_TIMEOUT_MS {
                     self.phase = Phase::FailSafe;
                     return Decision { action: Action::PauseCapture, note: "结算退出超时 → FAIL_SAFE".into() };
                 }
+                if now_ms.saturating_sub(self.last_issued_ms) < SETTLE_TAP_INTERVAL_MS {
+                    return Decision { action: Action::Wait { ms: 500 }, note: "结算点击节流".into() };
+                }
+                self.last_issued_ms = now_ms;
                 Decision { action: Action::Tap { x: 1300, y: 610 }, note: "继续点击离开结算".into() }
             }
         }
@@ -443,6 +508,20 @@ impl FarmFSM {
     /// OCR 校准入口：外部识别到理智数值时调用（plan §7.2 本地算术跟踪 + 校准）。
     pub fn calibrate_sanity(&mut self, value: u32) {
         self.sanity = Some(value as i64);
+    }
+
+    /// 恢复一律重同步（plan 铁律：不对暂停期间的世界做任何假设）。
+    /// INTERACTIVE / TARGET_HIDDEN 恢复后调用：时间基线整体平移到 now
+    /// （否则暂停前的 battle/settle/unknown 计时会让恢复首帧即误判超时）；
+    /// 阶段/轮数/理智保留——它们是已完成的事实，不是对世界的假设。
+    pub fn resync(&mut self, now_ms: u64) {
+        self.unknown_since_ms = None;
+        self.battle_since_ms = now_ms;
+        self.settle_since_ms = now_ms;
+        self.last_issued_ms = now_ms;
+        self.last_edge = None;
+        self.retries = 0;
+        self.issued_same_edge = 0;
     }
 }
 
@@ -504,6 +583,11 @@ impl FarmEngine {
     /// OCR 校准入口（入场读一次理智即可）。
     pub fn calibrate_sanity(&self, value: u32) {
         self.inner.lock().unwrap().calibrate_sanity(value);
+    }
+
+    /// 恢复一律重同步（INTERACTIVE / TARGET_HIDDEN 恢复后由 Kotlin 调用）。
+    pub fn resync(&self, now_ms: u64) {
+        self.inner.lock().unwrap().resync(now_ms);
     }
 }
 
@@ -676,7 +760,7 @@ mod tests {
     /// 未知屏升级路径（2026-09-09 修正：先点弹窗取消位，再中央，最后返回键）。
     #[test]
     fn unknown_screen_escalates_then_failsafe() {
-        let mut f = fsm();
+        let mut f = FarmFSM::new(FarmConfig::default(), 0);
         let mut now = 0u64;
         now += 3_000;
         f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now); // 未知 3s → 观察
@@ -687,6 +771,99 @@ mod tests {
         let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
         assert_eq!(d.action, Action::PauseCapture);
         assert_eq!(f.phase, Phase::FailSafe);
+    }
+
+    /// 轮播归位序列（2026-09-10 审查修复：retries 从不递增导致永远重发第一条边）。
+    /// 停在 maintheme 时必须逐边推进：点标签 → 滑 ×3 → 点 EP01 卡片。
+    #[test]
+    fn carousel_edges_advance_on_stuck_screen() {
+        let mut f = FarmFSM::new(
+            FarmConfig { initial_sanity: Some(999), ..Default::default() },
+            0,
+        );
+        let mut now = 0u64;
+        let _ = at(&mut f, "home", &mut now);
+        let _ = at(&mut f, "terminal", &mut now);
+        let d1 = at(&mut f, "maintheme", &mut now);
+        assert!(matches!(d1.action, Action::Tap { x: 430, .. }), "第 1 次应点标签: {:?}", d1.action);
+        let d2 = at(&mut f, "maintheme", &mut now);
+        assert!(matches!(d2.action, Action::Swipe { .. }), "第 2 次应换滑动边: {:?}", d2.action);
+        assert!(matches!(at(&mut f, "maintheme", &mut now).action, Action::Swipe { .. }));
+        assert!(matches!(at(&mut f, "maintheme", &mut now).action, Action::Swipe { .. }));
+        let d5 = at(&mut f, "maintheme", &mut now);
+        assert!(matches!(d5.action, Action::Tap { x: 910, y: 723 }), "归位后应点 EP01: {:?}", d5.action);
+    }
+
+    /// 同一条边反复无进展：重发超过 step_retry_limit → FAIL_SAFE（宁停不乱点）。
+    #[test]
+    fn stuck_same_edge_escalates_to_failsafe() {
+        let mut f = FarmFSM::new(
+            FarmConfig { initial_sanity: Some(999), step_retry_limit: 2, ..Default::default() },
+            0,
+        );
+        let mut now = 0u64;
+        // home 只有一条 Always 边；点击无效就一直停在 home
+        for i in 0..3 {
+            let d = at(&mut f, "home", &mut now);
+            assert!(matches!(d.action, Action::Tap { .. }), "第 {} 次仍应尝试点击: {:?}", i, d.action);
+        }
+        let d = at(&mut f, "home", &mut now);
+        assert_eq!(d.action, Action::PauseCapture);
+        assert_eq!(f.phase, Phase::FailSafe);
+    }
+
+    /// 理智不足在 stage_detail 即收工（旧逻辑只查 squad，守卫失败后死等不到收工）。
+    #[test]
+    fn budget_stops_at_stage_detail() {
+        let mut f = FarmFSM::new(
+            FarmConfig { sanity_cost: 6, initial_sanity: Some(3), max_rounds: 10, ..Default::default() },
+            0,
+        );
+        let mut now = 0u64;
+        let d = at(&mut f, "stage_detail", &mut now);
+        assert_eq!(d.action, Action::DoNothing);
+        assert_eq!(f.phase, Phase::Done);
+        assert!(d.note.contains("收工"));
+    }
+
+    /// 结算连点节流（2026-09-10 审查修复：原实现以帧率狂点结算页）。
+    #[test]
+    fn settle_taps_are_throttled() {
+        let mut f = fsm();
+        let mut now = 0u64;
+        for t in NAV_1_7.iter().take_while(|t| t.to != "battle") {
+            at(&mut f, t.from, &mut now);
+        }
+        at(&mut f, "squad", &mut now);
+        at(&mut f, "battle", &mut now);
+        now += 120_000;
+        let d = f.on_obs(Obs { screen: Some("settlement"), changed: true, now_ms: now }, now);
+        assert!(matches!(d.action, Action::Tap { .. }));
+        let d = f.on_obs(Obs { screen: Some("settlement"), changed: true, now_ms: now + 500 }, now + 500);
+        assert!(matches!(d.action, Action::Wait { .. }), "节流窗口内不应连点: {:?}", d.action);
+        let d = f.on_obs(Obs { screen: Some("settlement"), changed: true, now_ms: now + 2_000 }, now + 2_000);
+        assert!(matches!(d.action, Action::Tap { .. }));
+    }
+
+    /// 恢复一律重同步（2026-09-10 审查修复：暂停期间的墙钟会让恢复首帧误判超时）。
+    #[test]
+    fn resync_shifts_time_baselines() {
+        let mut f = FarmFSM::new(
+            FarmConfig { battle_timeout_ms: 240_000, initial_sanity: Some(99), ..Default::default() },
+            0,
+        );
+        let mut now = 0u64;
+        for t in NAV_1_7.iter().take_while(|t| t.to != "battle") {
+            at(&mut f, t.from, &mut now);
+        }
+        at(&mut f, "squad", &mut now);
+        at(&mut f, "battle", &mut now);
+        // INTERACTIVE 暂停 10 分钟后恢复：resync 平移时间基线
+        now += 600_000;
+        f.resync(now);
+        let d = f.on_obs(Obs { screen: Some("battle"), changed: true, now_ms: now + 1_000 }, now + 1_000);
+        assert!(matches!(d.action, Action::Wait { .. }), "重同步后不应立刻超时: {:?}", d.action);
+        assert_eq!(f.phase, Phase::Battle);
     }
 
     #[test]
