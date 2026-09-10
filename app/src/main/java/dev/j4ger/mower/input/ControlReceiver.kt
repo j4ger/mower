@@ -24,6 +24,7 @@ import dev.j4ger.mower.capture.CaptureService
  *   rounds --ei value 3         最大轮数
  *   pause / resume              INTERACTIVE 暂停 / 恢复（帧流关断/挂回）
  *   dump                        转储下一帧 PNG（路径见 events）
+ *   reload                      热换路由脚本（外部 task_1_7.lua 优先，免重装）
  *   tap --ei x --ei y           立即注入点击（无随机延迟）
  *   swipe --ei x0 y0 x1 y1 ms   注入滑动
  *   back                        系统返回键
@@ -78,6 +79,10 @@ class ControlReceiver : BroadcastReceiver() {
             "resume" -> CaptureService.resumeFromInteractive()
             "dump" -> {
                 if (!CaptureService.dumpNextFrame()) Log.w(TAG, "dump: capture service not running")
+            }
+            "reload" -> {
+                // 热换路由脚本（实验分支）：adb push 外部 task_1_7.lua 后无需重装
+                if (!CaptureService.reloadFarm()) Log.w(TAG, "reload: farm not running")
             }
             "tap" -> {
                 val x = intent.getIntExtra("x", -1)

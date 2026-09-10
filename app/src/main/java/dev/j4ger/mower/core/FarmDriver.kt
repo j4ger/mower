@@ -12,18 +12,24 @@ import uniffi.mower_core.ScreenClassifier
  * 刷理智驱动（plan §7.2）：每帧 T1 识别屏幕 → 喂 FarmEngine → 分发 Action。
  *
  * 时序模型：CaptureService 在 LOW 节流（250ms）下每帧调用 [onFrame]；
- * 驱动内部按 FSM 的 settle/should_issue 决定何时（重）发导航动作，
+ * 驱动内部按 FSM 的 settle/守卫核验决定何时（重）发导航动作，
  * 避免每帧重复点击。
+ *
+ * 实验分支：[routeScript] 非空时决策路由走 Lua 脚本（可热换），null = 静态边表。
  */
 class FarmDriver(
     dbText: String,
     config: FarmConfig,
+    /** 决策路由脚本；null = 静态边表（默认） */
+    routeScript: String?,
     /** 动作执行回调：Tap/Swipe 已换算为屏幕坐标；返回是否成功。 */
     private val dispatch: (Action) -> Unit,
     private val onProgress: (FarmTick) -> Unit,
 ) {
+    private val configCopy: FarmConfig = config
     private val classifier: ScreenClassifier?
-    private val engine: FarmEngine = FarmEngine(config, nowMs())
+    @Volatile
+    private var engine: FarmEngine = FarmEngine(config, nowMs(), routeScript)
     private var lastTick: FarmTick? = null
     private var paused = false
 
@@ -31,10 +37,23 @@ class FarmDriver(
         classifier = runCatching { ScreenClassifier.fromDbText(dbText) }
             .onFailure { Log.e(TAG, "指纹库加载失败，农场模式不可用: ${it.message}") }
             .getOrNull()
-        Log.i(TAG, "FarmDriver init: ${classifier?.screenCount() ?: 0} 个屏幕")
+        Log.i(TAG, "FarmDriver init: ${classifier?.screenCount() ?: 0} 个屏幕, route=${engine.routeBackend()}")
     }
 
     val available: Boolean get() = classifier != null
+
+    /** 路由后端标识（static / lua），调试面板与日志用。 */
+    fun routeBackend(): String = engine.routeBackend()
+
+    /**
+     * 热换路由脚本（实验语义）：重建引擎，阶段/轮数/理智归零，从导航重新开始。
+     * 不重启捕获、不重新授权——这是 Lua 路由的免重编译迭代收益。
+     */
+    fun reload(routeScript: String?) {
+        engine = FarmEngine(configCopy, nowMs(), routeScript)
+        lastTick = null
+        RuntimeBus.log("农场路由热换 → ${engine.routeBackend()}")
+    }
 
     /** 入场 OCR 校准理智（当前版本由调用方提供初值；OCR 接线后自动填入）。 */
     fun calibrateSanity(value: UInt) = engine.calibrateSanity(value)

@@ -1,0 +1,66 @@
+-- 1-7 刷理智路由脚本（实验分支：Lua 决策路由，docs/debugging 与 ADR-0003 配套）
+--
+-- 约定：
+--   全局函数 route(obs, ctx) -> {action=..., to=..., settle_ms=...} 或 nil
+--     obs:  { screen: string?, changed: bool }   screen=nil 表示未识别（未知屏）
+--     ctx:  { sanity: number?（nil = 未校准）, round: number, retries: number }
+--   动作：tap { x,y } / swipe { x0,y0,x1,y1,ms } / back —— 全部归一化 [0,1]
+--   坐标书写用 tap_px/swipe_px（Rust 注入的基准像素换算，与
+--   docs/battleflow-1-7.md 逐条对照，基准 2656×1220）
+--   settle_ms：发出后等待转场的核验窗口（重复观测会被 Rust 壳节流）
+--
+-- 语义（必须与静态表一致，测试 lua_routes_match_static_routes 护航）：
+--   同屏多条边按声明顺序取首个满足者；retries = 本屏连续未推进次数。
+
+local function tap(x, y, to, settle_ms) return tap_px(x, y, to, settle_ms) end
+local function swipe(x0, y0, x1, y1, ms, to, settle_ms)
+  return swipe_px(x0, y0, x1, y1, ms, to, settle_ms)
+end
+
+-- 与 Rust Cond::SanityAtLeast 同语义：未校准（nil）视为满足
+local function sanity_ok(c, n) return c.sanity == nil or c.sanity >= n end
+
+function route(obs, c)
+  local s = obs.screen
+  if s == nil then return nil end
+
+  if s == "home" then
+    return tap(2019, 243, "terminal", 2500)
+  end
+
+  if s == "terminal" then
+    return tap(657, 1134, "maintheme", 2500)
+  end
+
+  -- 主题曲轮播：位置有记忆 → 「点标签归位 + 拖到最左」把 EP01 拉到可点位
+  if s == "maintheme" then
+    if c.retries < 1 then return tap(430, 340, "maintheme", 2000) end
+    if c.retries < 2 then return swipe(500, 620, 2500, 620, 500, "maintheme", 1500) end
+    if c.retries < 3 then return swipe(500, 620, 2500, 620, 500, "maintheme", 1500) end
+    if c.retries < 4 then return swipe(500, 620, 2500, 620, 500, "maintheme", 1500) end
+    return tap(910, 723, "ep_intro", 3500)
+  end
+
+  if s == "ep_intro" then
+    return tap(2377, 1017, "ep00_map", 3500)
+  end
+
+  if s == "ep00_map" then
+    return tap(2483, 1068, "ep01_map", 3500)
+  end
+
+  if s == "ep01_map" then
+    return tap(1215, 350, "stage_detail", 3000)
+  end
+
+  if s == "stage_detail" then
+    if sanity_ok(c, 6) then return tap(2463, 1088, "squad", 4000) end
+    return nil -- 理智不足：交给安全壳收工（不在脚本里赌点击）
+  end
+
+  if s == "squad" then
+    return tap(2086, 882, "battle", 4000)
+  end
+
+  return nil
+end

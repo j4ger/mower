@@ -13,6 +13,7 @@
 #   mowerctl.sh rounds 3               最大轮数
 #   mowerctl.sh pause | resume         INTERACTIVE 暂停 / 恢复
 #   mowerctl.sh dump                   转储下一帧 PNG（adb pull 路径见 screen）
+#   mowerctl.sh reload                 热换路由脚本（实验分支：免重装）
 #   mowerctl.sh tap x y                立即注入点击
 #   mowerctl.sh swipe x0 y0 x1 y1 ms   注入滑动
 #   mowerctl.sh back                   系统返回键
@@ -60,6 +61,7 @@ case "$cmd" in
   pause)       bc --es cmd pause && echo "已暂停（INTERACTIVE：帧流关断）" ;;
   resume)      bc --es cmd resume && echo "已恢复（重同步）" ;;
   dump)        bc --es cmd dump && echo "已请求转储，路径见: $0 screen / events" ;;
+  reload)      bc --es cmd reload && echo "路由脚本已热换（外部 task_1_7.lua 优先）" ;;
   tap)         bc --es cmd tap --ei x "${1:-0}" --ei y "${2:-0}" && echo "tap(${1:-0},${2:-0})" ;;
   swipe)       bc --es cmd swipe --ei x0 "${1:-0}" --ei y0 "${2:-0}" --ei x1 "${3:-0}" \
                    --ei y1 "${4:-0}" --ei ms "${5:-300}" && echo "swipe($1,$2→$3,$4 ${5:-300}ms)" ;;

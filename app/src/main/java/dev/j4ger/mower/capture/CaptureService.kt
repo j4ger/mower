@@ -400,6 +400,7 @@ class CaptureService : Service() {
                         initialSanity = RuntimeBus.state.value.sanityInput.toUInt(),
                         stepRetryLimit = 2u,
                     ),
+                    routeScript = readRouteScript(),
                     dispatch = ::dispatchFarmAction,
                     onProgress = { tick ->
                         RuntimeBus.update {
@@ -420,8 +421,8 @@ class CaptureService : Service() {
                         updateNotification()
                     },
                 )
-                Log.i(TAG, "farm mode: available=${farm?.available}")
-                RuntimeBus.log("农场模式就绪：${farm?.available == true}")
+                Log.i(TAG, "farm mode: available=${farm?.available} route=${farm?.routeBackend()}")
+                RuntimeBus.log("农场模式就绪：${farm?.available == true}（route=${farm?.routeBackend()}）")
             }
         }
         RuntimeBus.update { it.copy(farmAvailable = farm?.available == true) }
@@ -680,6 +681,24 @@ class CaptureService : Service() {
         RuntimeBus.log("已请求转储下一帧")
     }
 
+    /** 热换决策路由脚本（实验分支）。捕获/授权不动，只重建 FSM。 */
+    fun reloadFarm() {
+        val farm = farm ?: return RuntimeBus.log("热换失败：农场驱动未运行")
+        farm.reload(readRouteScript())
+        Log.i(TAG, "farm route reloaded → ${farm.routeBackend()}")
+    }
+
+    /**
+     * 读路由脚本：外部 files 目录优先（`adb push task_1_7.lua` 即生效，免重装），
+     * 无外部文件则用 APK 内置 asset。两者皆无 → null（静态边表）。
+     */
+    private fun readRouteScript(): String? {
+        val ext = getExternalFilesDir(null)?.resolve("task_1_7.lua")
+        if (ext != null && ext.isFile) return runCatching { ext.readText() }.getOrNull()
+        return runCatching { assets.open("task_1_7.lua").bufferedReader().use { it.readText() } }
+            .getOrNull()
+    }
+
     // ---------- INTERACTIVE：展开即暂停（plan §4.2） ----------
 
     private fun enterInteractiveInternal() {
@@ -776,6 +795,13 @@ class CaptureService : Service() {
         fun dumpNextFrame(): Boolean {
             val svc = activeService ?: return false
             svc.dumpNextFrame()
+            return true
+        }
+
+        /** 热换决策路由脚本（服务未运行时忽略）。 */
+        fun reloadFarm(): Boolean {
+            val svc = activeService ?: return false
+            svc.reloadFarm()
             return true
         }
 

@@ -19,8 +19,9 @@ use crate::Action;
 use std::sync::Mutex;
 
 /// NAV 表坐标基准：真机实测横屏全分辨率（docs/battleflow-1-7.md）。
-const NAV_BASE_W: u32 = 2656;
-const NAV_BASE_H: u32 = 1220;
+/// Lua 路由（实验分支）也引用此基准注入脚本。
+pub const NAV_BASE_W: u32 = 2656;
+pub const NAV_BASE_H: u32 = 1220;
 
 /// 像素 → 归一化 Action 的唯一换算点（管线入口）。
 fn tap_px(x: u32, y: u32) -> Action {
@@ -179,6 +180,41 @@ pub static NAV_1_7: &[Transition] = &[
     },
 ];
 
+// ---------- 3. 路由器抽象（实验分支：静态表与 Lua 脚本共享同一契约） ----------
+
+/// 一条路由决策：动作 + 预期屏 + 转场稳定窗口（路由表行的运行期投影）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteOut {
+    pub action: Action,
+    /// 预期到达屏（诊断与边核验用）
+    pub to: String,
+    pub settle_ms: u64,
+}
+
+/// 路由器：把「屏幕 + 上下文」翻译为路由行。
+/// 静态表（默认）与 Lua 脚本（实验分支）实现同一契约，FSM 壳对来源无感。
+pub trait Router: Send {
+    /// None = 该屏无可用转移（守卫未满足/未知屏外）。Err = 脚本层故障（计错 → FAIL_SAFE）。
+    fn route(&mut self, screen: Option<&str>, ctx: &Ctx) -> Result<Option<RouteOut>, String>;
+}
+
+/// 静态边表路由（默认实现，行为与重构前逐位一致）。
+pub struct StaticRouter;
+
+impl Router for StaticRouter {
+    fn route(&mut self, screen: Option<&str>, ctx: &Ctx) -> Result<Option<RouteOut>, String> {
+        let Some(s) = screen else { return Ok(None) };
+        Ok(NAV_1_7
+            .iter()
+            .find(|tr| tr.from == s && tr.when.eval(ctx))
+            .map(|tr| RouteOut {
+                action: tr.act.action(),
+                to: tr.to.to_string(),
+                settle_ms: tr.settle_ms,
+            }))
+    }
+}
+
 #[derive(uniffi::Record, Clone, Debug)]
 pub struct FarmConfig {
     /// 单次行动理智消耗（1-7 = 6）
@@ -265,29 +301,49 @@ pub struct FarmFSM {
     battle_since_ms: u64,
     settle_since_ms: u64,
     unknown_since_ms: Option<u64>,
-    /// 上一次发出的转移边（核验窗口与重试计数的依据）
-    last_edge: Option<&'static Transition>,
+    /// 路由器来源（静态表 / Lua 脚本，实验分支可注入）
+    router: Box<dyn Router>,
+    /// 上一次发出的转移边（核验窗口与重试计数的依据；按 from/to/settle 指纹判同）
+    last_edge: Option<LastEdge>,
     /// 本屏连续未推进次数（RetriesBelow 守卫的输入）
     retries: u32,
     /// 同一条边连续重发次数（超过 step_retry_limit → FAIL_SAFE）
     issued_same_edge: u32,
+    /// 路由器连续故障次数（脚本异常 → 计错，超过上限 FAIL_SAFE）
+    router_errors: u32,
     last_issued_ms: u64,
+}
+
+/// 上一次发出的转移边。Lua 路由没有静态标识，统一按 (from, to, settle) 指纹
+/// 判「同一条边」——对静态表语义等价（同表内指纹碰撞只在 act 完全相同的
+/// 连续自环边间发生，那种场景本就属于应升级的重发）。
+#[derive(Clone, Debug, PartialEq)]
+struct LastEdge {
+    from: String,
+    to: String,
+    settle_ms: u64,
 }
 
 impl FarmFSM {
     pub fn new(config: FarmConfig, now_ms: u64) -> Self {
+        FarmFSM::with_router(config, now_ms, Box::new(StaticRouter))
+    }
+
+    pub fn with_router(config: FarmConfig, now_ms: u64, router: Box<dyn Router>) -> Self {
         let sanity = config.initial_sanity.map(|s| s as i64);
         FarmFSM {
             config,
             phase: Phase::Nav,
             round: 0,
             sanity,
+            router,
             battle_since_ms: now_ms,
             settle_since_ms: now_ms,
             unknown_since_ms: None,
             last_edge: None,
             retries: 0,
             issued_same_edge: 0,
+            router_errors: 0,
             last_issued_ms: now_ms,
         }
     }
@@ -392,21 +448,21 @@ impl FarmFSM {
 
         // 上一步的核验窗口：settle 内等转场；窗口过了仍停在出发屏（或自环边
         // 停留原地）→ 计一次未推进，守卫随之换下一条边（轮播归位即此原理）
-        if let Some(edge) = self.last_edge {
+        if let Some(edge) = self.last_edge.clone() {
             if now_ms.saturating_sub(self.last_issued_ms) < edge.settle_ms {
                 return Decision { action: Action::Wait { ms: 300 }, note: "转场中".into() };
             }
             if edge.from != edge.to {
-                if screen == edge.to {
+                if screen == edge.to.as_str() {
                     self.retries = 0;
                     self.last_edge = None;
-                } else if screen == edge.from {
+                } else if screen == edge.from.as_str() {
                     self.retries += 1;
                 } else {
                     self.retries = 0;
                     self.last_edge = None;
                 }
-            } else if screen == edge.from {
+            } else if screen == edge.from.as_str() {
                 self.retries += 1;
             } else {
                 self.retries = 0;
@@ -414,22 +470,27 @@ impl FarmFSM {
             }
         }
 
-        // 查转移表：同 from 多条边按声明顺序取首个守卫满足者（路由表语义）
+        // 查路由：同 from 多条边按声明顺序取首个守卫满足者（路由表语义；
+        // Lua 实验分支替换此入口，安全壳不变）
         let ctx = Ctx {
             screen: obs.screen,
             sanity: self.sanity,
             round: self.round,
             retries: self.retries,
         };
-        let matched = NAV_1_7
-            .iter()
-            .find(|tr| tr.from == screen && tr.when.eval(&ctx));
+        let matched = self.router.route(obs.screen, &ctx);
 
         match matched {
-            Some(tr) => {
+            Ok(Some(out)) => {
+                self.router_errors = 0;
                 // 同一条边重发多次仍无进展 → 升级 FAIL_SAFE（宁停不乱点；
                 // 轮播序列的每条边只发一次，不受此限制）
-                if self.last_edge.map(|e| std::ptr::eq(e, tr)).unwrap_or(false) {
+                let same = self
+                    .last_edge
+                    .as_ref()
+                    .map(|e| e.to == out.to && e.settle_ms == out.settle_ms && e.from == screen)
+                    .unwrap_or(false);
+                if same {
                     self.issued_same_edge += 1;
                     if self.issued_same_edge > self.config.step_retry_limit {
                         self.phase = Phase::FailSafe;
@@ -445,13 +506,29 @@ impl FarmFSM {
                     self.issued_same_edge = 0;
                 }
                 self.last_issued_ms = now_ms;
-                self.last_edge = Some(tr);
-                Decision { action: tr.act.action(), note: format!("{screen} → {}", tr.to) }
+                self.last_edge = Some(LastEdge {
+                    from: screen.to_string(),
+                    to: out.to.clone(),
+                    settle_ms: out.settle_ms,
+                });
+                Decision { action: out.action, note: format!("{screen} → {}", out.to) }
             }
-            None => Decision {
+            Ok(None) => Decision {
                 action: Action::Wait { ms: 500 },
                 note: format!("{screen} 无可用转移（守卫未满足）"),
             },
+            Err(e) => {
+                self.router_errors += 1;
+                if self.router_errors >= 3 {
+                    self.phase = Phase::FailSafe;
+                    Decision {
+                        action: Action::PauseCapture,
+                        note: format!("路由连续故障 {} 次（{e}）→ FAIL_SAFE", self.router_errors),
+                    }
+                } else {
+                    Decision { action: Action::Wait { ms: 500 }, note: format!("路由故障暂等：{e}") }
+                }
+            }
         }
     }
 
@@ -585,13 +662,31 @@ pub struct FarmTick {
 #[derive(uniffi::Object)]
 pub struct FarmEngine {
     inner: Mutex<FarmFSM>,
+    /// 路由后端标识（"static" / "lua"），供 Kotlin 侧诊断显示
+    backend: &'static str,
 }
 
 #[uniffi::export]
 impl FarmEngine {
     #[uniffi::constructor]
-    pub fn new(config: FarmConfig, now_ms: u64) -> Self {
-        FarmEngine { inner: Mutex::new(FarmFSM::new(config, now_ms)) }
+    pub fn new(config: FarmConfig, now_ms: u64, route_script: Option<String>) -> Self {
+        let (router, backend): (Box<dyn Router>, &'static str) = match route_script.as_deref() {
+            None => (Box::new(StaticRouter), "static"),
+            Some(script) => match crate::lua_router::LuaRouter::new(script) {
+                Ok(l) => (Box::new(l), "lua"),
+                // 脚本坏 → 降级静态表（宁停不乱点：不用半残脚本决策）
+                Err(e) => {
+                    eprintln!("mower-core: Lua 路由加载失败，降级静态表: {e}");
+                    (Box::new(StaticRouter), "static")
+                }
+            },
+        };
+        FarmEngine { inner: Mutex::new(FarmFSM::with_router(config, now_ms, router)), backend }
+    }
+
+    /// 路由后端标识（Kotlin 侧显示与降级验证用）。
+    pub fn route_backend(&self) -> String {
+        self.backend.to_string()
     }
 
     /// 每帧喂观测。`screen` 为 None 表示 T1 未识别（未知屏）。
@@ -969,6 +1064,7 @@ mod ffi_tests {
         let engine = FarmEngine::new(
             FarmConfig { max_rounds: 1, initial_sanity: Some(30), ..Default::default() },
             0,
+            None,
         );
         engine.calibrate_sanity(30);
         assert_eq!(engine.sanity_estimate(), 30);
@@ -1000,6 +1096,107 @@ mod ffi_tests {
         assert_eq!(t.rounds_done, 1);
         assert_eq!(t.phase, "done");
         assert_eq!(engine.rounds_done(), 1);
+    }
+
+    /// 实验分支：同一轮全程用 Lua 路由驱动，结果必须与静态表逐项一致。
+    /// 脚本 = APK 实际打包的 task_1_7.lua（编译期读入，不依赖运行时路径）。
+    #[test]
+    fn lua_engine_drives_the_same_full_round() {
+        const SCRIPT: &str = include_str!("../../app/src/main/assets/task_1_7.lua");
+        let engine = FarmEngine::new(
+            FarmConfig { max_rounds: 1, initial_sanity: Some(30), ..Default::default() },
+            0,
+            Some(SCRIPT.to_string()),
+        );
+        assert_eq!(engine.route_backend(), "lua", "脚本应成功加载");
+
+        let mut now = 0u64;
+        for tr in NAV_1_7.iter().take_while(|tr| tr.to != "battle") {
+            now += 5_000;
+            engine.on_obs(Some(tr.from.to_string()), true, now);
+            now += tr.settle_ms;
+        }
+        now += 10_000;
+        let t = engine.on_obs(Some("squad".into()), true, now);
+        assert!(matches!(t.action, Action::Tap { .. }), "编队屏应输出开战点击");
+        now += 10_000;
+        let t = engine.on_obs(Some("battle".into()), true, now);
+        assert_eq!(t.phase, "battle");
+        assert_eq!(t.sanity, 24);
+        now += 60_000;
+        let t = engine.on_obs(Some("settlement".into()), true, now);
+        assert_eq!(t.phase, "settle");
+        assert!(matches!(t.action, Action::Tap { .. }));
+        now += 4_000;
+        let t = engine.on_obs(Some("ep01_map".into()), true, now);
+        assert_eq!(t.rounds_done, 1);
+        assert_eq!(t.phase, "done");
+    }
+}
+
+#[cfg(test)]
+mod lua_router_tests {
+    use super::*;
+    use crate::farm::{Router, RouteOut};
+
+    /// 等价矩阵：静态表 vs Lua 脚本，对全部 from 屏 × 重试序 × 理智档
+    /// 输出逐项一致（本实验的核心证据：A' 形态下脚本可以无损替换表格）。
+    #[test]
+    fn lua_routes_match_static_routes() {
+        const SCRIPT: &str = include_str!("../../app/src/main/assets/task_1_7.lua");
+        let mut lua = crate::lua_router::LuaRouter::new(SCRIPT).unwrap();
+        let mut stat = StaticRouter;
+
+        // NAV 表出现过的屏 + 一个未收录屏
+        let mut screens: Vec<&str> = NAV_1_7.iter().map(|t| t.from).collect();
+        screens.dedup();
+        screens.push("not_in_db");
+
+        for &screen in &screens {
+            for retries in 0..=5u32 {
+                for sanity in [None, Some(3i64), Some(999)] {
+                    let ctx = Ctx { screen: Some(screen), sanity, round: 1, retries };
+                    assert_eq!(
+                        stat.route(Some(screen), &ctx),
+                        lua.route(Some(screen), &ctx),
+                        "screen={screen} retries={retries} sanity={sanity:?} 路由不一致"
+                    );
+                }
+            }
+        }
+        // 未识别屏：双方都应返回 None
+        let ctx = Ctx { screen: None, sanity: Some(99), round: 0, retries: 0 };
+        assert_eq!(stat.route(None, &ctx), lua.route(None, &ctx));
+        assert_eq!(stat.route(None, &ctx), Ok(None));
+    }
+
+    /// 坏脚本 → 降级静态表（宁停不乱点：不用半残脚本决策）
+    #[test]
+    fn broken_script_degrades_to_static() {
+        let engine = FarmEngine::new(FarmConfig::default(), 0, Some("function rou).unwrap_err".into()));
+        assert_eq!(engine.route_backend(), "static");
+    }
+
+    /// 路由层连续故障 → FAIL_SAFE（宁停不乱点在脚本层的落点）
+    #[test]
+    fn router_errors_escalate_to_failsafe() {
+        struct BrokenRouter;
+        impl Router for BrokenRouter {
+            fn route(&mut self, _: Option<&str>, _: &Ctx) -> Result<Option<RouteOut>, String> {
+                Err("boom".into())
+            }
+        }
+        let mut f = FarmFSM::with_router(FarmConfig::default(), 0, Box::new(BrokenRouter));
+        let mut now = 0u64;
+        for _ in 0..2 {
+            now += 10_000;
+            let d = f.on_obs(Obs { screen: Some("home"), changed: true, now_ms: now }, now);
+            assert!(matches!(d.action, Action::Wait { .. }), "故障 1-2 次应暂等: {:?}", d.action);
+        }
+        now += 10_000;
+        let d = f.on_obs(Obs { screen: Some("home"), changed: true, now_ms: now }, now);
+        assert_eq!(d.action, Action::PauseCapture);
+        assert_eq!(f.phase, Phase::FailSafe);
     }
 }
 
@@ -1063,7 +1260,7 @@ mod frame_rate_tests {
     /// FarmTick 携带档位，Kotlin 单次回调即可完成动作+降帧
     #[test]
     fn tick_carries_frame_rate() {
-        let engine = FarmEngine::new(FarmConfig::default(), 0);
+        let engine = FarmEngine::new(FarmConfig::default(), 0, None);
         let t = engine.on_obs(None, true, 1_000);
         assert_eq!(t.frame_rate, FrameRateMode::Low);
         assert_eq!(engine.frame_rate(), FrameRateMode::Low);
