@@ -50,7 +50,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 ## 当前状态
 
-**M3 刷理智联调中**（M1 打地基已真机验收，M2 感知链路可用）：
+**M3 刷理智已跑通一轮**（M1 打地基已真机验收，M2 感知链路可用）：
 - flake 三 devShell（mower-core / android / training），构建全走 cargo / gradlew 原生流程
 - Rust 核 + UniFFI：T0 帧差分、T1 屏幕指纹（pHash 锚区）、T1.5 模板定位（找到才点）；
   刷理智 FSM（状态驱动导航图 + 守卫，ADR-0002；任务声明 TaskDef 数据化 + 阶段壳零任务词汇，ADR-0003）
@@ -69,8 +69,8 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 Rust，热换免重装）+ 定位器管线（模板匹配，`tap_tpl` 找到才点）——实测数据与
 取舍见 [ADR-0003](./docs/adr/0003-locator-pipeline-no-dsl.md)，主线合入待触发条件。
 
-下一步 **M3 收尾**：逐屏刷新指纹（从 `ep01_map` 起）+ 采 `stage_detail` 按钮模板 →
-真机整轮跑通 → 10 轮无人值守验收。
+下一步 **M3 收尾**：多轮连续跑（`rounds 3`，验证结算 → 地图 → 再进关的循环）→ 稳健性（锁屏/来电/
+误触返回后的恢复）→ 逐屏复核 `home / terminal / ep00_map` 的旧指纹条目 → 10 轮无人值守验收。
 
 ## 真机调试
 
