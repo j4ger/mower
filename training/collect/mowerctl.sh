@@ -13,7 +13,8 @@
 #   mowerctl.sh rounds 3               最大轮数
 #   mowerctl.sh pause | resume         INTERACTIVE 暂停 / 恢复
 #   mowerctl.sh dump                   转储下一帧 PNG（adb pull 路径见 screen）
-#   mowerctl.sh reload                 热换路由脚本（实验分支：免重装）
+#   mowerctl.sh reload                 就地重建农场（重读指纹库/模板/路由脚本）
+#   mowerctl.sh sync                   推送三份输入到设备并重建（采集迭代主通道）
 #   mowerctl.sh tap x y                立即注入点击
 #   mowerctl.sh swipe x0 y0 x1 y1 ms   注入滑动
 #   mowerctl.sh back                   系统返回键
@@ -43,6 +44,8 @@ CTRL="dev.j4ger.mower.CTRL"
 RECV="$PKG/.input.ControlReceiver"
 SELF="$PKG/dev.j4ger.mower.accessibility.MowerAccessibilityService"
 MIUI="com.miui.securitycenter/com.miui.gamebooster.gbservices.AntiMsgAccessibilityService"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+EXT="/sdcard/Android/data/$PKG/files"
 
 bc() { "${A[@]}" shell am broadcast -n "$RECV" -a "$CTRL" "$@" >/dev/null; }
 
@@ -79,7 +82,27 @@ case "$cmd" in
   pause)       bc --es cmd pause && echo "已暂停（INTERACTIVE：帧流关断）" ;;
   resume)      bc --es cmd resume && echo "已恢复（重同步）" ;;
   dump)        bc --es cmd dump && echo "已请求转储，路径见: $0 screen / events" ;;
-  reload)      bc --es cmd reload && echo "路由脚本已热换（外部 task_1_7.lua 优先）" ;;
+  reload)      bc --es cmd reload && echo "农场已重建（指纹库/模板/路由脚本重新加载）" ;;
+  sync)
+    # 采集迭代主通道：把仓库里的三份输入推到设备外部目录并就地重建，
+    # 补指纹/换模板不必重装 APK（外部目录优先，见 CaptureService.readScreenDb 等）。
+    "${A[@]}" push "$ROOT/app/src/main/assets/screen_db.txt" "$EXT/screen_db.txt" >/dev/null
+    echo "已推送 screen_db.txt ($(grep -c . "$ROOT/app/src/main/assets/screen_db.txt") 行)"
+    if [ -f "$ROOT/app/src/main/assets/task_1_7.lua" ]; then
+      "${A[@]}" push "$ROOT/app/src/main/assets/task_1_7.lua" "$EXT/task_1_7.lua" >/dev/null
+      echo "已推送 task_1_7.lua"
+    fi
+    if ls "$ROOT"/app/src/main/assets/templates/*.tpl >/dev/null 2>&1; then
+      # 先清空设备侧目录：否则删掉的模板会残留在设备上继续生效，排查时极易误判
+      "${A[@]}" shell rm -rf "$EXT/templates" >/dev/null
+      "${A[@]}" shell mkdir -p "$EXT/templates" >/dev/null
+      for f in "$ROOT"/app/src/main/assets/templates/*.tpl; do
+        "${A[@]}" push "$f" "$EXT/templates/" >/dev/null
+      done
+      echo "已推送 templates/（$(ls "$ROOT"/app/src/main/assets/templates/*.tpl | wc -l) 个）"
+    fi
+    bc --es cmd reload; sleep 1
+    "${A[@]}" shell logcat -d -s Mower:I | grep -E "农场已重建|指纹库|模板包" | tail -3 ;;
   tap)         bc --es cmd tap --ei x "${1:-0}" --ei y "${2:-0}" && echo "tap(${1:-0},${2:-0})" ;;
   swipe)       bc --es cmd swipe --ei x0 "${1:-0}" --ei y0 "${2:-0}" --ei x1 "${3:-0}" \
                    --ei y1 "${4:-0}" --ei ms "${5:-300}" && echo "swipe($1,$2→$3,$4 ${5:-300}ms)" ;;

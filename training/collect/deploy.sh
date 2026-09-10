@@ -14,8 +14,23 @@ MIUI="com.miui.securitycenter/com.miui.gamebooster.gbservices.AntiMsgAccessibili
 APK="app/build/outputs/apk/debug/app-debug.apk"
 
 echo "[1/4] 构建 APK"
-nix develop .#android -c ./gradlew assembleDebug --console=plain 2>&1 | grep -E "^e:|BUILD" || true
-[ -f "$APK" ] || { echo "构建失败：$APK 不存在"; exit 1; }
+build_log=$(mktemp)
+if ! nix develop .#android -c ./gradlew assembleDebug --console=plain >"$build_log" 2>&1; then
+  grep -E "^e: |error:|FAILURE" "$build_log" | head -20
+  echo "构建失败（完整日志见 $build_log）" >&2
+  exit 1
+fi
+grep -E "^e: |BUILD" "$build_log" | head -20
+rm -f "$build_log"
+[ -f "$APK" ] || { echo "构建产物缺失：$APK" >&2; exit 1; }
+
+# 防「构建失败但仍装了旧包」：APK 必须比所有源码/资产新。
+# （真机上表现为改了代码、装完却还是旧行为，曾因此白排查一轮。）
+newest_src=$(find app/src mower-core/src -type f -newer "$APK" -print -quit 2>/dev/null || true)
+[ -z "$newest_src" ] || {
+  echo "APK 早于源文件（$newest_src），构建未生效，拒绝安装" >&2
+  exit 1
+}
 
 echo "[2/4] 安装"
 nix develop .#android -c adb -s "$DEV" install -r "$APK" 2>&1 | tail -1

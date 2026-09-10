@@ -24,7 +24,8 @@ import dev.j4ger.mower.capture.CaptureService
  *   rounds --ei value 3         最大轮数
  *   pause / resume              INTERACTIVE 暂停 / 恢复（帧流关断/挂回）
  *   dump                        转储下一帧 PNG（路径见 events）
- *   reload                      热换路由脚本（外部 task_1_7.lua 优先，免重装）
+ *   reload                      就地重建农场：重读指纹库/模板/路由脚本（外部文件优先，
+ *                               采集迭代免重装；FSM 内部计数归零，按屏续跑不迷路）
  *   tap --ei x --ei y           立即注入点击（无随机延迟）
  *   swipe --ei x0 y0 x1 y1 ms   注入滑动
  *   back                        系统返回键

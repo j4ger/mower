@@ -380,53 +380,12 @@ class CaptureService : Service() {
         // M1 回环验证开关：连续静止后点屏幕中心（面板控制，默认关）
         if (RuntimeBus.state.value.testHeartbeat) core?.enableHeartbeatTap()
 
-        // 农场模式（plan §7.2）：指纹库随 APK 打包，逐帧 T1 → FSM → Action
+        // 农场模式（plan §7.2）：指纹库/模板/路由脚本三者都支持外置覆盖（见
+        // readScreenDb/readTemplates/readRouteScript），逐帧 T1 → FSM → Action
         if (RuntimeBus.state.value.farmMode) {
-            val dbText = runCatching {
-                assets.open("screen_db.txt").bufferedReader().use { it.readText() }
-            }.getOrElse {
-                Log.e(TAG, "指纹库缺失，农场模式降级为回环模式: ${it.message}")
-                RuntimeBus.log("指纹库缺失，农场模式降级为回环模式")
-                null
-            }
-            if (dbText != null) {
-                farm = dev.j4ger.mower.core.FarmDriver(
-                    task = TASK_FARM_1_7,
-                    dbText = dbText,
-                    config = uniffi.mower_core.FarmConfig(
-                        costPerRound = FARM_SANITY_COST,
-                        maxRounds = RuntimeBus.state.value.maxRounds.toUInt(),
-                        waitTimeoutMs = FARM_BATTLE_TIMEOUT_MS,
-                        allowRefill = false,
-                        initialCount = RuntimeBus.state.value.sanityInput.toUInt(),
-                        stepRetryLimit = 2u,
-                    ),
-                    routeScript = readRouteScript(),
-                    templates = readTemplates(),
-                    dispatch = ::dispatchFarmAction,
-                    onProgress = { tick ->
-                        RuntimeBus.update {
-                            it.copy(
-                                farmPhase = tick.phase,
-                                farmRound = tick.roundsDone.toLong(),
-                                farmSanity = tick.count,
-                                message = tick.note,
-                            )
-                        }
-                        // FAIL_SAFE 必须落到边框（红·常亮）：面板外唯一的告警通道
-                        if (tick.phase == "failsafe" && RuntimeBus.state.value.border != BorderMode.FAIL_SAFE) {
-                            RuntimeBus.update { it.copy(border = BorderMode.FAIL_SAFE) }
-                            runCatching { MowerAccessibilityService.instance?.setBorder(BorderMode.FAIL_SAFE) }
-                                .onFailure { Log.w(TAG, "failsafe border failed: ${it.message}") }
-                        }
-                        // 阶段转移即下发帧率档位（plan §7.4：转移即下发帧率模式）
-                        applyFrameRate(tick.frameRate)
-                        updateNotification()
-                    },
-                )
-                Log.i(TAG, "farm mode: available=${farm?.available} route=${farm?.routeBackend()}")
-                RuntimeBus.log("农场模式就绪：${farm?.available == true}（route=${farm?.routeBackend()}）")
-            }
+            farm = buildFarm()
+            Log.i(TAG, "farm mode: available=${farm?.available} route=${farm?.routeBackend()}")
+            RuntimeBus.log("农场模式就绪：${farm?.available == true}（route=${farm?.routeBackend()}）")
         }
         RuntimeBus.update { it.copy(farmAvailable = farm?.available == true) }
 
@@ -460,6 +419,52 @@ class CaptureService : Service() {
         captureHandler.postDelayed(pollFrame, frameIntervalMs)
         RuntimeBus.log("帧流建立：$frameWidth×$frameHeight（屏幕 $displayWidth×$displayHeight rot=$rot）")
         Log.i(TAG, "capture started: $frameWidth×$frameHeight (display $displayWidth×$displayHeight)")
+    }
+
+    /**
+     * 构建农场驱动。三份输入（指纹库/模板包/路由脚本）都走「外部目录优先」，
+     * 于是采集迭代可以在机上 push 文件 + `reload` 完成，不必每改一条指纹重装 APK。
+     */
+    private fun buildFarm(): dev.j4ger.mower.core.FarmDriver? {
+        val dbText = readScreenDb() ?: run {
+            Log.e(TAG, "指纹库缺失，农场模式降级为回环模式")
+            RuntimeBus.log("指纹库缺失，农场模式降级为回环模式")
+            return null
+        }
+        return dev.j4ger.mower.core.FarmDriver(
+            task = TASK_FARM_1_7,
+            dbText = dbText,
+            config = uniffi.mower_core.FarmConfig(
+                costPerRound = FARM_SANITY_COST,
+                maxRounds = RuntimeBus.state.value.maxRounds.toUInt(),
+                waitTimeoutMs = FARM_BATTLE_TIMEOUT_MS,
+                allowRefill = false,
+                initialCount = RuntimeBus.state.value.sanityInput.toUInt(),
+                stepRetryLimit = 2u,
+            ),
+            routeScript = readRouteScript(),
+            templates = readTemplates(),
+            dispatch = ::dispatchFarmAction,
+            onProgress = { tick ->
+                RuntimeBus.update {
+                    it.copy(
+                        farmPhase = tick.phase,
+                        farmRound = tick.roundsDone.toLong(),
+                        farmSanity = tick.count,
+                        message = tick.note,
+                    )
+                }
+                // FAIL_SAFE 必须落到边框（红·常亮）：面板外唯一的告警通道
+                if (tick.phase == "failsafe" && RuntimeBus.state.value.border != BorderMode.FAIL_SAFE) {
+                    RuntimeBus.update { it.copy(border = BorderMode.FAIL_SAFE) }
+                    runCatching { MowerAccessibilityService.instance?.setBorder(BorderMode.FAIL_SAFE) }
+                        .onFailure { Log.w(TAG, "failsafe border failed: ${it.message}") }
+                }
+                // 阶段转移即下发帧率档位（plan §7.4：转移即下发帧率模式）
+                applyFrameRate(tick.frameRate)
+                updateNotification()
+            },
+        )
     }
 
     private fun processImage(image: android.media.Image) {
@@ -699,11 +704,19 @@ class CaptureService : Service() {
         RuntimeBus.log("已请求转储下一帧")
     }
 
-    /** 热换决策路由脚本（实验分支）。捕获/授权不动，只重建 FSM。 */
+    /**
+     * 就地重建农场驱动：指纹库 / 模板包 / 路由脚本三份输入全部重新读取。
+     *
+     * 采集迭代的关键路径——补一条指纹不必重装 APK，改成
+     * `adb push screen_db.txt` + `mowerctl.sh reload` 即可。
+     * 代价是 FSM 内部状态归零（轮数计数回退到初值）；因为决策是**按屏驱动**的，
+     * 重建后它会从游戏当前所处的屏继续，不会迷路。
+     */
     fun reloadFarm() {
-        val farm = farm ?: return RuntimeBus.log("热换失败：农场驱动未运行")
-        farm.reload(readRouteScript())
-        Log.i(TAG, "farm route reloaded → ${farm.routeBackend()}")
+        if (farm == null) return RuntimeBus.log("热换失败：农场驱动未运行")
+        farm = buildFarm()
+        Log.i(TAG, "farm reloaded → route=${farm?.routeBackend()} available=${farm?.available}")
+        RuntimeBus.log("农场已重建（指纹库/模板/路由脚本重新加载，route=${farm?.routeBackend()}）")
     }
 
     /**
@@ -717,12 +730,43 @@ class CaptureService : Service() {
             .getOrNull()
     }
 
-    /** 读模板包（assets 的 templates 目录下各 .tpl；目录缺失 = 空包）。 */
-    private fun readTemplates(): List<ByteArray> = runCatching {
-        assets.list("templates")?.mapNotNull { name ->
-            runCatching { assets.open("templates/$name").use { it.readBytes() } }.getOrNull()
-        } ?: emptyList()
-    }.getOrDefault(emptyList())
+    /** 读指纹库：外部 `screen_db.txt` 优先，其次 APK 内置 asset。 */
+    private fun readScreenDb(): String? {
+        val ext = getExternalFilesDir(null)?.resolve("screen_db.txt")
+        if (ext != null && ext.isFile) {
+            val text = runCatching { ext.readText() }.getOrNull()
+            if (!text.isNullOrBlank()) {
+                Log.i(TAG, "指纹库：使用外部文件（${text.lines().size} 行）")
+                return text
+            }
+        }
+        return runCatching {
+            assets.open("screen_db.txt").bufferedReader().use { it.readText() }
+        }.getOrNull()
+    }
+
+    /**
+     * 读模板包：外部 `templates` 目录下的 .tpl 存在则整包用它，否则用 assets 内置包。
+     *
+     * 注意别在注释里写「斜杠+星号」形式的路径通配（Kotlin 块注释会嵌套，
+     * 会吃掉后面整段代码，编译报一大片莫名其妙的未解析引用——已踩过一次）。
+     * 不做「外部 + 内置」合并：`TemplatePack::from_entries` 把重名视为打包错误并
+     * 整包弃用（两个来源给同一目标 → 无法判定用哪个，宁停不乱点），合并反而更容易
+     * 踩到重名。要迭代模板就往外部目录放全套。
+     */
+    private fun readTemplates(): List<ByteArray> {
+        val extDir = getExternalFilesDir(null)?.resolve("templates")
+        val ext = extDir?.listFiles { f -> f.isFile && f.name.endsWith(".tpl") } ?: emptyArray()
+        if (ext.isNotEmpty()) {
+            Log.i(TAG, "模板包：使用外部目录（${ext.size} 个）")
+            return ext.mapNotNull { runCatching { it.readBytes() }.getOrNull() }
+        }
+        return runCatching {
+            assets.list("templates")?.mapNotNull { name ->
+                runCatching { assets.open("templates/$name").use { it.readBytes() } }.getOrNull()
+            } ?: emptyList()
+        }.getOrDefault(emptyList())
+    }
 
     // ---------- INTERACTIVE：展开即暂停（plan §4.2） ----------
 
