@@ -14,15 +14,18 @@ pub mod recruit;
 pub mod recruit_data;
 
 /// 感知/决策核心输出的动作。计划 §2「动作输出」契约。
+///
+/// 分辨率自适应管线：Tap/Swipe 坐标为**归一化值 [0,1]**（相对屏幕宽高），
+/// 与设备分辨率无关；像素换算只发生在注入边界（Kotlin 知道真实屏幕尺寸）。
 #[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     DoNothing,
-    Tap { x: u32, y: u32 },
+    Tap { x: f64, y: f64 },
     Swipe {
-        x0: u32,
-        y0: u32,
-        x1: u32,
-        y1: u32,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
         ms: u32,
     },
     Wait { ms: u32 },
@@ -160,7 +163,7 @@ impl Mower {
 
         let action = if s.heartbeat_tap && still_frames >= HEARTBEAT_TAP_AFTER {
             s.still_frames = 0;
-            Action::Tap { x: width / 2, y: height / 2 }
+            Action::Tap { x: 0.5, y: 0.5 } // 归一化屏幕中心
         } else {
             Action::DoNothing
         };
@@ -259,7 +262,7 @@ mod tests {
             assert_eq!(d.action, Action::DoNothing, "第 {} 帧不应点击", i);
         }
         let d = m.process_frame(f, 8, 6).unwrap();
-        assert_eq!(d.action, Action::Tap { x: 4, y: 3 });
+        assert_eq!(d.action, Action::Tap { x: 0.5, y: 0.5 });
         // 点击后计数归零，不会连续点击
         assert_eq!(m.still_frames(), 0);
     }

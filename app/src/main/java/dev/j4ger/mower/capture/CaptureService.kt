@@ -80,6 +80,7 @@ class CaptureService : Service() {
             } else if (interactiveNow && screenOff) {
                 screenOff = false
                 core?.reset() // 恢复一律重同步，不对暂停期间的世界做任何假设
+                farm?.resync()
                 RuntimeBus.update { it.copy(targetHidden = false, message = "已恢复（重同步）") }
                 RuntimeBus.log("看门狗：亮屏 → 重同步恢复")
                 Log.i(TAG, "watchdog: screen on → resync")
@@ -409,6 +410,11 @@ class CaptureService : Service() {
                                 message = tick.note,
                             )
                         }
+                        // FAIL_SAFE 必须落到边框（红·常亮）：面板外唯一的告警通道
+                        if (tick.phase == "failsafe" && RuntimeBus.state.value.border != BorderMode.FAIL_SAFE) {
+                            RuntimeBus.update { it.copy(border = BorderMode.FAIL_SAFE) }
+                            MowerAccessibilityService.instance?.setBorder(BorderMode.FAIL_SAFE)
+                        }
                         // 阶段转移即下发帧率档位（plan §7.4：转移即下发帧率模式）
                         applyFrameRate(tick.frameRate)
                         updateNotification()
@@ -486,9 +492,9 @@ class CaptureService : Service() {
         val stats = decision.stats
         val actionDesc = when (val a = decision.action) {
             is Action.Tap -> {
-                // 帧坐标 → 屏幕坐标（半分辨率反算）
-                val sx = (a.x.toLong() * displayWidth / frameWidth).toInt()
-                val sy = (a.y.toLong() * displayHeight / frameHeight).toInt()
+                // 归一化坐标 → 屏幕像素（注入边界换算，管线见 lib.rs Action 契约）
+                val sx = Math.round(a.x * displayWidth).toInt()
+                val sy = Math.round(a.y * displayHeight).toInt()
                 dispatchTap(sx, sy)
                 "Tap($sx,$sy)"
             }
@@ -631,15 +637,16 @@ class CaptureService : Service() {
     }
 
     /**
-     * 农场 Action 执行。注意：NAV_1_7 里的坐标来自真机实测的**屏幕坐标**
-     * （docs/battleflow-1-7.md），与回环模式输出的帧坐标不同，此处不做缩放换算。
+     * 农场 Action 执行。Rust 输出**归一化坐标 [0,1]**（分辨率自适应管线：
+     * NAV 表像素在决策层已换算），此处按当前屏幕逻辑尺寸放大注入。
      */
     private fun dispatchFarmAction(action: Action) {
+        val px = { v: Double, base: Int -> Math.round(v * base).toInt() }
         when (action) {
-            is Action.Tap -> dispatchTap(action.x.toInt(), action.y.toInt())
+            is Action.Tap -> dispatchTap(px(action.x, displayWidth), px(action.y, displayHeight))
             is Action.Swipe -> MowerAccessibilityService.instance?.swipe(
-                action.x0.toInt(), action.y0.toInt(),
-                action.x1.toInt(), action.y1.toInt(), action.ms,
+                px(action.x0, displayWidth), px(action.y0, displayHeight),
+                px(action.x1, displayWidth), px(action.y1, displayHeight), action.ms,
             )
             Action.Back -> MowerAccessibilityService.instance?.globalBack()
             else -> Unit
@@ -694,6 +701,7 @@ class CaptureService : Service() {
         cancelAutoResume()
         runCatching { virtualDisplay?.surface = imageReader?.surface }
         core?.reset() // 强制重同步：丢弃冻结差分基线
+        farm?.resync() // FSM 时间基线平移到恢复时刻（暂停期间的世界不可假设）
         RuntimeBus.update { it.copy(interactive = false, message = "已恢复（重同步）") }
         RuntimeBus.log("恢复运行：surface 挂回 + 指纹重同步")
         Log.i(TAG, "resume: surface reattached, core resynced")

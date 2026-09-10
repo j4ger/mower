@@ -10,12 +10,36 @@
 //!   2. `NAV_*`  —— 声明式转移表，一眼看全流程，同屏多边按序取首个满足者；
 //!   3. `FarmFSM` —— 时序壳：节流、重试、预算，不含业务判断。
 //!
-//! 坐标：`Action::Tap`/`Swipe` 用**屏幕像素坐标**，基准为真机实测的
-//! 2656×1220 横屏（docs/battleflow-1-7.md）；驱动层（Kotlin）按实际屏幕
-//! 尺寸等比缩放后注入。
+//! 坐标（分辨率自适应管线）：`NAV_*` 表用真机实测的 2656×1220 像素记录
+//! （与 docs/battleflow-1-7.md 逐条对照）；发边时经 [tap_px]/[swipe_px]
+//! **归一化为 [0,1]** 输出，注入层（Kotlin）按实际屏幕尺寸放大——
+//! 换分辨率整条导航链自动适配，无需重测坐标。
 
 use crate::Action;
 use std::sync::Mutex;
+
+/// NAV 表坐标基准：真机实测横屏全分辨率（docs/battleflow-1-7.md）。
+const NAV_BASE_W: u32 = 2656;
+const NAV_BASE_H: u32 = 1220;
+
+/// 像素 → 归一化 Action 的唯一换算点（管线入口）。
+fn tap_px(x: u32, y: u32) -> Action {
+    Action::Tap {
+        x: x as f64 / NAV_BASE_W as f64,
+        y: y as f64 / NAV_BASE_H as f64,
+    }
+}
+
+/// 同 [tap_px]，滑动四端点同基准归一化。
+fn swipe_px(x0: u32, y0: u32, x1: u32, y1: u32, ms: u32) -> Action {
+    Action::Swipe {
+        x0: x0 as f64 / NAV_BASE_W as f64,
+        y0: y0 as f64 / NAV_BASE_H as f64,
+        x1: x1 as f64 / NAV_BASE_W as f64,
+        y1: y1 as f64 / NAV_BASE_H as f64,
+        ms,
+    }
+}
 
 // ---------- 1. 守卫条件 ----------
 
@@ -59,82 +83,99 @@ pub struct Ctx<'a> {
 
 // ---------- 2. 声明式转移表 ----------
 
+/// NAV 表内的动作记法：基准分辨率像素（2656×1220），保持与实测记录
+/// 逐条可对照；发边时经 [NavAct::action] 归一化，见模块头注释。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NavAct {
+    Tap { x: u32, y: u32 },
+    Swipe { x0: u32, y0: u32, x1: u32, y1: u32, ms: u32 },
+}
+
+impl NavAct {
+    /// 归一化为跨分辨率 `Action`（换算唯一入口 [tap_px]/[swipe_px]）。
+    fn action(self) -> Action {
+        match self {
+            NavAct::Tap { x, y } => tap_px(x, y),
+            NavAct::Swipe { x0, y0, x1, y1, ms } => swipe_px(x0, y0, x1, y1, ms),
+        }
+    }
+}
+
 /// 一条导航转移：从 `from` 屏出发，满足 `when` 时执行 `act`，预期到达 `to`。
 /// 同一 `from` 可有多条，**按声明顺序取首个满足者**（类似路由表）。
 #[derive(Clone, Copy, Debug)]
 pub struct Transition {
     pub from: &'static str,
     pub when: Cond,
-    pub act: Action,
+    pub act: NavAct,
     pub to: &'static str,
     /// 本屏转场稳定等待（毫秒）
     pub settle_ms: u64,
 }
 
 /// 1-7 刷理智转移表（真机实测，docs/battleflow-1-7.md）。
-///
-/// 坐标为**归一化值**（基于 2656×1220 横屏实测像素换算，换分辨率自动适配）。
+/// `act` 坐标为 2656×1220 基准像素，发边时归一化。
 pub static NAV_1_7: &[Transition] = &[
     // 主页 → 终端
     Transition {
         from: "home", when: Cond::Always,
-        act: Action::Tap { x: 2019, y: 243 }, to: "terminal", settle_ms: 2500,
+        act: NavAct::Tap { x: 2019, y: 243 }, to: "terminal", settle_ms: 2500,
     },
     // 终端 → 主线主题曲
     Transition {
         from: "terminal", when: Cond::Always,
-        act: Action::Tap { x: 657, y: 1134 }, to: "maintheme", settle_ms: 2500,
+        act: NavAct::Tap { x: 657, y: 1134 }, to: "maintheme", settle_ms: 2500,
     },
     // 主题曲轮播 → 选「为了明日」并归位到 EP01（轮播位置有记忆，
     // 用「拖到最左」把 EP01 卡片拉到可点位置，再点它；plan §7.2 每步验证）
     Transition {
         from: "maintheme", when: Cond::RetriesBelow(1),
-        act: Action::Tap { x: 430, y: 340 }, to: "maintheme", settle_ms: 2000,
+        act: NavAct::Tap { x: 430, y: 340 }, to: "maintheme", settle_ms: 2000,
     },
     Transition {
         from: "maintheme", when: Cond::RetriesBelow(2),
-        act: Action::Swipe { x0: 500, y0: 620, x1: 2500, y1: 620, ms: 500 },
+        act: NavAct::Swipe { x0: 500, y0: 620, x1: 2500, y1: 620, ms: 500 },
         to: "maintheme", settle_ms: 1500,
     },
     Transition {
         from: "maintheme", when: Cond::RetriesBelow(3),
-        act: Action::Swipe { x0: 500, y0: 620, x1: 2500, y1: 620, ms: 500 },
+        act: NavAct::Swipe { x0: 500, y0: 620, x1: 2500, y1: 620, ms: 500 },
         to: "maintheme", settle_ms: 1500,
     },
     Transition {
         from: "maintheme", when: Cond::RetriesBelow(4),
-        act: Action::Swipe { x0: 500, y0: 620, x1: 2500, y1: 620, ms: 500 },
+        act: NavAct::Swipe { x0: 500, y0: 620, x1: 2500, y1: 620, ms: 500 },
         to: "maintheme", settle_ms: 1500,
     },
     // 归位后点 EP01 卡片 → 章节介绍页
     Transition {
         from: "maintheme", when: Cond::Always,
-        act: Action::Tap { x: 910, y: 723 }, to: "ep_intro", settle_ms: 3500,
+        act: NavAct::Tap { x: 910, y: 723 }, to: "ep_intro", settle_ms: 3500,
     },
     // 章节介绍页 → 前往章节
     Transition {
         from: "ep_intro", when: Cond::Always,
-        act: Action::Tap { x: 2377, y: 1017 }, to: "ep00_map", settle_ms: 3500,
+        act: NavAct::Tap { x: 2377, y: 1017 }, to: "ep00_map", settle_ms: 3500,
     },
     // EP00 地图 → 跳到 EPISODE 01
     Transition {
         from: "ep00_map", when: Cond::Always,
-        act: Action::Tap { x: 2483, y: 1068 }, to: "ep01_map", settle_ms: 3500,
+        act: NavAct::Tap { x: 2483, y: 1068 }, to: "ep01_map", settle_ms: 3500,
     },
     // EP01 地图 → 关卡 1-7
     Transition {
         from: "ep01_map", when: Cond::Always,
-        act: Action::Tap { x: 1215, y: 350 }, to: "stage_detail", settle_ms: 3000,
+        act: NavAct::Tap { x: 1215, y: 350 }, to: "stage_detail", settle_ms: 3000,
     },
     // 关卡页：理智足够 → 开始行动（守卫示例）
     Transition {
         from: "stage_detail", when: Cond::SanityAtLeast(6),
-        act: Action::Tap { x: 2463, y: 1088 }, to: "squad", settle_ms: 4000,
+        act: NavAct::Tap { x: 2463, y: 1088 }, to: "squad", settle_ms: 4000,
     },
     // 编队 → 开战
     Transition {
         from: "squad", when: Cond::Always,
-        act: Action::Tap { x: 2086, y: 882 }, to: "battle", settle_ms: 4000,
+        act: NavAct::Tap { x: 2086, y: 882 }, to: "battle", settle_ms: 4000,
     },
 ];
 
@@ -325,8 +366,8 @@ impl FarmFSM {
                 return Decision { action: Action::PauseCapture, note: "未知屏超 45s → FAIL_SAFE".into() };
             }
             return match ((elapsed - 8_000) / 8_000) % 3 {
-                0 => Decision { action: Action::Tap { x: 882, y: 862 }, note: "未知屏 → 弹窗取消位".into() },
-                1 => Decision { action: Action::Tap { x: 1328, y: 610 }, note: "未知屏 → 屏幕中央".into() },
+                0 => Decision { action: tap_px(882, 862), note: "未知屏 → 弹窗取消位".into() },
+                1 => Decision { action: tap_px(1328, 610), note: "未知屏 → 屏幕中央".into() },
                 _ => Decision { action: Action::Back, note: "未知屏 → 返回键".into() },
             };
         };
@@ -346,7 +387,7 @@ impl FarmFSM {
             self.phase = Phase::Settle;
             self.settle_since_ms = now_ms;
             self.last_issued_ms = now_ms; // 首击即起算节流窗口
-            return Decision { action: Action::Tap { x: 1300, y: 610 }, note: "进入结算".into() };
+            return Decision { action: tap_px(1300, 610), note: "进入结算".into() };
         }
 
         // 上一步的核验窗口：settle 内等转场；窗口过了仍停在出发屏（或自环边
@@ -405,7 +446,7 @@ impl FarmFSM {
                 }
                 self.last_issued_ms = now_ms;
                 self.last_edge = Some(tr);
-                Decision { action: tr.act, note: format!("{screen} → {}", tr.to) }
+                Decision { action: tr.act.action(), note: format!("{screen} → {}", tr.to) }
             }
             None => Decision {
                 action: Action::Wait { ms: 500 },
@@ -422,7 +463,7 @@ impl FarmFSM {
                 self.phase = Phase::Settle;
                 self.settle_since_ms = now_ms;
                 self.last_issued_ms = now_ms; // 首击即起算节流窗口
-                return Decision { action: Action::Tap { x: 1300, y: 610 }, note: "战斗胜利 → 关闭结算".into() };
+                return Decision { action: tap_px(1300, 610), note: "战斗胜利 → 关闭结算".into() };
             }
             Some("battle") | None => {}
             Some(other) => {
@@ -460,7 +501,7 @@ impl FarmFSM {
                     return Decision { action: Action::Wait { ms: 500 }, note: "结算点击节流".into() };
                 }
                 self.last_issued_ms = now_ms;
-                Decision { action: Action::Tap { x: 1300, y: 610 }, note: "关闭结算/掉落摘要".into() }
+                Decision { action: tap_px(1300, 610), note: "关闭结算/掉落摘要".into() }
             }
             Some(s) if s == "ep01_map" || s == "home" => {
                 // 回到地图/主页：一轮完成
@@ -494,7 +535,7 @@ impl FarmFSM {
                     return Decision { action: Action::Wait { ms: 500 }, note: "结算点击节流".into() };
                 }
                 self.last_issued_ms = now_ms;
-                Decision { action: Action::Tap { x: 1300, y: 610 }, note: "继续点击离开结算".into() }
+                Decision { action: tap_px(1300, 610), note: "继续点击离开结算".into() }
             }
         }
     }
@@ -644,7 +685,7 @@ mod tests {
             let expect = NAV_1_7
                 .iter()
                 .find(|tr| tr.from == screen && tr.when.eval(&ctx))
-                .map(|tr| tr.act);
+                .map(|tr| tr.act.action());
             assert_eq!(
                 Some(d.action), expect,
                 "{screen} 屏的动作不符（note: {}）", d.note
@@ -652,7 +693,7 @@ mod tests {
         }
     }
 
-    /// 守卫：理智不足时关卡页不应开战
+    /// 守卫：理智不足时关卡页不应开战（预算闸在 stage_detail 即收工）
     #[test]
     fn guard_blocks_start_when_sanity_insufficient() {
         let mut f = FarmFSM::new(
@@ -661,12 +702,13 @@ mod tests {
         );
         let mut now = 0u64;
         let d = at(&mut f, "stage_detail", &mut now);
-        // 应走「无出边」分支（守卫不满足），而非点击开始
+        // 预算不足：既不点击开战，也不死等——直接收工
         assert!(
-            !matches!(d.action, Action::Tap { x, .. } if x == 2463),
+            matches!(d.action, Action::DoNothing),
             "理智 3 < 6 不应开战，实得 {:?}",
             d.action
         );
+        assert_eq!(f.phase, Phase::Done);
     }
 
     /// 守卫条件本身的穷举测试（纯函数，无副作用）
@@ -766,7 +808,7 @@ mod tests {
         f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now); // 未知 3s → 观察
         now += 9_000;
         let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
-        assert_eq!(d.action, Action::Tap { x: 882, y: 862 });
+        assert_eq!(d.action, tap_px(882, 862));
         now += 40_000;
         let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
         assert_eq!(d.action, Action::PauseCapture);
@@ -785,13 +827,13 @@ mod tests {
         let _ = at(&mut f, "home", &mut now);
         let _ = at(&mut f, "terminal", &mut now);
         let d1 = at(&mut f, "maintheme", &mut now);
-        assert!(matches!(d1.action, Action::Tap { x: 430, .. }), "第 1 次应点标签: {:?}", d1.action);
+        assert_eq!(d1.action, tap_px(430, 340), "第 1 次应点标签");
         let d2 = at(&mut f, "maintheme", &mut now);
         assert!(matches!(d2.action, Action::Swipe { .. }), "第 2 次应换滑动边: {:?}", d2.action);
         assert!(matches!(at(&mut f, "maintheme", &mut now).action, Action::Swipe { .. }));
         assert!(matches!(at(&mut f, "maintheme", &mut now).action, Action::Swipe { .. }));
         let d5 = at(&mut f, "maintheme", &mut now);
-        assert!(matches!(d5.action, Action::Tap { x: 910, y: 723 }), "归位后应点 EP01: {:?}", d5.action);
+        assert_eq!(d5.action, tap_px(910, 723), "归位后应点 EP01");
     }
 
     /// 同一条边反复无进展：重发超过 step_retry_limit → FAIL_SAFE（宁停不乱点）。
@@ -1050,12 +1092,12 @@ mod popup_strategy_tests {
         // 8-16s：点击取消位
         now += 9_000;
         let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
-        assert_eq!(d.action, Action::Tap { x: 882, y: 862 });
+        assert_eq!(d.action, tap_px(882, 862));
 
         // 16-24s：点击中央
         now += 8_000;
         let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
-        assert_eq!(d.action, Action::Tap { x: 1328, y: 610 });
+        assert_eq!(d.action, tap_px(1328, 610));
 
         // 24-32s：返回键
         now += 8_000;

@@ -39,6 +39,12 @@ class FarmDriver(
     /** 入场 OCR 校准理智（当前版本由调用方提供初值；OCR 接线后自动填入）。 */
     fun calibrateSanity(value: UInt) = engine.calibrateSanity(value)
 
+    /** 恢复一律重同步：INTERACTIVE / 熄屏恢复后平移 FSM 时间基线（plan 铁律 5）。 */
+    fun resync() {
+        engine.resync(System.currentTimeMillis().toULong())
+        RuntimeBus.log("农场 FSM 已重同步（时间基线平移）")
+    }
+
     fun pause() {
         paused = true
     }
@@ -101,8 +107,8 @@ class FarmDriver(
     }
 
     private fun describe(a: Action): String = when (a) {
-        is Action.Tap -> "Tap(${a.x},${a.y})"
-        is Action.Swipe -> "Swipe(${a.x0},${a.y0}→${a.x1},${a.y1})"
+        is Action.Tap -> "Tap(%.3f,%.3f)".format(a.x, a.y)
+        is Action.Swipe -> "Swipe(%.3f,%.3f→%.3f,%.3f)".format(a.x0, a.y0, a.x1, a.y1)
         is Action.Wait -> "Wait(${a.ms}ms)"
         Action.Back -> "Back"
         Action.DoNothing -> "DoNothing"
