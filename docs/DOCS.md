@@ -13,7 +13,8 @@ docs/
 ├── device/            真机相关：调试工作台 + 实测数据 + 联调记录
 │   ├── battleflow-1-7.md        1-7 导航序列实测（M3 FSM/NAV 表输入）
 │   ├── debugging.md             面板 + CLI 调试工作台操作参考
-│   └── real-device-debug-2026-09-09.md   M3 首轮真机联调记录（7 缺陷）
+│   ├── real-device-debug-2026-09-09.md   M3 首轮真机联调记录（7 缺陷）
+│   └── real-device-debug-2026-09-11.md   定位器管线 + 单应用捕获首跑（导航链跑通四跳）
 └── baselines/         感知基线评测报告（OCR/指纹，随迭代追加）
 ```
 
@@ -37,6 +38,7 @@ docs/
 - [debugging](device/debugging.md) 调试工作台：App 面板 + 宿主机 CLI（mowerctl）参考与完整联调流程
 - [battleflow-1-7](device/battleflow-1-7.md) 1-7 导航序列实测记录（NAV 表输入源）
 - [real-device-debug-2026-09-09](device/real-device-debug-2026-09-09.md) M3 首轮真机联调记录（7 个缺陷与修复、MIUI 行为）
+- [real-device-debug-2026-09-11](device/real-device-debug-2026-09-11.md) 定位器管线 + 单应用捕获首跑：建流/阶梯/阈值缺陷、章节结构纠正、指纹与模板工具
 
 ## 感知基线（baselines/）
 

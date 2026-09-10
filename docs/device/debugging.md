@@ -46,6 +46,8 @@
 | `tap x y` | 立即注入点击（无随机延迟） |
 | `swipe x0 y0 x1 y1 ms` | 注入滑动 |
 | `back` | 系统返回键 |
+| `ping` | 无障碍真实可用性探测（`probeBack`），判断注入通道是否真通 |
+| `capture` | 一键走完「拉起面板 → 授权 → 选**单应用**捕获 → 选明日方舟」，免去每次 5 步手工点按 |
 | `stop` | 停止捕获服务 |
 | `logs [n]` / `follow` | 最近 / 持续盯 `Mower:I` 日志 |
 | `a11y` | 检查并恢复无障碍声明（MIUI 游戏加速抢占的自愈） |
@@ -56,7 +58,9 @@
 配套脚本：
 
 - `deploy.sh`：构建 → 安装 → 恢复无障碍 → 拉起 App（重装会清无障碍，必跑）；
-- `debug_pipeline.sh`：每 2s 保活无障碍（绕过 MIUI 游戏加速抢占），长跑必开。
+- `debug_pipeline.sh`：每 2s 保活无障碍（绕过 MIUI 游戏加速抢占），长跑必开；
+- `fingerprint.py`：从转储帧采屏幕指纹条目（`--self-test` 校验与 Rust 逐位一致）；
+- `make_template.py`：从转储帧裁定位模板（`.tpl`）。
 
 ## 一次完整的真机联调流程
 
@@ -80,17 +84,58 @@ training/collect/debug_pipeline.sh &
 training/collect/mowerctl.sh rounds 3      # 联调期建议 1-3 轮
 training/collect/mowerctl.sh sanity 82
 
-# 5. 机上面板点「开始除草」→ 授权捕获 → 自动拉游戏
-#    （MediaProjection 授权必须人在机上点，CLI 无法代办）
+# 5. 一键授权 + 开始捕获（自动拉起游戏；授权弹窗由脚本代为点按）
+training/collect/mowerctl.sh capture
 
 # 6. 宿主机观察
 training/collect/mowerctl.sh follow       # 或 logs 100 / events 50 / screen
 
-# 7. 卡住时：dump 帧 → 回放比对指纹
+# 7. 卡住时：dump 帧 → 离线分析是「没识别」还是「点空了」
 training/collect/mowerctl.sh dump
-training/collect/mowerctl.sh screen       # 取路径
-adb pull <路径> . && tools/replay ...
+adb pull "$(adb shell ls -t /sdcard/Android/data/dev.j4ger.mower/files/*.png | head -1)" /tmp/
+uv run --with pillow training/collect/fingerprint.py /tmp/frame_<n>.png <假定屏名>   # 只看分数
 ```
+
+### 捕获必须选「单应用」
+
+MediaProjection 弹窗里要选**共享一个应用 → 明日方舟**，不要选整屏：
+
+- 我们的状态边框与 App 面板都是系统 overlay，**整屏捕获会把它们录进帧**，污染
+  指纹（左上/右上锚区实测偏移 8~10 bit），而且边框颜色随 FSM 状态变（绿/琥珀/红），
+  等于让指纹依赖决策状态；
+- 单应用捕获只含游戏窗口，overlay 天然被排除，指纹与「面板不被录进帧流」的设计一致。
+
+`mowerctl.sh capture` 已按这套选择自动点按。
+
+### 指纹失效与刷新（写路由前必做）
+
+指纹条目与采集条件强相关（分辨率、是否有 overlay、游戏内动画相位）。换采集模式或
+游戏版本更新后，旧条目会**整屏级**失配。判定与刷新：
+
+```bash
+# 判定：拿一帧看最近邻与各锚区汉明距离（容差 6/64，命中线 3/4 锚区）
+uv run --with pillow training/collect/fingerprint.py /tmp/frame_<n>.png <假定屏名>
+# 刷新：确认画面与标注无误后追加为新变体（同屏多变体，任一变体命中即算命中）
+uv run --with pillow training/collect/fingerprint.py /tmp/frame_<n>.png <屏名> \
+    --db app/src/main/assets/screen_db.txt --append
+```
+
+标注前**务必先看帧**：识别分数可能对两个屏都很接近，标错会污染指纹库。
+
+### 模板定位（`.tpl`）
+
+动作要「找到才点」时用 `tap_tpl(名字, 先验x, 先验y, to, settle)`（坐标是基准像素
+先验，安全壳按先验 ±3×模板尺寸搜索，未命中按守卫失败处理，绝不盲点先验）：
+
+```bash
+# 1. dump 两帧（确认目标区域在动画帧间是否稳定；可用逐像素差值挑稳定区）
+# 2. 裁模板（工具会报方差与饱和告警，并打印先验坐标）
+uv run --with pillow training/collect/make_template.py <frame.png> x0 y0 x1 y1 <名字> \
+    app/src/main/assets/templates/<名字>.tpl
+# 3. 把输出里的先验坐标填进 NAV 表 / task_1_7.lua 的 tap_tpl
+```
+
+`cargo test` 会校验仓库内所有 `.tpl` 可解析、方差达标、无重名。
 
 ## 决策路由（实验分支：`experiment/lua-decision`）
 
@@ -107,8 +152,8 @@ App 日志会报告 `route=static/lua`）：
 `tap_px(x, y, to, settle)` 写的是 2656×1220 基准像素；模板行
 `tap_tpl(name, x, y, to, settle)` 由安全壳在帧上现场解算——**命中才点
 解算位置**，未命中按守卫失败处理（绝不盲点先验）。模板包 =
-`assets/templates/*.tpl`（从 dump 帧裁剪，格式见 ADR-0003），当前为空包，
-真机采集后逐行把坐标行替换为 `tap_tpl`（轮播 EP01 卡片优先）。
+`assets/templates/*.tpl`（从 dump 帧裁剪，格式见 ADR-0003）。当前已入库
+`ep01_card`（轮播 EP01 卡片），其余待采；未用模板的动作仍是坐标行。
 
 阶段词汇（壳的五阶段，面板/日志通用）：
 `nav` 导航 → `wait` 战斗中 → `dismiss` 结算退出 → `done` 完成 /
@@ -117,7 +162,12 @@ App 日志会报告 `route=static/lua`）：
 ## 已知边界（联调期）
 
 - **开始/授权必须人在机上**：CLI 只能控制运行中的会话（Android 14+ 禁止复用
-  授权 Intent）。
+  授权 Intent）。`mowerctl.sh capture` 用 UI 自动化代点了弹窗，但设备必须解锁亮屏。
 - **farm_on/off、sanity、rounds 是启动参数**：运行中改动不生效（建流时已固化）。
-- **指纹库缺口**：`ep_intro`（EP 卡片介绍页）、退出确认框未入库，路过时识别为
-  UNKNOWN 走未知屏升级策略——这是当前「跑不通整轮」的主要嫌疑点。
+- **`dump` 需要活的帧流**：暂停（INTERACTIVE）时没有「下一帧」，请求会静默落空；
+  转储文件按帧号命名（`frame_<n>.png`），取最新那一个而不是 `frame_1.png`。
+- **指纹库需要随采集模式重新校准**：见上文「指纹失效与刷新」。
+- **MIUI 会冻结后台的我们**：HyperOS 的 greezer 把进程放进冻结列表后，广播（CLI
+  命令）被拒投递、帧处理与注入一并停摆；实测**建流前空转**最容易被冻，捕获真正跑起来
+  后不再出现。省电策略「无限制」+ 自启动均已开启仍会被冻，故联调时保持帧流在跑。
+  判据：`adb shell dumpsys greezer | grep "Frozen processes"` 里有本进程 pid。

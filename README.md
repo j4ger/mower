@@ -54,20 +54,26 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 - flake 三 devShell（mower-core / android / training），构建全走 cargo / gradlew 原生流程
 - Rust 核 + UniFFI：T0 帧差分、T1 屏幕指纹（pHash 锚区）、T1.5 模板定位（找到才点）；
   刷理智 FSM（状态驱动导航图 + 守卫，ADR-0002；任务声明 TaskDef 数据化 + 阶段壳零任务词汇，ADR-0003）
-- 捕获链路：MediaProjection 全屏投影 → 半分辨率 → LOW/IDLE 两档节流（FSM 转移即下发）→ 帧帧必 close
+- 捕获链路：MediaProjection **单应用投影**（只录游戏窗口，overlay 不进帧）→ 半分辨率
+  → LOW/IDLE 两档节流（FSM 转移即下发）→ 帧帧必 close
 - 无障碍注入：dispatchGesture + 随机延迟；MIUI 游戏加速抢占由宿主机 adb 保活自愈
 - 状态边框四态 + 展开即暂停（INTERACTIVE：帧流关断 + 手势取消，恢复必重同步）
 - 控制面板 v2：运行/调试双页深色 UI；事件流水（机内决策视角）；展开面板自动暂停
-- 宿主机 CLI（`training/collect/mowerctl.sh`）：status/screen/events/dump/pause/resume/reload/注入 等
-  adb 直达命令，联调工作流见 [docs/device/debugging.md](./docs/device/debugging.md)
+- 宿主机 CLI（`training/collect/mowerctl.sh`）：status/screen/events/dump/pause/resume/
+  reload/**capture**（一键授权并选捕获目标）/注入 等 adb 直达命令，
+  联调工作流见 [docs/device/debugging.md](./docs/device/debugging.md)
+- 采集工具：`fingerprint.py`（屏幕指纹多变体）、`make_template.py`（`.tpl` 裁剪），
+  与 Rust 实现共用已知答案基准，避免工具悄悄偏离核心算法
 
 **实验分支 `experiment/lua-decision`**：Lua 决策路由（脚本出路由行、安全壳留
 Rust，热换免重装）+ 定位器管线（模板匹配，`tap_tpl` 找到才点）——实测数据与
 取舍见 [ADR-0003](./docs/adr/0003-locator-pipeline-no-dsl.md)，主线合入待触发条件。
 
-下一步 **M3 收尾**：补采 `ep_intro` 等缺口指纹与首批模板 → 真机整轮跑通 → 10 轮无人值守验收。
+下一步 **M3 收尾**：逐屏刷新指纹（从 `ep01_map` 起）+ 采 `stage_detail` 按钮模板 →
+真机整轮跑通 → 10 轮无人值守验收。
 
 ## 真机调试
 
 面板 + CLI 双通道操作参考见 [docs/device/debugging.md](./docs/device/debugging.md)；
-真机踩坑记录见 [docs/device/real-device-debug-2026-09-09.md](./docs/device/real-device-debug-2026-09-09.md)。
+真机踩坑记录见 [2026-09-09](./docs/device/real-device-debug-2026-09-09.md) 与
+[2026-09-11](./docs/device/real-device-debug-2026-09-11.md)。
