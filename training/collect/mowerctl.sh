@@ -17,6 +17,8 @@
 #   mowerctl.sh tap x y                立即注入点击
 #   mowerctl.sh swipe x0 y0 x1 y1 ms   注入滑动
 #   mowerctl.sh back                   系统返回键
+#   mowerctl.sh ping                   无障碍真实可用性探测（probeBack）
+#   mowerctl.sh capture                一键完成授权并开始「单应用」捕获（自动拉起游戏）
 #   mowerctl.sh stop                   停止捕获
 #   mowerctl.sh logs [n]               最近 n 条 Mower 日志（默认 30）
 #   mowerctl.sh follow                 持续盯 logcat（Ctrl-C 退出）
@@ -44,6 +46,22 @@ MIUI="com.miui.securitycenter/com.miui.gamebooster.gbservices.AntiMsgAccessibili
 
 bc() { "${A[@]}" shell am broadcast -n "$RECV" -a "$CTRL" "$@" >/dev/null; }
 
+# 按 uiautomator 里的文本/描述点中心（弹窗与系统选单只能靠 UI 操作）
+tap_node() {
+  local attr="$1" val="$2" file=/sdcard/mowerctl_ui.xml
+  "${A[@]}" shell uiautomator dump "$file" >/dev/null 2>&1
+  local b
+  b=$("${A[@]}" shell cat "$file" 2>/dev/null | tr '>' '\n' \
+      | grep "$attr=\"$val\"" | grep -o 'bounds="\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]"' | tail -1)
+  [ -n "$b" ] || return 1
+  local x1 y1 x2 y2
+  x1=$(echo "$b" | grep -oE '[0-9]+' | sed -n 1p)
+  y1=$(echo "$b" | grep -oE '[0-9]+' | sed -n 2p)
+  x2=$(echo "$b" | grep -oE '[0-9]+' | sed -n 3p)
+  y2=$(echo "$b" | grep -oE '[0-9]+' | sed -n 4p)
+  "${A[@]}" shell input tap $(( (x1 + x2) / 2 )) $(( (y1 + y2) / 2 ))
+}
+
 cmd="${1:-status}"
 shift || true
 
@@ -66,15 +84,48 @@ case "$cmd" in
   swipe)       bc --es cmd swipe --ei x0 "${1:-0}" --ei y0 "${2:-0}" --ei x1 "${3:-0}" \
                    --ei y1 "${4:-0}" --ei ms "${5:-300}" && echo "swipe($1,$2→$3,$4 ${5:-300}ms)" ;;
   back)        bc --es cmd back && echo "back dispatched" ;;
+  ping)        bc --es cmd ping; sleep 1
+               "${A[@]}" shell logcat -d -s Mower:I | grep "ping:" | tail -2 ;;
+  capture)
+    # 一条命令跑完「拉起面板 → 授权 → 选单应用捕获」，省掉每次重启的 5 步手工操作。
+    # 单应用捕获的意义：我们的状态边框/面板是系统 overlay，整屏捕获会把它们一起录进
+    # 帧里污染指纹（且边框颜色随 FSM 状态变），单应用捕获天然把它们排除在外。
+    echo "[1/4] 拉起面板"
+    "${A[@]}" shell am start -n "$PKG/.MainActivity" >/dev/null
+    sleep 3
+    echo "[2/4] 点开始（农场模式=开始除草）"
+    tap_node text "开始除草" || tap_node text "开始捕获"
+    sleep 3
+    echo "[3/4] 授权弹窗：选「共享一个应用」→ 下一步"
+    "${A[@]}" shell input tap 784 1844   # 展开「应用范围」下拉
+    sleep 2
+    tap_node text "共享一个应用"
+    sleep 2
+    tap_node resource-id "android:id/button1"
+    sleep 3
+    echo "[4/4] 选捕获目标：明日方舟"
+    tap_node content-desc "明日方舟"
+    sleep 8
+    bc --es cmd status; sleep 1
+    "${A[@]}" shell logcat -d -s Mower:I | grep "status:" | tail -1 ;;
   stop)        bc --es cmd stop && echo "stopped" ;;
   logs)        "${A[@]}" shell logcat -d -s Mower:I | tail -"${1:-30}" ;;
   follow)      "${A[@]}" shell logcat -s Mower:I ;;
   a11y)
     cur=$("${A[@]}" shell settings get secure enabled_accessibility_services | tr -d '\r')
     if [[ "$cur" != *"$SELF"* ]]; then
-      "${A[@]}" shell settings put secure enabled_accessibility_services "$SELF:$MIUI" >/dev/null
+      # 实测 MIUI 会吞掉「本服务:MIUI 服务」的组合写法（只剩 MIUI），
+      # 只写自己才生效；gamebooster 那条本就会抢 a11y，丢掉反而省事。
+      "${A[@]}" shell settings put secure enabled_accessibility_services "$SELF" >/dev/null
       "${A[@]}" shell settings put secure accessibility_enabled 1 >/dev/null
-      echo "无障碍已恢复（was: $cur）"
+      sleep 1
+      after=$("${A[@]}" shell settings get secure enabled_accessibility_services | tr -d '\r')
+      if [[ "$after" == *"$SELF"* ]]; then
+        echo "无障碍已恢复（was: $cur）"
+      else
+        echo "无障碍写入被系统还原（after: $after）——需手动在设置里勾选" >&2
+        exit 1
+      fi
     else
       echo "无障碍正常（$cur）"
     fi ;;

@@ -20,22 +20,25 @@ nix develop .#android -c ./gradlew assembleDebug --console=plain 2>&1 | grep -E 
 echo "[2/4] 安装"
 nix develop .#android -c adb -s "$DEV" install -r "$APK" 2>&1 | tail -1
 
-echo "[3/4] 恢复无障碍（重装后系统会清除，需重设）"
-nix develop .#android -c sh -c "
-  adb -s $DEV shell 'settings put secure enabled_accessibility_services $SELF:$MIUI'
-  adb -s $DEV shell 'settings put secure accessibility_enabled 1'
-  adb -s $DEV shell 'svc power stayon usb'
-  adb -s $DEV shell 'settings put system screen_off_timeout 600000'
-" >/dev/null 2>&1
-
-echo "[4/4] 拉起 App"
+echo "[3/4] 拉起 App"
 nix develop .#android -c sh -c "
   adb -s $DEV logcat -c
   adb -s $DEV shell 'am force-stop dev.j4ger.mower'
   adb -s $DEV shell 'am start -n dev.j4ger.mower/.MainActivity'
 " >/dev/null 2>&1
-
 sleep 3
+
+# 必须先拉起 App 再写 a11y：刚装完包时服务记录尚未注册，settings put 会被丢弃
+# （实测回读为 null）；且 MIUI 会吞掉「本服务:MIUI 服务」的组合写法，只写自己才生效。
+echo "[4/4] 恢复无障碍（重装后系统会清除，需在 App 起来后重设）"
+nix develop .#android -c sh -c "
+  adb -s $DEV shell 'settings put secure enabled_accessibility_services $SELF'
+  adb -s $DEV shell 'settings put secure accessibility_enabled 1'
+  adb -s $DEV shell 'svc power stayon usb'
+  adb -s $DEV shell 'settings put system screen_off_timeout 600000'
+" >/dev/null 2>&1
+
+sleep 2
 echo "--- 无障碍状态 ---"
 nix develop .#android -c adb -s "$DEV" shell "settings get secure enabled_accessibility_services" 2>/dev/null
 echo "部署完成"
