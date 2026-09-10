@@ -33,13 +33,12 @@ function route(obs, c)
     return tap(657, 1134, "maintheme", 2500)
   end
 
-  -- 主题曲轮播：位置有记忆 → 「点标签归位 + 拖到最左」把 EP01 拉到可点位
+  -- 主题曲轮播：点标签归位 → 模板定位 EP01 卡片。
+  -- 注意别在这里加「向右拖」：那个手势是唤出左侧章节抽屉，会把界面遮住
+  -- （真机实测 2026-09-11）；卡片位置本身由 tap_tpl 现场解算。
   if s == "maintheme" then
     if c.retries < 1 then return tap(430, 340, "maintheme", 2000) end
-    if c.retries < 2 then return swipe(500, 620, 2500, 620, 500, "maintheme", 1500) end
-    if c.retries < 3 then return swipe(500, 620, 2500, 620, 500, "maintheme", 1500) end
-    if c.retries < 4 then return swipe(500, 620, 2500, 620, 500, "maintheme", 1500) end
-    return tap(910, 723, "ep_intro", 3500)
+    return tap_tpl("ep01_card", 1600, 680, "ep_intro", 3500)
   end
 
   if s == "ep_intro" then
@@ -47,7 +46,12 @@ function route(obs, c)
   end
 
   if s == "ep00_map" then
-    return tap(2483, 1068, "ep01_map", 3500)
+    -- 切 EPISODE 01：落地的是 EP01 章节介绍页（EP00=序章 0-x，EP01=主线的 1-x）
+    return tap(2483, 1068, "ep01_intro", 3500)
+  end
+
+  if s == "ep01_intro" then
+    return tap(2377, 1017, "ep01_map", 3500)
   end
 
   if s == "ep01_map" then

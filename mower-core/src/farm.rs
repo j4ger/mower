@@ -85,19 +85,26 @@ pub struct Ctx<'a> {
 // ---------- 2. 声明式转移表 ----------
 
 /// NAV 表内的动作记法：基准分辨率像素（2656×1220），保持与实测记录
-/// 逐条可对照；发边时经 [NavAct::action] 归一化，见模块头注释。
+/// 逐条可对照；发边时经 [NavAct::route_act] 归一化，见模块头注释。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NavAct {
     Tap { x: u32, y: u32 },
     Swipe { x0: u32, y0: u32, x1: u32, y1: u32, ms: u32 },
+    /// 点「语义目标」：安全壳在帧上现场定位模板再点解算位置，未命中即守卫失败。
+    /// x/y 只是基准像素先验（搜索中心），**绝不盲点**——ADR-0003。
+    TapTpl { name: &'static str, x: u32, y: u32 },
 }
 
 impl NavAct {
-    /// 归一化为跨分辨率 `Action`（换算唯一入口 [tap_px]/[swipe_px]）。
-    fn action(self) -> Action {
+    /// 归一化为跨分辨率路由动作（像素换算唯一入口 [tap_px]/[swipe_px]）。
+    fn route_act(self) -> RouteAct {
         match self {
-            NavAct::Tap { x, y } => tap_px(x, y),
-            NavAct::Swipe { x0, y0, x1, y1, ms } => swipe_px(x0, y0, x1, y1, ms),
+            NavAct::Tap { x, y } => RouteAct::Act(tap_px(x, y)),
+            NavAct::Swipe { x0, y0, x1, y1, ms } => RouteAct::Act(swipe_px(x0, y0, x1, y1, ms)),
+            NavAct::TapTpl { name, x, y } => RouteAct::TapTpl {
+                name: name.to_string(),
+                prior: (x as f64 / NAV_BASE_W as f64, y as f64 / NAV_BASE_H as f64),
+            },
         }
     }
 }
@@ -127,41 +134,38 @@ pub static NAV_1_7: &[Transition] = &[
         from: "terminal", when: Cond::Always,
         act: NavAct::Tap { x: 657, y: 1134 }, to: "maintheme", settle_ms: 2500,
     },
-    // 主题曲轮播 → 选「为了明日」并归位到 EP01（轮播位置有记忆，
-    // 用「拖到最左」把 EP01 卡片拉到可点位置，再点它；plan §7.2 每步验证）
+    // 主题曲轮播 → 点标签归位后定位 EP01 卡片（plan §7.2 每步验证）。
+    // 真机实测（2026-09-11）两处修正：
+    //   1. 「向右拖到最左」不是轮播滚动，而是唤出左侧章节抽屉，把界面遮住；
+    //   2. 轮播本来就停在最左端，EP01 卡片中心在 x≈0.60（早期记录的 0.34 是
+    //      另一个滚动状态下的位置），写死坐标必点空。
+    // 故去掉滑动，只保留一次归位点击 + 模板定位（定位搜索窗 ±3×模板尺寸，
+    // 本身就能吸收一两格的滚动漂移）。
     Transition {
         from: "maintheme", when: Cond::RetriesBelow(1),
         act: NavAct::Tap { x: 430, y: 340 }, to: "maintheme", settle_ms: 2000,
     },
     Transition {
-        from: "maintheme", when: Cond::RetriesBelow(2),
-        act: NavAct::Swipe { x0: 500, y0: 620, x1: 2500, y1: 620, ms: 500 },
-        to: "maintheme", settle_ms: 1500,
-    },
-    Transition {
-        from: "maintheme", when: Cond::RetriesBelow(3),
-        act: NavAct::Swipe { x0: 500, y0: 620, x1: 2500, y1: 620, ms: 500 },
-        to: "maintheme", settle_ms: 1500,
-    },
-    Transition {
-        from: "maintheme", when: Cond::RetriesBelow(4),
-        act: NavAct::Swipe { x0: 500, y0: 620, x1: 2500, y1: 620, ms: 500 },
-        to: "maintheme", settle_ms: 1500,
-    },
-    // 归位后点 EP01 卡片 → 章节介绍页
-    Transition {
         from: "maintheme", when: Cond::Always,
-        act: NavAct::Tap { x: 910, y: 723 }, to: "ep_intro", settle_ms: 3500,
+        act: NavAct::TapTpl { name: "ep01_card", x: 1600, y: 680 }, to: "ep_intro", settle_ms: 3500,
     },
     // 章节介绍页 → 前往章节
     Transition {
         from: "ep_intro", when: Cond::Always,
         act: NavAct::Tap { x: 2377, y: 1017 }, to: "ep00_map", settle_ms: 3500,
     },
-    // EP00 地图 → 跳到 EPISODE 01
+    // EP00 地图（序章 0-x）→ 切到 EPISODE 01。
+    // 真机实测（2026-09-11）：这一步落地的不是地图，而是**EP01 的章节介绍页**
+    // （EP00=序章 0-x，EP01=主线的 1-x；两者介绍页画面不同，是不同的屏幕类型），
+    // 需要再点一次「前往章节」才进 EP01 地图。
     Transition {
         from: "ep00_map", when: Cond::Always,
-        act: NavAct::Tap { x: 2483, y: 1068 }, to: "ep01_map", settle_ms: 3500,
+        act: NavAct::Tap { x: 2483, y: 1068 }, to: "ep01_intro", settle_ms: 3500,
+    },
+    // EP01 章节介绍页 → 前往章节 → EP01 地图
+    Transition {
+        from: "ep01_intro", when: Cond::Always,
+        act: NavAct::Tap { x: 2377, y: 1017 }, to: "ep01_map", settle_ms: 3500,
     },
     // EP01 地图 → 关卡 1-7
     Transition {
@@ -266,7 +270,7 @@ impl Router for StaticRouter {
             .iter()
             .find(|tr| tr.from == s && tr.when.eval(ctx))
             .map(|tr| RouteOut {
-                act: RouteAct::Act(tr.act.action()),
+                act: tr.act.route_act(),
                 to: tr.to.to_string(),
                 settle_ms: tr.settle_ms,
             }))
@@ -361,6 +365,9 @@ pub struct FarmFSM {
     wait_since_ms: u64,
     dismiss_since_ms: u64,
     unknown_since_ms: Option<u64>,
+    /// 本次未知屏事件里已用掉的降级档数（0..=3）。每档**只发一次**动作，
+    /// 否则每帧重发会让阶梯退化成连点器（真机实测 8s 打了 30+ 次）。
+    ladder_issued: u32,
     /// 路由器来源（静态表 / Lua 脚本，实验分支可注入）
     router: Box<dyn Router>,
     /// 上一次发出的转移边（核验窗口与重试计数的依据；按 from/to/settle 指纹判同）
@@ -406,6 +413,7 @@ impl FarmFSM {
             wait_since_ms: now_ms,
             dismiss_since_ms: now_ms,
             unknown_since_ms: None,
+            ladder_issued: 0,
             last_edge: None,
             retries: 0,
             issued_same_edge: 0,
@@ -504,7 +512,21 @@ impl FarmFSM {
                 self.phase = Phase::FailSafe;
                 return Decision { action: Action::PauseCapture, note: "未知屏超 45s → FAIL_SAFE".into() };
             }
-            return match ((elapsed - 8_000) / 8_000) % 3 {
+            // 降级阶梯：取消位 → 屏幕中央 → 返回键，每档**只发一次**，档间留
+            // 观察窗。真机踩坑（2026-09-11）：原先每帧都重发当前档位动作，
+            // 8 秒内打了 30+ 次点击，还把游戏正在加载的转场用返回键打断——
+            // 「宁停不乱点」在这里退化成了反面。
+            const LADDER_STEP_MS: u64 = 4_000;
+            let rung = ((elapsed - 8_000) / LADDER_STEP_MS).min(2) as u32;
+            if self.ladder_issued > rung {
+                return Decision {
+                    action: Action::Wait { ms: 500 },
+                    note: "降级档已用尽，等待人工介入".into(),
+                };
+            }
+            self.ladder_issued += 1;
+            self.last_issued_ms = now_ms;
+            return match rung {
                 0 => Decision { action: tap_px(882, 862), note: "未知屏 → 弹窗取消位".into() },
                 1 => Decision { action: tap_px(1328, 610), note: "未知屏 → 屏幕中央".into() },
                 _ => Decision { action: Action::Back, note: "未知屏 → 返回键".into() },
@@ -512,6 +534,7 @@ impl FarmFSM {
         };
 
         self.unknown_since_ms = None;
+        self.ladder_issued = 0;
 
         if self.def.wait_screens.contains(&screen) {
             self.phase = Phase::Wait;
@@ -963,7 +986,15 @@ mod tests {
             let expect = NAV_1_7
                 .iter()
                 .find(|tr| tr.from == screen && tr.when.eval(&ctx))
-                .map(|tr| tr.act.action());
+                .and_then(|tr| match tr.act.route_act() {
+                    RouteAct::Act(a) => Some(a),
+                    // 模板定位要帧才能解算；retries=0 不该走到模板行
+                    RouteAct::TapTpl { .. } => None,
+                });
+            assert!(
+                expect.is_some(),
+                "{screen} 在 retries=0 命中了模板定位行，本用例无法比对（需补真机帧）"
+            );
             assert_eq!(
                 Some(d.action), expect,
                 "{screen} 屏的动作不符（note: {}）", d.note
@@ -1093,8 +1124,10 @@ mod tests {
         assert_eq!(f.phase, Phase::FailSafe);
     }
 
-    /// 轮播归位序列（2026-09-10 审查修复：retries 从不递增导致永远重发第一条边）。
-    /// 停在 maintheme 时必须逐边推进：点标签 → 滑 ×3 → 点 EP01 卡片。
+    /// 轮播归位序列（2026-09-10 修复 retries 不递增；2026-09-11 去掉有害滑动）。
+    /// 停在 maintheme 时只做两件事：点标签归位 → 模板定位 EP01 卡片。
+    /// 最后一条边是 TapTpl：这里不提供帧，故必须退化为守卫失败——「有帧才点」
+    /// 是 ADR-0003 的核心约束，本用例顺带把它钉住。
     #[test]
     fn carousel_edges_advance_on_stuck_screen() {
         let mut f = FarmFSM::new(&FARM_1_7,
@@ -1105,13 +1138,14 @@ mod tests {
         let _ = at(&mut f, "home", &mut now);
         let _ = at(&mut f, "terminal", &mut now);
         let d1 = at(&mut f, "maintheme", &mut now);
-        assert_eq!(d1.action, tap_px(430, 340), "第 1 次应点标签");
+        assert_eq!(d1.action, tap_px(430, 340), "第 1 次应点标签归位");
         let d2 = at(&mut f, "maintheme", &mut now);
-        assert!(matches!(d2.action, Action::Swipe { .. }), "第 2 次应换滑动边: {:?}", d2.action);
-        assert!(matches!(at(&mut f, "maintheme", &mut now).action, Action::Swipe { .. }));
-        assert!(matches!(at(&mut f, "maintheme", &mut now).action, Action::Swipe { .. }));
-        let d5 = at(&mut f, "maintheme", &mut now);
-        assert_eq!(d5.action, tap_px(910, 723), "归位后应点 EP01");
+        assert!(
+            matches!(d2.action, Action::Wait { .. }),
+            "无感知面时模板定位不得盲点先验: {:?}",
+            d2.action
+        );
+        assert!(d2.note.contains("ep01_card"), "note 应点明缺失的模板: {}", d2.note);
     }
 
     /// 同一条边反复无进展：重发超过 step_retry_limit → FAIL_SAFE（宁停不乱点）。
@@ -1524,40 +1558,75 @@ mod frame_rate_tests {
 mod popup_strategy_tests {
     use super::*;
 
-    /// 未知屏策略轮转：取消位 → 中央 → 返回键，不陷入死循环
-    /// （真机踩坑：方舟退出确认框不响应返回键，只认点击）。
+    /// 未知屏降级阶梯：取消位 → 中央 → 返回键，**每档只发一次**。
+    ///
+    /// 真机踩坑（2026-09-11）：原先按 `((elapsed-8s)/8s) % 3` 每帧重算档位，
+    /// 同一档位窗口内每帧都返回同一个动作 → 8 秒打了 30+ 次点击，且返回键把
+    /// 游戏正在加载的转场打断，整条导航就此卡死。故这里把「不重复」钉成断言。
     #[test]
-    fn unknown_screen_rotates_close_strategies() {
+    fn unknown_screen_escalation_fires_each_rung_once() {
+        let mut f = FarmFSM::new(&FARM_1_7, FarmConfig::default(), 0);
+        let mut now = 0u64;
+        now += 5_000;
+        f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now); // 未知起始
+        let step = |f: &mut FarmFSM, now: &mut u64, dt: u64| {
+            *now += dt;
+            f.on_obs(Obs { screen: None, changed: true, now_ms: *now }, *now).action
+        };
+
+        // 8s 内只观察
+        assert!(matches!(step(&mut f, &mut now, 5_000), Action::Wait { .. }));
+
+        // 8-12s：第 1 档（取消位），只发一次
+        assert_eq!(step(&mut f, &mut now, 4_000), tap_px(882, 862));
+        assert!(
+            matches!(step(&mut f, &mut now, 1_000), Action::Wait { .. }),
+            "同一档位不得重发动作（连点器回归）"
+        );
+
+        // 12-16s：第 2 档（屏幕中央）
+        assert_eq!(step(&mut f, &mut now, 3_000), tap_px(1328, 610));
+        assert!(matches!(step(&mut f, &mut now, 1_000), Action::Wait { .. }));
+
+        // 16s 起：第 3 档（返回键）
+        assert_eq!(step(&mut f, &mut now, 3_000), Action::Back);
+        // 三档用尽 → 静默等待人工介入，不再自我升级为连点
+        let d = step(&mut f, &mut now, 6_000);
+        assert!(matches!(d, Action::Wait { .. }), "阶梯用尽后应静默等待: {d:?}");
+
+        // 超 45s 仍未恢复：FAIL_SAFE
+        assert_eq!(step(&mut f, &mut now, 40_000), Action::PauseCapture);
+        assert_eq!(f.phase, Phase::FailSafe);
+    }
+
+    /// 未知屏事件内一旦重新识别成功，降级档位必须归零（否则下次未知屏
+    /// 会直接跳到「已用尽」而不做任何自愈尝试）。
+    #[test]
+    fn unknown_screen_ladder_resets_after_recovery() {
         let mut f = FarmFSM::new(&FARM_1_7, FarmConfig::default(), 0);
         let mut now = 0u64;
         now += 5_000;
         f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
-        now += 1_000;
-
-        // 8s 内只观察
-        now += 5_000;
-        let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
-        assert!(matches!(d.action, Action::Wait { .. }));
-
-        // 8-16s：点击取消位
         now += 9_000;
-        let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
-        assert_eq!(d.action, tap_px(882, 862));
+        assert_eq!(
+            f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now).action,
+            tap_px(882, 862)
+        );
 
-        // 16-24s：点击中央
-        now += 8_000;
-        let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
-        assert_eq!(d.action, tap_px(1328, 610));
+        // 恢复识别 → 档位归零
+        now += 1_000;
+        let _ = f.on_obs(Obs { screen: Some("home"), changed: true, now_ms: now }, now);
 
-        // 24-32s：返回键
-        now += 8_000;
-        let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
-        assert_eq!(d.action, Action::Back);
-
-        // 超 45s：FAIL_SAFE
-        now += 20_000;
-        let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
-        assert_eq!(d.action, Action::PauseCapture);
-        assert_eq!(f.phase, Phase::FailSafe);
+        // 再次未知：应重新从观察窗开始，再走到第 1 档
+        now += 2_000;
+        assert!(matches!(
+            f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now).action,
+            Action::Wait { .. }
+        ));
+        now += 9_000;
+        assert_eq!(
+            f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now).action,
+            tap_px(882, 862)
+        );
     }
 }

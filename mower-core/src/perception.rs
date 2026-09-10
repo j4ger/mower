@@ -162,11 +162,20 @@ pub fn anchor_signature(
 /// 单锚区汉明容差（/64）。plan §5.2：汉明容差 ≤6/64。
 pub const ANCHOR_TOLERANCE: u32 = 6;
 
+/// 状态命中分数阈值。
+///
+/// plan 原定 ≥0.85（4 锚区全中）。真机实测（2026-09-10）：主题曲轮播的「中部偏左」
+/// 锚区压在一条会飘动的白色光带上，该锚区汉明距离恒在 30 上下，于是 3/4 = 0.75
+/// 被拒识、整条导航链卡死在 UNKNOWN。锚区一旦落在动画区就永远不可信，靠 0.85 逼它
+/// 命中没有意义；真正的护栏是「误判需要 3 个锚区同时巧合命中」，而实测所有错误候选
+/// 得分均为 0.00，区分度充足。
+pub const HIT_THRESHOLD: f32 = 0.75;
+
 /// 锚区加权投票判定器（plan §5.2：多变体指纹 + 权重，加权 ≥ 阈值命中）。
 pub struct AnchorMatcher {
     pub anchors: Vec<Anchor>,
     pub entries: Vec<AnchorEntry>,
-    /// 状态命中分数阈值（plan：≥0.85）
+    /// 状态命中分数阈值（见 [HIT_THRESHOLD]）
     pub hit_threshold: f32,
 }
 
@@ -266,7 +275,7 @@ impl ScreenClassifier {
             return Err(ClassifierError::BadDb("库为空".into()));
         }
         Ok(ScreenClassifier {
-            matcher: AnchorMatcher { anchors, entries, hit_threshold: 0.85 },
+            matcher: AnchorMatcher { anchors, entries, hit_threshold: HIT_THRESHOLD },
         })
     }
 
@@ -403,6 +412,20 @@ mod tests {
         assert_eq!(hamming3(&s1, &s2), 0);
     }
 
+    /// 跨语言基准：采指纹工具（training/collect/fingerprint.py --self-test）产出的
+    /// 哈希必须与本函数**逐位**一致。工具一旦偏离（例如换用 Python 3.12 的补偿求和
+    /// `sum()`），生成的指纹条目在真机上会系统性漏识，且现象是「识别率莫名偏低」，
+    /// 极难反查——所以在这里钉一个确定性的已知答案。
+    #[test]
+    fn phash64_reference_fixture() {
+        let img = make(64, 64, |x, y| ((x * 7 + y * 13) % 256) as u8);
+        assert_eq!(
+            phash64(&img, 64, 64),
+            0x5af0a570a771a571,
+            "基准值变了：若确为算法修正，请同步更新 fingerprint.py --self-test 的常量"
+        );
+    }
+
     #[test]
     fn brightness_shift_small_distance() {
         // 整体提亮不改变结构 → pHash 应几乎不变
@@ -478,7 +501,7 @@ mod anchor_tests {
         assert_ne!(s1[0], s3[0]);
     }
 
-    /// 多变体加权投票：自身变体满分命中；仅权重 2 的锚匹配 → 2/3 < 0.85 拒识
+    /// 多变体加权投票：自身变体满分命中；仅权重 2 的锚匹配 → 2/3 < 0.75 拒识
     #[test]
     fn anchor_matcher_votes_with_weights_and_threshold() {
         let a = anchors();
@@ -492,17 +515,70 @@ mod anchor_tests {
             ],
         };
         let matcher =
-            AnchorMatcher { anchors: a.to_vec(), entries: vec![entry], hit_threshold: 0.85 };
+            AnchorMatcher { anchors: a.to_vec(), entries: vec![entry], hit_threshold: HIT_THRESHOLD };
 
         let r = matcher.identify(&anchor_signature(&v_a, 256, 256, &a)).unwrap();
         assert_eq!(r.0, "home");
-        assert!(r.1 >= 0.85);
+        assert!(r.1 >= HIT_THRESHOLD);
 
         // 查询帧：左半与库一致（权重 2 命中），右半竖条纹（锚 2 双变体均不匹配）
         let q = make(256, 256, |x, _| if x < 128 { 240 } else { if x % 32 < 16 { 230 } else { 20 } });
         assert!(
             matcher.identify(&anchor_signature(&q, 256, 256, &a)).is_none(),
-            "2/3 = 0.667 < 0.85 应拒识"
+            "2/3 = 0.667 < 0.75 应拒识"
+        );
+    }
+
+    /// 真机回归（2026-09-10）：4 锚区中有 1 个压在动画区时应仍能识别。
+    ///
+    /// 主题曲轮播的「中部偏左」锚区盖住会飘动的光带，该锚区哈希与库中任何变体都
+    /// 差 ~32 位；若阈值按「4 个全中」定（0.85），整条导航链会永久卡在 UNKNOWN。
+    /// 反过来，2 个锚区失效（≤0.5）必须拒识——否则就是拿猜测当识别。
+    #[test]
+    fn anchor_matcher_tolerates_single_animated_anchor() {
+        let a = [
+            Anchor { x: 0.0, y: 0.0, w: 0.5, h: 0.5, weight: 1.0 },
+            Anchor { x: 0.5, y: 0.0, w: 0.5, h: 0.5, weight: 1.0 },
+            Anchor { x: 0.0, y: 0.5, w: 0.5, h: 0.5, weight: 1.0 },
+            Anchor { x: 0.5, y: 0.5, w: 0.5, h: 0.5, weight: 1.0 },
+        ];
+        // 四个象限各给一种结构性纹理（纯色区 pHash 恒为 0，会互相碰撞）
+        let stable = make(256, 256, |x, y| match (x < 128, y < 128) {
+            (true, true) => if x % 16 < 8 { 240 } else { 20 },
+            (false, true) => if y % 16 < 8 { 240 } else { 20 },
+            (true, false) => if (x / 16 + y / 16) % 2 == 0 { 230 } else { 25 },
+            (false, false) => if (x + y) % 16 < 8 { 240 } else { 20 },
+        });
+        // 动画帧：左下象限（=锚 3）内容被替换
+        let animated = make(256, 256, |x, y| match (x < 128, y < 128) {
+            (true, true) => if x % 16 < 8 { 240 } else { 20 },
+            (false, true) => if y % 16 < 8 { 240 } else { 20 },
+            (true, false) => if (x / 16 + y / 16) % 2 == 1 { 230 } else { 25 },
+            (false, false) => if (x + y) % 16 < 8 { 240 } else { 20 },
+        });
+        // 更差：左下 + 右下（锚 3、4）都变了
+        let two_broken = make(256, 256, |x, y| match (x < 128, y < 128) {
+            (true, true) => if x % 16 < 8 { 240 } else { 20 },
+            (false, true) => if y % 16 < 8 { 240 } else { 20 },
+            (true, false) => if (x / 16 + y / 16) % 2 == 1 { 230 } else { 25 },
+            (false, false) => if (x + 2 * y) % 20 < 10 { 240 } else { 20 },
+        });
+        let matcher = AnchorMatcher {
+            anchors: a.to_vec(),
+            entries: vec![AnchorEntry {
+                screen: "maintheme".into(),
+                variants: vec![anchor_signature(&stable, 256, 256, &a)],
+            }],
+            hit_threshold: HIT_THRESHOLD,
+        };
+
+        let r = matcher.identify(&anchor_signature(&animated, 256, 256, &a)).unwrap();
+        assert_eq!(r.0, "maintheme");
+        assert_eq!(r.1, 0.75, "3/4 应恰好落在命中线上");
+
+        assert!(
+            matcher.identify(&anchor_signature(&two_broken, 256, 256, &a)).is_none(),
+            "2/4 = 0.5 应拒识（宁停不乱点）"
         );
     }
 
@@ -517,7 +593,7 @@ mod anchor_tests {
                 screen: "home".into(),
                 variants: vec![anchor_signature(&v, 256, 256, &a)],
             }],
-            hit_threshold: 0.85,
+            hit_threshold: HIT_THRESHOLD,
         };
         let unrelated = make(256, 256, |x, y| if y < 128 { 240 } else { 30 });
         assert!(matcher.identify(&anchor_signature(&unrelated, 256, 256, &a)).is_none());
@@ -563,7 +639,7 @@ mod classifier_tests {
         let home = make_img(256, 256, |x, _| if x < 128 { 240 } else { 20 });
         let hit = clf.identify(rgba_of(&home), 256, 256).unwrap().unwrap();
         assert_eq!(hit.screen, "home");
-        assert!(hit.score >= 0.85);
+        assert!(hit.score >= HIT_THRESHOLD);
     }
 
     #[test]

@@ -303,4 +303,31 @@ mod tests {
         flat.extend_from_slice(&[100u8; 16]);
         assert!(TemplatePack::parse(&flat).is_err());
     }
+
+    /// 仓库内已采的模板必须全部可解析（坏模板若混进 assets，真机上表现为
+    /// 「模板未命中 → 守卫失败」，排查成本远高于在这里挡住）。
+    #[test]
+    fn shipped_templates_parse_and_are_usable() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../app/src/main/assets/templates");
+        assert!(dir.is_dir(), "模板目录缺失: {}", dir.display());
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("tpl") {
+                continue;
+            }
+            let blob = std::fs::read(&path).unwrap();
+            let t = TemplatePack::parse(&blob)
+                .unwrap_or_else(|e| panic!("{} 解析失败: {e}", path.display()));
+            assert!(t.is_usable(), "{} 方差过小，无法定位", path.display());
+            names.push(t.name.clone());
+        }
+        assert!(!names.is_empty(), "模板包为空");
+        // 重名会让整包被弃用（TemplatePack::from_entries），必须在这里拦住
+        let mut sorted = names.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), names.len(), "模板重名: {names:?}");
+    }
 }
