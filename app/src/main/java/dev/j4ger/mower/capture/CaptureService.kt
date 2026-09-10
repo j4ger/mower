@@ -416,7 +416,8 @@ class CaptureService : Service() {
                         // FAIL_SAFE 必须落到边框（红·常亮）：面板外唯一的告警通道
                         if (tick.phase == "failsafe" && RuntimeBus.state.value.border != BorderMode.FAIL_SAFE) {
                             RuntimeBus.update { it.copy(border = BorderMode.FAIL_SAFE) }
-                            MowerAccessibilityService.instance?.setBorder(BorderMode.FAIL_SAFE)
+                            runCatching { MowerAccessibilityService.instance?.setBorder(BorderMode.FAIL_SAFE) }
+                                .onFailure { Log.w(TAG, "failsafe border failed: ${it.message}") }
                         }
                         // 阶段转移即下发帧率档位（plan §7.4：转移即下发帧率模式）
                         applyFrameRate(tick.frameRate)
@@ -452,7 +453,10 @@ class CaptureService : Service() {
                 screenH = displayHeight,
             )
         }
-        MowerAccessibilityService.instance?.setBorder(BorderMode.MOWING)
+        // 边框只是状态指示，不能让它的失败影响建流（真机踩坑：跨线程改 View
+        // 抛异常冒泡到此处的兜底 catch，把整个捕获流程 stopSelf 掉了）。
+        runCatching { MowerAccessibilityService.instance?.setBorder(BorderMode.MOWING) }
+            .onFailure { Log.w(TAG, "border update failed: ${it.message}") }
         captureHandler.postDelayed(pollFrame, frameIntervalMs)
         RuntimeBus.log("帧流建立：$frameWidth×$frameHeight（屏幕 $displayWidth×$displayHeight rot=$rot）")
         Log.i(TAG, "capture started: $frameWidth×$frameHeight (display $displayWidth×$displayHeight)")
@@ -590,8 +594,12 @@ class CaptureService : Service() {
 
     /**
      * 非阻塞等待游戏前台：每 500ms 检查一次，就绪后回调 [onReady]。
-     * 检测走「无障碍前台包名 + ActivityManager 双信号」，任一命中即就绪
-     * （单纯依赖无障碍事件可能收不到，真机实测漏触发）。
+     * 检测走「无障碍前台包名 + ActivityManager + 屏幕旋转」三信号，任一命中即就绪。
+     *
+     * 旋转信号是最可靠的一条：真机上 MIUI 会反复重绑无障碍服务，事件路径
+     * （currentPackage）与 windows 主动探测都会长期为 false，导致每次建流都白等
+     * 满超时；而游戏强制横屏，屏幕从竖屏转横屏就是「游戏已接管屏幕」的直接证据，
+     * 且完全不走无障碍/权限。
      */
     private fun pollGameReady(gamePkg: String, deadline: Long, onReady: () -> Unit) {
         Log.i(TAG, "pollGameReady start pkg=$gamePkg")
@@ -601,12 +609,13 @@ class CaptureService : Service() {
                 if (started) return
                 val byA11y = dev.j4ger.mower.GameLauncher.isForeground(gamePkg)
                 val byAm = isForegroundViaAm(gamePkg)
-                Log.d(TAG, "poll: a11y=$byA11y am=$byAm pkg=$gamePkg")
-                if (byA11y || byAm) {
+                val byRotation = isLandscape()
+                Log.d(TAG, "poll: a11y=$byA11y am=$byAm landscape=$byRotation pkg=$gamePkg")
+                if (byA11y || byAm || byRotation) {
                     started = true
-                    Log.i(TAG, "game foreground ready (a11y=$byA11y am=$byAm)")
+                    Log.i(TAG, "game foreground ready (a11y=$byA11y am=$byAm landscape=$byRotation)")
                     RuntimeBus.update { it.copy(message = "游戏已就绪，开始除草") }
-                    RuntimeBus.log("游戏已前台就绪（a11y=$byA11y am=$byAm），${ORIENTATION_SETTLE_MS}ms 后建流")
+                    RuntimeBus.log("游戏已前台就绪（a11y=$byA11y am=$byAm 横屏=$byRotation），${ORIENTATION_SETTLE_MS}ms 后建流")
                     captureHandler.postDelayed({
                         try {
                             startCaptureSafely(pendingResultCode, pendingResultData)
@@ -629,6 +638,13 @@ class CaptureService : Service() {
             }
         }
         captureHandler.postDelayed(check, 500)
+    }
+
+    /** 屏幕是否已转为横屏（游戏接管屏幕的判据，不依赖无障碍）。 */
+    private fun isLandscape(): Boolean {
+        val dm = getSystemService(android.hardware.display.DisplayManager::class.java) ?: return false
+        val rot = dm.getDisplay(android.view.Display.DEFAULT_DISPLAY)?.rotation ?: return false
+        return rot == android.view.Surface.ROTATION_90 || rot == android.view.Surface.ROTATION_270
     }
 
     /** ActivityManager 兜底判断（无障碍事件可能漏）。 */

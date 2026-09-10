@@ -42,11 +42,13 @@ object GameLauncher {
     }
 
     /**
-     * 游戏是否已在前台。走无障碍服务的活动窗口包名（无需额外权限，
-     * 复用已授权的 AccessibilityService），不可用时返回 false 由调用方超时兜底。
+     * 游戏是否已在前台。优先用无障碍事件记录的包名，事件缺失时主动探测活动窗口
+     * （服务重连/事件丢失会让事件路径长期为 false，导致建流白等到超时）。
      */
-    fun isForeground(packageName: String): Boolean =
-        MowerAccessibilityService.currentPackage == packageName
+    fun isForeground(packageName: String): Boolean {
+        if (MowerAccessibilityService.currentPackage == packageName) return true
+        return MowerAccessibilityService.instance?.probeForegroundPackage() == packageName
+    }
 
     /** 轮询等待游戏进入前台（最多 timeoutMs）。 */
     fun awaitForeground(packageName: String, timeoutMs: Long = 20_000): Boolean {

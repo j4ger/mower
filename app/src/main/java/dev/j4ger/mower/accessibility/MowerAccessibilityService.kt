@@ -8,6 +8,7 @@ import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.util.Log
 import android.view.Gravity
 import android.view.View
@@ -29,6 +30,9 @@ class MowerAccessibilityService : AccessibilityService() {
 
     private val injectThread = HandlerThread("mower-inject").apply { start() }
     private val injectHandler = Handler(injectThread.looper)
+
+    /** 主线程 Handler：overlay View 操作统一回到主线程执行。 */
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private var borderView: View? = null
     private var handleView: View? = null
@@ -55,10 +59,29 @@ class MowerAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {}
 
+    /**
+     * 主动探测当前活动窗口包名。
+     *
+     * [currentPackage] 依赖 TYPE_WINDOW_STATE_CHANGED 事件，服务重连或事件丢失时
+     * 会一直停在旧值（真机实测：游戏已在前台，轮询却全程 a11y=false，白等到超时）。
+     * 轮询场景改用 windows 主动查询，不依赖事件到达。
+     */
+    fun probeForegroundPackage(): String? = try {
+        windows.firstOrNull { it.isActive }?.root?.packageName?.toString()
+    } catch (e: Exception) {
+        Log.w(TAG, "probeForegroundPackage failed: ${e.message}")
+        null
+    }
+
     override fun onDestroy() {
         removeOverlay()
-        instance = null
-        RuntimeBus.update { it.copy(accessibilityReady = false) }
+        // MIUI 重绑服务时会先连新实例再销毁旧实例，此时旧实例的 onDestroy
+        // 若无条件清状态，会把新实例刚置上的 readiness 抹掉（真机表现：
+        // ping 探测 instance=true，面板却报「无障碍服务未开启」）。
+        if (instance === this) {
+            instance = null
+            RuntimeBus.update { it.copy(accessibilityReady = false) }
+        }
         injectThread.quitSafely()
         super.onDestroy()
     }
@@ -192,6 +215,14 @@ class MowerAccessibilityService : AccessibilityService() {
     }
 
     fun setBorder(mode: BorderMode) {
+        // View 只能主线程改：调用方含捕获线程与显示监听线程，跨线程会抛
+        // CalledFromWrongThreadException。该异常若冒泡到 startCapture 的兜底
+        // catch，会把整个建流流程一起带走（真机实测：边框着色失败 → 捕获直接
+        // stopSelf）。此处统一归位，调用方不必各自关心线程。
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { setBorder(mode) }
+            return
+        }
         // overlay View 可能因服务重连而失效（token 无效）——失效则重建，
         // 否则 setBackground 会抛 IllegalStateException 并杀死进程（真机踩坑）。
         val border = borderView
