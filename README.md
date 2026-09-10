@@ -52,17 +52,22 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 **M3 刷理智联调中**（M1 打地基已真机验收，M2 感知链路可用）：
 - flake 三 devShell（mower-core / android / training），构建全走 cargo / gradlew 原生流程
-- Rust 核 + UniFFI：T0 帧差分、T1 屏幕指纹（pHash 锚区）、M3 刷理智 FSM（状态驱动导航图 + 守卫，ADR-0002）
+- Rust 核 + UniFFI：T0 帧差分、T1 屏幕指纹（pHash 锚区）、T1.5 模板定位（找到才点）；
+  刷理智 FSM（状态驱动导航图 + 守卫，ADR-0002；任务声明 TaskDef 数据化 + 阶段壳零任务词汇，ADR-0003）
 - 捕获链路：MediaProjection 全屏投影 → 半分辨率 → LOW/IDLE 两档节流（FSM 转移即下发）→ 帧帧必 close
 - 无障碍注入：dispatchGesture + 随机延迟；MIUI 游戏加速抢占由宿主机 adb 保活自愈
 - 状态边框四态 + 展开即暂停（INTERACTIVE：帧流关断 + 手势取消，恢复必重同步）
 - 控制面板 v2：运行/调试双页深色 UI；事件流水（机内决策视角）；展开面板自动暂停
-- 宿主机 CLI（`training/collect/mowerctl.sh`）：status/screen/events/dump/pause/resume/注入 等
-  adb 直达命令，联调工作流见 [docs/debugging.md](./docs/debugging.md)
+- 宿主机 CLI（`training/collect/mowerctl.sh`）：status/screen/events/dump/pause/resume/reload/注入 等
+  adb 直达命令，联调工作流见 [docs/device/debugging.md](./docs/device/debugging.md)
 
-下一步 **M3 收尾**：补采 `ep_intro` 等缺口指纹 → 真机整轮跑通 → 10 轮无人值守验收。
+**实验分支 `experiment/lua-decision`**：Lua 决策路由（脚本出路由行、安全壳留
+Rust，热换免重装）+ 定位器管线（模板匹配，`tap_tpl` 找到才点）——实测数据与
+取舍见 [ADR-0003](./docs/adr/0003-locator-pipeline-no-dsl.md)，主线合入待触发条件。
+
+下一步 **M3 收尾**：补采 `ep_intro` 等缺口指纹与首批模板 → 真机整轮跑通 → 10 轮无人值守验收。
 
 ## 真机调试
 
-面板 + CLI 双通道操作参考见 [docs/debugging.md](./docs/debugging.md)；
-真机踩坑记录见 [docs/real-device-debug-2026-09-09.md](./docs/real-device-debug-2026-09-09.md)。
+面板 + CLI 双通道操作参考见 [docs/device/debugging.md](./docs/device/debugging.md)；
+真机踩坑记录见 [docs/device/real-device-debug-2026-09-09.md](./docs/device/real-device-debug-2026-09-09.md)。

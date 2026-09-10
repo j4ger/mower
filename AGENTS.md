@@ -80,4 +80,6 @@ scope: core / app / training / flake（可省略）
 
 ## 当前状态
 
-M1（打地基）已完成并真机验收；当前里程碑与验收标准见 README「当前状态」。
+M3（刷理智）真机联调中；当前里程碑与验收标准见 README「当前状态」。
+决策层扩展方向见 `docs/adr/0003`（任务表数据化 + 定位器管线；
+Lua 决策路由在 `experiment/lua-decision` 分支，主线合入待触发条件）。

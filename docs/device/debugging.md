@@ -42,6 +42,7 @@
 | `sanity N` / `rounds N` | 入场理智 / 最大轮数（下次启动生效） |
 | `pause` / `resume` | INTERACTIVE 暂停 / 恢复（等价面板展开/收起） |
 | `dump` | 转储下一帧 PNG 到 app 外部私有目录，路径见 `screen` |
+| `reload` | 热换决策路由脚本（实验分支：外部 `task_1_7.lua` 优先，免重装） |
 | `tap x y` | 立即注入点击（无随机延迟） |
 | `swipe x0 y0 x1 y1 ms` | 注入滑动 |
 | `back` | 系统返回键 |
@@ -90,6 +91,28 @@ training/collect/mowerctl.sh dump
 training/collect/mowerctl.sh screen       # 取路径
 adb pull <路径> . && tools/replay ...
 ```
+
+## 决策路由（实验分支：`experiment/lua-decision`）
+
+农场决策的路由来源有两个后端（`mowerctl.sh status` 里 `available` 与
+App 日志会报告 `route=static/lua`）：
+
+- **static（默认）**：`mower-core/src/farm.rs` 的 `NAV_1_7` 静态边表；
+- **lua（实验）**：`app/src/main/assets/task_1_7.lua`——与静态表逐行等价
+  （测试 `lua_routes_match_static_routes` 护航），改脚本后
+  `adb push task_1_7.lua /sdcard/Android/data/dev.j4ger.mower/files/` +
+  `mowerctl.sh reload` 即热换，不重装、不重新授权（引擎重建，进度归零）。
+
+**动作写法演进（ADR-0003 定位器管线）**：脚本里坐标行
+`tap_px(x, y, to, settle)` 写的是 2656×1220 基准像素；模板行
+`tap_tpl(name, x, y, to, settle)` 由安全壳在帧上现场解算——**命中才点
+解算位置**，未命中按守卫失败处理（绝不盲点先验）。模板包 =
+`assets/templates/*.tpl`（从 dump 帧裁剪，格式见 ADR-0003），当前为空包，
+真机采集后逐行把坐标行替换为 `tap_tpl`（轮播 EP01 卡片优先）。
+
+阶段词汇（壳的五阶段，面板/日志通用）：
+`nav` 导航 → `wait` 战斗中 → `dismiss` 结算退出 → `done` 完成 /
+`failsafe` 停机。
 
 ## 已知边界（联调期）
 

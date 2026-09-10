@@ -11,14 +11,14 @@
 //!   3. `FarmFSM` —— 时序壳：节流、重试、预算，不含业务判断。
 //!
 //! 坐标（分辨率自适应管线）：`NAV_*` 表用真机实测的 2656×1220 像素记录
-//! （与 docs/battleflow-1-7.md 逐条对照）；发边时经 [tap_px]/[swipe_px]
+//! （与 docs/device/battleflow-1-7.md 逐条对照）；发边时经 [tap_px]/[swipe_px]
 //! **归一化为 [0,1]** 输出，注入层（Kotlin）按实际屏幕尺寸放大——
 //! 换分辨率整条导航链自动适配，无需重测坐标。
 
 use crate::Action;
 use std::sync::Mutex;
 
-/// NAV 表坐标基准：真机实测横屏全分辨率（docs/battleflow-1-7.md）。
+/// NAV 表坐标基准：真机实测横屏全分辨率（docs/device/battleflow-1-7.md）。
 /// Lua 路由（实验分支）也引用此基准注入脚本。
 pub const NAV_BASE_W: u32 = 2656;
 pub const NAV_BASE_H: u32 = 1220;
@@ -114,7 +114,7 @@ pub struct Transition {
     pub settle_ms: u64,
 }
 
-/// 1-7 刷理智转移表（真机实测，docs/battleflow-1-7.md）。
+/// 1-7 刷理智转移表（真机实测，docs/device/battleflow-1-7.md）。
 /// `act` 坐标为 2656×1220 基准像素，发边时归一化。
 pub static NAV_1_7: &[Transition] = &[
     // 主页 → 终端

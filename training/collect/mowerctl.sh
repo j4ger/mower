@@ -4,7 +4,7 @@
 # 设备与 adb 自动探测：DEV / ADB_BIN 环境变量可覆盖。
 #   DEV=e11d78a9 mowerctl.sh status
 #
-# 命令一览（机内落点 = ControlReceiver，见 docs/debugging.md）：
+# 命令一览（机内落点 = ControlReceiver，见 docs/device/debugging.md）：
 #   mowerctl.sh status                 状态快照（阶段/轮数/理智/识别屏/帧数）
 #   mowerctl.sh screen                 当前识别屏 + 转储路径
 #   mowerctl.sh events [n]             机内事件流水（默认 20 条）

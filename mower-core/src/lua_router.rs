@@ -44,7 +44,7 @@ impl LuaRouter {
                 .set(*g, Value::Nil)
                 .map_err(|e| format!("scrub {g}: {e}"))?;
         }
-        // 基准常量注入：脚本用**基准像素**书写路由行（与 docs/battleflow-1-7.md
+        // 基准常量注入：脚本用**基准像素**书写路由行（与 docs/device/battleflow-1-7.md
         // 逐条对照），由 Rust 侧统一归一化——换算点不因路由源而改变。
         lua.globals().set("NAV_BASE_W", NAV_BASE_W as i64).map_err(|e| e.to_string())?;
         lua.globals().set("NAV_BASE_H", NAV_BASE_H as i64).map_err(|e| e.to_string())?;

@@ -1,4 +1,4 @@
--- 1-7 刷理智路由脚本（实验分支：Lua 决策路由，docs/debugging 与 ADR-0003 配套）
+-- 1-7 刷理智路由脚本（实验分支：Lua 决策路由，docs/device/debugging.md 与 ADR-0003 配套）
 --
 -- 约定：
 --   全局函数 route(obs, ctx) -> {action=..., to=..., settle_ms=...} 或 nil
@@ -6,7 +6,7 @@
 --     ctx:  { sanity: number?（nil = 未校准）, round: number, retries: number }
 --   动作：tap { x,y } / swipe { x0,y0,x1,y1,ms } / back —— 全部归一化 [0,1]
 --   坐标书写用 tap_px/swipe_px（Rust 注入的基准像素换算，与
---   docs/battleflow-1-7.md 逐条对照，基准 2656×1220）
+--   docs/device/battleflow-1-7.md 逐条对照，基准 2656×1220）
 --   settle_ms：发出后等待转场的核验窗口（重复观测会被 Rust 壳节流）
 --   模板定位（ADR-0003，推荐新写法）：tap_tpl(name, x, y, to, settle_ms)，
 --     x/y 为基准像素先验中心；安全壳在帧上现场解算模板，**命中才点解算位置**，
