@@ -41,6 +41,10 @@ data class RuntimeState(
     val clientChoices: List<GameLauncher.Client> = emptyList(),
     /** 最近一次 T1 识别的屏幕 id（null = 未识别/未知屏）。 */
     val lastScreen: String? = null,
+    /// 停机原因（StopReason 枚举名）；null = 还在跑或未启用农场
+    val stopReason: String? = null,
+    /// 停机原因对应的面向人提示（文案在 Rust 侧，Kotlin 不维护映射表）
+    val stopHint: String? = null,
     /** 指纹库是否加载成功（false = 农场模式不可用，已降级回环）。 */
     val farmAvailable: Boolean = false,
     /** 物理屏逻辑尺寸（横屏），手动动作 / 坐标换算用；0 = 未知。 */

@@ -5,7 +5,8 @@
 #   DEV=e11d78a9 mowerctl.sh status
 #
 # 命令一览（机内落点 = ControlReceiver，见 docs/device/debugging.md）：
-#   mowerctl.sh status                 状态快照（阶段/轮数/理智/识别屏/帧数）
+#   mowerctl.sh status                 状态快照（阶段/轮数/理智/识别屏/帧数/停机原因）
+#   mowerctl.sh fail                   拉取最近一次停机现场（fail_*.txt + 几帧）
 #   mowerctl.sh screen                 当前识别屏 + 转储路径
 #   mowerctl.sh events [n]             机内事件流水（默认 20 条）
 #   mowerctl.sh farm_on | farm_off     刷理智模式（下次启动生效）
@@ -75,6 +76,19 @@ case "$cmd" in
            "${A[@]}" shell logcat -d -s Mower:I | grep "screen:" | tail -1 ;;
   events)  bc --es cmd events ${1:+--ei value "$1"}; sleep 1
            "${A[@]}" shell logcat -d -s Mower:I | grep "events:" | tail -"${1:-20}" ;;
+  fail)
+    # 拉取最近一次停机现场（fail_*.txt + 随附几帧）——排查停机原因的第一现场。
+    # 停机时由 App 自动落盘（见 CaptureService.dumpFailureContext），不必再靠复现。
+    local_dir="${TMPDIR:-/tmp}/mower-fail"
+    mkdir -p "$local_dir"
+    newest=$("${A[@]}" shell ls -t "$EXT/fail_"'*.txt' 2>/dev/null | head -1 | tr -d '\r')
+    [ -n "$newest" ] || { echo "设备上没有失败现场（fail_*.txt）" >&2; exit 1; }
+    base=$(basename "$newest" .txt)
+    for f in "$EXT/$base.txt" "$EXT/${base}_"*.png; do
+      "${A[@]}" pull "$f" "$local_dir/" >/dev/null 2>&1 || true
+    done
+    echo "失败现场 → $local_dir"
+    cat "$local_dir/$base.txt" 2>/dev/null ;;
   farm_on)     bc --es cmd farm_on && echo "farm mode ON（下次启动生效）" ;;
   farm_off)    bc --es cmd farm_off && echo "farm mode OFF" ;;
   sanity)      bc --es cmd sanity --ei value "${1:-30}" && echo "sanity=${1:-30}" ;;

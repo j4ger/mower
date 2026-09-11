@@ -16,7 +16,7 @@ import dev.j4ger.mower.capture.CaptureService
  * CLI 侧 broadcast 完成后 grep 取末行。
  *
  * 用法（am broadcast --es cmd <命令>，参数用 --ei）：
- *   status                      状态快照（阶段/轮数/理智/识别屏/帧数）
+ *   status                      状态快照（阶段/轮数/理智/识别屏/帧数/停机原因）
  *   screen                      当前识别屏 + 最近一次决策
  *   events [--ei value n]       机内事件流水（调试页同源），默认 20 条
  *   farm_on / farm_off          切换刷理智模式（下次启动生效）
@@ -54,7 +54,7 @@ class ControlReceiver : BroadcastReceiver() {
                     "phase=${s.farmPhase} round=${s.farmRound}/${s.maxRounds} sanity=${s.farmSanity} " +
                     "screen=${s.lastScreen ?: "UNKNOWN"} interactive=${s.interactive} " +
                     "hidden=${s.targetHidden} frames=${s.framesProcessed} taps=${s.tapsDispatched} " +
-                    "msg=${s.message}",
+                    "stop=${s.stopReason ?: "-"} msg=${s.message}",
             )
             "screen" -> Log.i(
                 TAG,

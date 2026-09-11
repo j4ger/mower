@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -66,6 +67,7 @@ fun RunScreen() {
         })
 
         StatusCard(state)
+        if (state.stopHint != null) StopCard(state)
         ReadinessCard(state, onOpenA11y = {
             activity?.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         })
@@ -215,7 +217,35 @@ private fun InfoRow(label: String, value: String) {
     }
 }
 
-/** 就绪检查：无障碍是硬前置（无它无法注入），未就绪时给直达设置入口。 */
+
+/**
+ * 停机卡：把"为什么停"和"该怎么办"直接摊在面板上。
+ *
+ * 原因与提示都来自 Rust 侧的类型化 StopReason（单一真相源），面板只负责呈现：
+ * 正常收工（done）用中性色，故障停机（failsafe）用警示色——以免"理智跑完收工"
+ * 和"认不出屏幕停机"长得一样。
+ */
+@Composable
+private fun StopCard(state: RuntimeState) {
+    val warn = state.farmPhase == "failsafe"
+    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+            Text(
+                if (warn) "已停机（需处理）" else "已收工",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (warn) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+            )
+            Spacer(modifier = Modifier.padding(top = 4.dp))
+            Text(state.stopHint ?: "", fontSize = 12.sp)
+            Text(
+                "现场已落盘：fail_*.txt + 最近几帧（mowerctl.sh fail 可拉取）",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
 @Composable
 private fun ReadinessCard(state: RuntimeState, onOpenA11y: () -> Unit) {
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {

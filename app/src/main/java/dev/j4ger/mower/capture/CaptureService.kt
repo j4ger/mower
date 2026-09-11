@@ -398,12 +398,17 @@ class CaptureService : Service() {
             }
         }
 
+        // 新会话：清掉停机原因与失败现场留存（见 reloadFarm 的同类处理）
+        failDumped = false
+        failRing.clear()
         RuntimeBus.update {
             it.copy(
                 frameSize = "$frameWidth×$frameHeight",
                 framesProcessed = 0,
                 lastAction = "—",
                 lastScreen = null,
+                stopReason = null,
+                stopHint = null,
                 message = "帧流已建立",
                 border = BorderMode.MOWING,
                 targetHidden = false,
@@ -457,8 +462,14 @@ class CaptureService : Service() {
                         farmRound = tick.roundsDone.toLong(),
                         farmSanity = tick.count,
                         message = tick.note,
+                        lastScreen = tick.screen ?: it.lastScreen,
+                        stopReason = tick.stop?.name,
+                        stopHint = tick.stopHint,
                     )
                 }
+                // 停机（含正常收工）时把失败现场落盘：前两次真机联调都靠"复现 + 手工 dump"，
+                // 而失败瞬间过了就回不来。只落一次，由 failDumped 把关。
+                if (tick.stop != null) dumpFailureContext(tick)
                 // FAIL_SAFE 必须落到边框（红·常亮）：面板外唯一的告警通道
                 if (tick.phase == "failsafe" && RuntimeBus.state.value.border != BorderMode.FAIL_SAFE) {
                     RuntimeBus.update { it.copy(border = BorderMode.FAIL_SAFE) }
@@ -489,6 +500,8 @@ class CaptureService : Service() {
             framesProcessed++
             // 诊断：每 200 帧落一帧到磁盘，供宿主机用回放工具比对
             if (framesProcessed % 200L == 1L) dumpFrame(rgba, fw, fh, framesProcessed)
+            // 失败现场：保留最近几帧，停机时一次性落盘（零额外拷贝，见 rememberFrame）
+            rememberFrame(rgba)
             val screen = driver.onFrame(rgba, fw, fh)
             if (screen != lastReportedScreen) {
                 lastReportedScreen = screen
@@ -541,6 +554,69 @@ class CaptureService : Service() {
         }
     }
 
+
+    /**
+     * 失败现场：保留最近几帧，供 FAIL_SAFE 时落盘。
+     *
+     * 为什么需要：前两次真机联调，每次排查都要靠"复现 + 手工 dump"——最关键的
+     * 失败瞬间往往过了就再也回不来（FGO-py 的 Fuse 也是为此存最近 N 张截图）。
+     * 这里只保留引用、不做拷贝：`rgbaBytes()` 本来就每帧新分配一个数组，
+     * 交给 Rust 后 Kotlin 侧不再改动它，所以入队是零额外拷贝，代价只是几 MB 常驻。
+     */
+    private val failRing = ArrayDeque<ByteArray>()
+    private var failDumped = false
+
+    private fun rememberFrame(rgba: ByteArray) {
+        failRing.addLast(rgba)
+        while (failRing.size > FAIL_RING_FRAMES) failRing.removeFirst()
+    }
+
+    /**
+     * 停机时把现场落盘：最近几帧 + 一份文本说明（阶段/屏/原因/提示/轮数/理智）。
+     *
+     * 只落一次（由 [failDumped] 把关），否则 FAIL_SAFE 之后每帧都会再写一遍。
+     * 文本说明比图片更重要：它把"为什么停"和"该怎么办"直接写在旁边，
+     * 不必依赖人回忆当时的日志。
+     */
+    private fun dumpFailureContext(tick: uniffi.mower_core.FarmTick) {
+        if (failDumped) return
+        failDumped = true
+        runCatching {
+            val dir = getExternalFilesDir(null) ?: return
+            val stamp = java.text.SimpleDateFormat("MMdd_HHmmss", java.util.Locale.US)
+                .format(java.util.Date())
+            var n = 0
+            for ((i, rgba) in failRing.withIndex()) {
+                dumpFrameAs(rgba, frameWidth, frameHeight, "fail_${stamp}_$i.png")
+                n++
+            }
+            val txt = java.io.File(dir, "fail_$stamp.txt")
+            txt.writeText(
+                buildString {
+                    appendLine("phase=${tick.phase} screen=${tick.screen ?: "UNKNOWN"}")
+                    appendLine("rounds=${tick.roundsDone} count=${tick.count}")
+                    appendLine("stop=${tick.stop ?: "-"}")
+                    appendLine("hint=${tick.stopHint ?: "-"}")
+                    appendLine("note=${tick.note}")
+                    appendLine("frames=$n (最近 $FAIL_RING_FRAMES 帧)")
+                },
+            )
+            Log.i(TAG, "失败现场已落盘 → ${txt.absolutePath}（$n 帧）")
+            RuntimeBus.log("失败现场已落盘：fail_$stamp.txt + $n 帧")
+            RuntimeBus.update { it.copy(lastDumpPath = txt.absolutePath) }
+        }.onFailure { Log.w(TAG, "dumpFailureContext failed: ${it.message}") }
+    }
+
+    /** 与 [dumpFrame] 同源，但可指定文件名（失败落帧用）。 */
+    private fun dumpFrameAs(rgba: ByteArray, w: Int, h: Int, name: String) {
+        runCatching {
+            val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+            bmp.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(rgba))
+            val f = java.io.File(getExternalFilesDir(null), name)
+            java.io.FileOutputStream(f).use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 90, it) }
+            bmp.recycle()
+        }.onFailure { Log.w(TAG, "dumpFrameAs($name) failed: ${it.message}") }
+    }
     /** 诊断用：把帧写成 PNG 到 app 私有目录，宿主机可 adb pull 比对。 */
     private fun dumpFrame(rgba: ByteArray, w: Int, h: Int, n: Long) {
         runCatching {
@@ -719,6 +795,10 @@ class CaptureService : Service() {
      */
     fun reloadFarm() {
         if (farm == null) return RuntimeBus.log("热换失败：农场驱动未运行")
+        // 重建即新一轮：清掉上一次的失败现场标记与留存帧，免得新的一轮停机时
+        // 落出来的却是上一轮的旧帧（那种现场比没有更误导）
+        failDumped = false
+        failRing.clear()
         farm = buildFarm()
         Log.i(TAG, "farm reloaded → route=${farm?.routeBackend()} available=${farm?.available}")
         RuntimeBus.log("农场已重建（指纹库/模板/路由脚本重新加载，route=${farm?.routeBackend()}）")
@@ -836,6 +916,9 @@ class CaptureService : Service() {
         private const val NOTIFICATION_ID = 1
         private const val MAX_IMAGES = 3
         // LOW 模式 ~4fps（plan §3.5）；战斗监视 HIGH / 挂机 PAUSED 后续按状态机转移下发
+        // 失败现场保留帧数：每帧 3.2MB（1328×610 RGBA），4 帧约 13MB 常驻。
+        // 取 4 是因为关键是"失败那一刻 + 前一两帧的转场"，再多收益很小。
+        private const val FAIL_RING_FRAMES = 4
         private const val FRAME_INTERVAL_LOW_MS = 250L   // ~4fps：导航/交互
         private const val FRAME_INTERVAL_IDLE_MS = 1000L // ~1fps：战斗等待/收工
         private const val ORIENTATION_SETTLE_MS = 1500L  // 等待游戏完成横屏切换

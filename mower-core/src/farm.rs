@@ -382,6 +382,9 @@ pub struct FarmFSM {
     /// 路由器连续故障次数（脚本异常 → 计错，超过上限 FAIL_SAFE）
     router_errors: u32,
     last_issued_ms: u64,
+    /// 停机原因（进入 Done/FailSafe 时写入；未停机为 None）。类型化是为了让
+    /// 面板与日志能指向下一步动作，而不是只说"停机了"。
+    stop_reason: Option<StopReason>,
 }
 
 /// 上一次发出的转移边。Lua 路由没有静态标识，统一按 (from, to, settle) 指纹
@@ -422,6 +425,7 @@ impl FarmFSM {
             issued_same_edge: 0,
             router_errors: 0,
             last_issued_ms: now_ms,
+            stop_reason: None,
         }
     }
 
@@ -437,6 +441,16 @@ impl FarmFSM {
 
     pub fn rounds_done(&self) -> u32 {
         self.round
+    }
+
+    /// 停机原因（未停机为 None）。面板/日志据此给出可操作的下一步。
+    pub fn stop_reason(&self) -> Option<StopReason> {
+        self.stop_reason
+    }
+
+    /// 面向人的停机提示（None = 还在跑）。
+    pub fn stop_hint(&self) -> Option<String> {
+        self.stop_reason.map(|r| r.hint().to_string())
     }
 
     /// 上一步期望到达的屏（没有则为 None）。
@@ -506,6 +520,7 @@ impl FarmFSM {
         if obs.screen.map(|s| self.def.budget_gates.contains(&s)).unwrap_or(false)
             && !self.budget_ok()
         {
+            self.stop_reason = Some(StopReason::BudgetExhausted);
             self.phase = Phase::Done;
             return Decision {
                 action: Action::DoNothing,
@@ -520,6 +535,7 @@ impl FarmFSM {
                 return Decision { action: Action::Wait { ms: 500 }, note: "未知屏观察中".into() };
             }
             if elapsed > 45_000 {
+            self.stop_reason = Some(StopReason::UnknownScreen);
                 self.phase = Phase::FailSafe;
                 return Decision { action: Action::PauseCapture, note: "未知屏超 45s → FAIL_SAFE".into() };
             }
@@ -626,6 +642,7 @@ impl FarmFSM {
                 if same {
                     self.issued_same_edge += 1;
                     if self.issued_same_edge > self.config.step_retry_limit {
+            self.stop_reason = Some(StopReason::StepStuck);
                         self.phase = Phase::FailSafe;
                         return Decision {
                             action: Action::PauseCapture,
@@ -653,6 +670,7 @@ impl FarmFSM {
             Err(e) => {
                 self.router_errors += 1;
                 if self.router_errors >= 3 {
+            self.stop_reason = Some(StopReason::RouterError);
                     self.phase = Phase::FailSafe;
                     Decision {
                         action: Action::PauseCapture,
@@ -685,6 +703,7 @@ impl FarmFSM {
                 if !self.config.allow_refill {
                     self.unknown_since_ms.get_or_insert(now_ms);
                     if now_ms - self.unknown_since_ms.unwrap() > 20_000 {
+            self.stop_reason = Some(StopReason::UnknownScreen);
                         self.phase = Phase::FailSafe;
                         return Decision {
                             action: Action::PauseCapture,
@@ -696,6 +715,7 @@ impl FarmFSM {
             }
         }
         if now_ms.saturating_sub(self.wait_since_ms) > self.config.wait_timeout_ms {
+            self.stop_reason = Some(StopReason::BattleTimeout);
             self.phase = Phase::FailSafe;
             return Decision {
                 action: Action::PauseCapture,
@@ -721,6 +741,7 @@ impl FarmFSM {
                 // 回到地图/主页：一轮完成
                 self.round += 1;
                 if self.round >= self.config.max_rounds {
+            self.stop_reason = Some(StopReason::RoundsDone);
                     self.phase = Phase::Done;
                     return Decision {
                         action: Action::DoNothing,
@@ -742,6 +763,7 @@ impl FarmFSM {
                 // 掉落摘要多页/未知：低频继续点；超时基准是**进入退出的时刻**
                 // （用等待开始时刻会把整场等待耗时算进退出窗口）
                 if now_ms.saturating_sub(self.dismiss_since_ms) > DISMISS_TIMEOUT_MS {
+            self.stop_reason = Some(StopReason::DismissTimeout);
                     self.phase = Phase::FailSafe;
                     return Decision { action: Action::PauseCapture, note: "结算退出超时 → FAIL_SAFE".into() };
                 }
@@ -782,6 +804,51 @@ impl FarmFSM {
 
 // ---------- UniFFI 门面（plan §2 层职责：决策逻辑在 Rust，Kotlin 只做 OS 调用） ----------
 
+/// 停机原因（类型化）。
+///
+/// 为什么不用一个 `failsafe` 字符串了事：不同原因对应**完全不同的运维动作**——
+/// 认不出屏幕要去补素材，点了没反应要去查坐标/按钮，战斗超时多半是阵容或战斗失败。
+/// 混成一句"停机"会让人每次从头猜（FGA 的 `ExitReason` 就是这个思路）。
+/// `hint()` 给出面向人的一句话，面板与日志直接展示。
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    /// 轮数跑满——正常收工
+    RoundsDone,
+    /// 预算/理智不足——正常收工
+    BudgetExhausted,
+    /// 认不出屏幕（含战斗中出现的意外屏）
+    UnknownScreen,
+    /// 动作发出后屏幕无变化：点了没反应
+    StepStuck,
+    /// 战斗超时（可能战斗失败/阵容不匹配）
+    BattleTimeout,
+    /// 结算页退不出去（多为多页摘要或点击位置不对）
+    DismissTimeout,
+    /// 路由层连续故障（脚本或边表有问题）
+    RouterError,
+}
+
+impl StopReason {
+    /// 面向人的一句话：**指向下一步动作**，而不是复述现象。
+    pub fn hint(self) -> &'static str {
+        match self {
+            StopReason::RoundsDone => "按设定轮数跑完，正常收工",
+            StopReason::BudgetExhausted => "理智不足，按预期收工——可调大入场理智或减少轮数",
+            StopReason::UnknownScreen => "认不出当前画面：看失败落帧，补采感知素材或加屏幕规则",
+            StopReason::StepStuck => "动作发出后画面没变化：检查该步的点击目标是否已过时",
+            StopReason::BattleTimeout => "战斗长时间未结束：确认代理指挥能通关，或队伍配置有变",
+            StopReason::DismissTimeout => "结算页长时间退不出去：可能有多页摘要或点击位置不对",
+            StopReason::RouterError => "决策路由连续报错：检查 task_1_7.lua 或边表本身",
+        }
+    }
+
+    /// 是否属于"预期内的正常收工"（面板据此决定用中性还是警示样式）。
+    pub fn is_expected(self) -> bool {
+        matches!(self, StopReason::RoundsDone | StopReason::BudgetExhausted)
+    }
+}
+
+/// 导出给 Kotlin 的决策结果（Action 本身已导出，这里附带诊断字段）。
 /// 导出给 Kotlin 的决策结果（Action 本身已导出，这里附带诊断字段）。
 #[derive(uniffi::Record, Clone, Debug)]
 pub struct FarmTick {
@@ -796,6 +863,11 @@ pub struct FarmTick {
     /// 本帧识别到的屏（None = 未知屏）。识别在 Rust 内完成（ADR-0004），
     /// 带出来是为了让面板/日志仍能显示"现在在哪一屏"，不需要 Kotlin 再分类一次。
     pub screen: Option<String>,
+    /// 停机原因（None = 还在跑）。类型化，面板与日志据此给可操作的下一步。
+    pub stop: Option<StopReason>,
+    /// 停机原因对应的面向人提示（None = 还在跑）。放在 tick 里是为了让 Kotlin
+    /// 不必自己维护一份"原因 → 该做什么"的映射表（单一真相源留在 Rust）。
+    pub stop_hint: Option<String>,
 }
 
 /// 任务 id 未注册或感知素材不可用（宁停不乱点：拒绝启动，不猜测、不带病运行）。
@@ -974,6 +1046,8 @@ fn tick_of(fsm: &FarmFSM, d: Decision, screen: Option<&str>) -> FarmTick {
         count: fsm.count_estimate().unwrap_or(-1),
         frame_rate: fsm.frame_rate_mode(),
         screen: screen.map(|s| s.to_string()),
+        stop: fsm.stop_reason(),
+        stop_hint: fsm.stop_reason().map(|r| r.hint().to_string()),
     }
 }
 
@@ -1850,5 +1924,104 @@ mod popup_strategy_tests {
             f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now).action,
             tap_px(882, 862)
         );
+    }
+}
+
+#[cfg(test)]
+mod stop_reason_tests {
+    use super::*;
+
+    fn at(f: &mut FarmFSM, screen: &str, now: &mut u64) -> Decision {
+        *now += 5_000;
+        f.on_obs(Obs { screen: Some(screen), changed: true, now_ms: *now }, *now)
+    }
+
+    /// 停机原因必须是**类型化且可区分**的：不同原因指向完全不同的运维动作，
+    /// 混成一句"停机"会让人每次从头猜。这里逐条走一遍主要停机路径。
+    #[test]
+    fn stop_reasons_are_distinct_per_failure_mode() {
+        // 1) 未知屏超 45s → UnknownScreen
+        let mut f = FarmFSM::new(&FARM_1_7, FarmConfig::default(), 0);
+        let mut now = 0u64;
+        f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
+        now += 50_000;
+        let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
+        assert_eq!(d.action, Action::PauseCapture);
+        assert_eq!(f.stop_reason(), Some(StopReason::UnknownScreen));
+
+        // 2) 同一条边重发超限 → StepStuck
+        let mut f = FarmFSM::new(
+            &FARM_1_7,
+            FarmConfig { step_retry_limit: 1, ..Default::default() },
+            0,
+        );
+        let mut now = 0u64;
+        for _ in 0..4 {
+            at(&mut f, "stage_detail", &mut now);
+        }
+        assert_eq!(f.stop_reason(), Some(StopReason::StepStuck), "点了没反应应报 StepStuck");
+
+        // 3) 轮数跑满 → RoundsDone（正常收工）
+        let mut f = FarmFSM::new(
+            &FARM_1_7,
+            FarmConfig { max_rounds: 1, initial_count: Some(99), ..Default::default() },
+            0,
+        );
+        let mut now = 0u64;
+        for s in ["ep01_map", "stage_detail", "squad", "battle"] {
+            at(&mut f, s, &mut now);
+        }
+        now += 30_000;
+        f.on_obs(Obs { screen: Some("battle"), changed: true, now_ms: now }, now);
+        at(&mut f, "settlement", &mut now);
+        at(&mut f, "ep01_map", &mut now);
+        assert_eq!(f.phase, Phase::Done);
+        assert_eq!(f.stop_reason(), Some(StopReason::RoundsDone));
+        assert!(StopReason::RoundsDone.is_expected());
+
+        // 4) 预算不足 → BudgetExhausted（正常收工），且**不是**故障
+        let mut f = FarmFSM::new(
+            &FARM_1_7,
+            FarmConfig { initial_count: Some(3), cost_per_round: 6, ..Default::default() },
+            0,
+        );
+        let mut now = 0u64;
+        let d = at(&mut f, "stage_detail", &mut now);
+        assert_eq!(f.phase, Phase::Done);
+        assert_eq!(f.stop_reason(), Some(StopReason::BudgetExhausted));
+        assert!(d.note.contains("预算不足"), "note 应说明原因: {}", d.note);
+        assert!(StopReason::BudgetExhausted.is_expected());
+
+        // 5) 战斗超时 → BattleTimeout
+        let mut f = FarmFSM::new(
+            &FARM_1_7,
+            FarmConfig { wait_timeout_ms: 10_000, ..Default::default() },
+            0,
+        );
+        let mut now = 0u64;
+        at(&mut f, "battle", &mut now);
+        now += 20_000;
+        f.on_obs(Obs { screen: Some("battle"), changed: true, now_ms: now }, now);
+        assert_eq!(f.stop_reason(), Some(StopReason::BattleTimeout));
+    }
+
+    /// 每种原因都要有面向人的提示，且不应只是复述现象。
+    #[test]
+    fn every_reason_has_an_actionable_hint() {
+        for r in [
+            StopReason::RoundsDone,
+            StopReason::BudgetExhausted,
+            StopReason::UnknownScreen,
+            StopReason::StepStuck,
+            StopReason::BattleTimeout,
+            StopReason::DismissTimeout,
+            StopReason::RouterError,
+        ] {
+            let h = r.hint();
+            assert!(!h.is_empty(), "{r:?} 缺提示");
+            assert!(h.chars().count() >= 8, "{r:?} 的提示太短，几乎没信息量: {h}");
+        }
+        assert!(!StopReason::UnknownScreen.is_expected());
+        assert!(!StopReason::StepStuck.is_expected());
     }
 }

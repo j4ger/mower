@@ -47,6 +47,7 @@
 | `swipe x0 y0 x1 y1 ms` | 注入滑动 |
 | `back` | 系统返回键 |
 | `ping` | 无障碍真实可用性探测（`probeBack`），判断注入通道是否真通 |
+| `fail` | 拉取最近一次停机现场（`fail_*.txt` + 随附几帧）——排查停机原因的第一现场 |
 | `capture` | 一键走完「拉起面板 → 授权 → 选**单应用**捕获 → 选明日方舟」，免去每次 5 步手工点按 |
 | `stop` | 停止捕获服务 |
 | `logs [n]` / `follow` | 最近 / 持续盯 `Mower:I` 日志 |
@@ -147,6 +148,31 @@ training/collect/mowerctl.sh sync && training/collect/mowerctl.sh reload
 没有目标就无法识别，硬跑只会一路未知屏升到 FAIL_SAFE，不如当面说清。
 
 `cargo test` 会校验本地素材可解析、方差达标、无重名（目录不存在则跳过），
+### 停机原因与失败现场
+
+停机是**类型化**的（`StopReason`），每种原因对应不同的下一步动作；面板会直接显示，
+`status` 也会带上 `stop=`：
+
+| 原因 | 含义 | 下一步 |
+|---|---|---|
+| `RoundsDone` / `BudgetExhausted` | 正常收工（轮数跑满 / 理智不足） | 无事 |
+| `UnknownScreen` | 认不出画面（含战斗中出现的意外屏） | 看失败落帧，补素材或加规则 |
+| `StepStuck` | 动作发出后画面没变化（点了没反应） | 查该步的点击目标是否过时 |
+| `BattleTimeout` | 战斗长时间未结束 | 确认代理指挥能通关、阵容没变 |
+| `DismissTimeout` | 结算页退不出去 | 可能是多页摘要或点击位置不对 |
+| `RouterError` | 路由层连续报错 | 查 `task_1_7.lua` 或边表 |
+
+**停机时自动落盘最近几帧 + 一份文本说明**（`fail_<时间戳>.txt` 与随附 PNG），
+所以不必再靠"复现 + 手工 dump"：
+
+```bash
+training/collect/mowerctl.sh fail     # 拉到 ${TMPDIR:-/tmp}/mower-fail 并打印说明
+```
+
+文本里带 `phase / screen / rounds / count / stop / hint / note`，比图片更重要——
+它把"为什么停、该怎么办"直接写在现场旁边。留存帧数见 `FAIL_RING_FRAMES`
+（每帧 3.2MB，取 4 是因为关键是"失败那一刻 + 前一两帧的转场"）。
+
 并钉住"亮度公式与采集工具逐位一致"（`percept.py --self-test` 用同一基准）。
 ## 决策路由（实验分支：`experiment/lua-decision`）
 
