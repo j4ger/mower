@@ -160,6 +160,39 @@ def cmd_frames(args) -> None:
     print(f"转换 {n} 帧 → {dst}（标签表：{args.labels or '未提供，全部用 ' + args.default_label}）")
 
 
+def cmd_sweep(args) -> None:
+    """阈值自标定：从已标注帧算出每个目标的建议 threshold/margin。
+
+    分组依据是规则的极性（`all(t_a, not(t_b))` → t_a 应出现、t_b 不应出现），
+    所以不需要逐目标人工标注。建议值只在两侧可分时给出，不可分会明说。
+    """
+    argv = ["--sweep"]
+    if args.apply:
+        argv.append("--apply")
+    argv += [args.targets, args.rules, args.frames]
+    _run_eval_bin(argv)
+
+
+def _run_eval_bin(argv) -> None:
+    root = Path(__file__).resolve().parents[2]
+    cands = [root / "target" / "release" / "percept_eval",
+             root / "mower-core" / "target" / "release" / "percept_eval"]
+    found = next((p for p in cands if p.is_file()), None)
+    if found:
+        cmd = [str(found)]
+    elif shutil.which("cargo"):
+        cmd = ["cargo", "run", "--quiet", "--release", "--manifest-path",
+               str(root / "mower-core" / "Cargo.toml"), "--bin", "percept_eval", "--"]
+    else:
+        sys.exit(
+            "找不到 percept_eval。先构建：\n"
+            "  nix develop -c cargo build --release --manifest-path mower-core/Cargo.toml --bin percept_eval"
+        )
+    cmd += argv
+    print("$ " + " ".join(cmd), file=sys.stderr)
+    sys.exit(subprocess.call(cmd))
+
+
 def cmd_eval(args) -> None:
     """跑核心里的验收台。
 
@@ -217,6 +250,13 @@ def main() -> None:
     e.add_argument("rules")
     e.add_argument("frames")
     e.set_defaults(func=cmd_eval)
+
+    s = sub.add_parser("sweep", help="阈值自标定：从标注帧给出建议 threshold/margin")
+    s.add_argument("targets")
+    s.add_argument("rules")
+    s.add_argument("frames")
+    s.add_argument("--apply", action="store_true", help="预留：把建议写回素材（当前只打印）")
+    s.set_defaults(func=cmd_sweep)
 
     args = ap.parse_args()
     if args.self_test:

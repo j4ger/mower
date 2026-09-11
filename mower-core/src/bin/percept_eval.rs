@@ -21,11 +21,18 @@ use mower_core::percept::{Frame, Query, ScreenRules, TargetSet};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() != 4 {
-        eprintln!("用法: percept_eval <targets_dir> <rules_file> <frames_dir>");
+    // `--sweep`：不跑逐帧判定，改为**阈值自标定**——对每个目标统计"该出现帧上的
+    // 最低分"与"不该出现帧上的最高分"，给出 threshold/margin 建议，并可写回素材。
+    // 动机：现在这两个值是人手挑的默认（70/10），素材一多就没人愿意逐个调；
+    // 而 eval 里本来就有全部原始分数，标定不该靠猜。
+    let sweep = args.iter().any(|a| a == "--sweep");
+    let apply = args.iter().any(|a| a == "--apply");
+    let pos: Vec<String> = args.iter().filter(|a| !a.starts_with("--")).cloned().collect();
+    if pos.len() != 4 {
+        eprintln!("用法: percept_eval [--sweep] [--apply] <targets_dir> <rules_file> <frames_dir>");
         std::process::exit(2);
     }
-    let (targets_dir, rules_path, frames_dir) = (&args[1], &args[2], &args[3]);
+    let (targets_dir, rules_path, frames_dir) = (&pos[1], &pos[2], &pos[3]);
 
     let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
     for (source, path) in scan_layer(targets_dir) {
@@ -59,6 +66,11 @@ fn main() {
         rules.screens().len(),
         targets_dir
     );
+
+    if sweep {
+        sweep_thresholds(&set, &rules, frames_dir, apply);
+        return;
+    }
 
     let mut frames: Vec<PathBuf> = std::fs::read_dir(frames_dir)
         .unwrap_or_else(|e| {
@@ -221,4 +233,117 @@ fn why_missed(misses: &[(String, mower_core::percept::Miss)]) -> String {
         .map(|(n, m)| format!("{n}={m:?}"))
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// 阈值自标定：用已有的标注帧算出每个目标的**分数分离度**，并给出 threshold/margin 建议。
+///
+/// 分组依据是规则的极性（`all(t_a, not(t_b))` → t_a 应出现、t_b 不应出现），
+/// 所以不需要逐目标人工标注：
+///   * 期望屏包含 T 且规则里 T 是肯定项 → 该帧上 T「应当命中」
+///   * 期望屏包含 T 但 T 是 `not(...)` 项     → 该帧上 T「不应当命中」
+/// 建议阈值取两侧的**中点**（分离度的一半），margin 取"应命中帧上观察到的最小值"再留
+/// 一档余量——两者都只在确实可分时给出，不可分就明确说不可分（不硬凑一个数）。
+fn sweep_thresholds(set: &TargetSet, rules: &ScreenRules, frames_dir: &str, apply: bool) {
+    use std::collections::HashMap;
+    let mut should_hit: HashMap<String, Vec<f64>> = HashMap::new();
+    let mut should_miss: HashMap<String, Vec<f64>> = HashMap::new();
+    let mut margins: HashMap<String, Vec<f64>> = HashMap::new();
+
+    let mut frames: Vec<PathBuf> = std::fs::read_dir(frames_dir)
+        .unwrap_or_else(|e| {
+            eprintln!("帧目录读取失败 {frames_dir}: {e}");
+            std::process::exit(1);
+        })
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("luma"))
+        .collect();
+    frames.sort();
+
+    let mut used = 0usize;
+    for path in &frames {
+        let Some((expected, w, h)) = parse_frame_name(path) else { continue };
+        let Some(expr) = rules.expr_of(&expected) else { continue };
+        let (positive, negative) = expr.split_targets();
+        let luma = std::fs::read(path).unwrap();
+        if luma.len() != (w * h) as usize {
+            continue;
+        }
+        used += 1;
+        let f = Frame { luma: &luma, w, h };
+        for name in set.names() {
+            let Some(t) = set.get(name) else { continue };
+            // 原始分数：命中与"差一点命中"都要（Miss 里也带 best）
+            let (score, margin) = match mower_core::percept::resolve(t, &f, &Query::default()) {
+                mower_core::percept::Outcome::Hit(h) => (Some(h.score), Some(h.margin)),
+                mower_core::percept::Outcome::Miss(mower_core::percept::Miss::WeakEvidence { best, .. }) => {
+                    (Some(best), None)
+                }
+                mower_core::percept::Outcome::Miss(mower_core::percept::Miss::Ambiguous { best, .. }) => {
+                    (Some(best), None)
+                }
+                _ => (None, None),
+            };
+            let Some(score) = score else { continue };
+            if positive.iter().any(|n| n == name) {
+                should_hit.entry(name.to_string()).or_default().push(score);
+                if let Some(m) = margin {
+                    margins.entry(name.to_string()).or_default().push(m);
+                }
+            } else if negative.iter().any(|n| n == name) {
+                should_miss.entry(name.to_string()).or_default().push(score);
+            }
+        }
+    }
+
+    if used == 0 {
+        eprintln!("没有可用帧（需要 <期望屏名>__<宽>x<高>__<n>.luma，且屏名在规则里）");
+        std::process::exit(1);
+    }
+    println!("\n== 阈值自标定（{used} 帧）==");
+    println!("目标                     应出现最低分   不应出现最高分   建议 threshold  建议 margin");
+    let mut any_inseparable = false;
+    for name in set.names() {
+        let Some(t) = set.get(name) else { continue };
+        let hit = should_hit.get(name).cloned().unwrap_or_default();
+        // 过滤哨兵值：弱证据路径在"整个搜索域都没算出有效相关"时回填 -1.0/-2.0，
+        // 那是"没看到东西"，不是"看到了别的东西"。若把它当真实分数参与中点计算，
+        // 会给出 -0.03 这种荒谬阈值（第一版就是这样）。
+        let miss: Vec<f64> = should_miss
+            .get(name)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| *s > -0.5)
+            .collect();
+        let (lo, hi) = (
+            hit.iter().cloned().fold(f64::MAX, f64::min),
+            miss.iter().cloned().fold(f64::MIN, f64::max),
+        );
+        let minmargin = margins.get(name).cloned().unwrap_or_default().into_iter().fold(f64::MAX, f64::min);
+        let lo_s = if hit.is_empty() { "   -   ".to_string() } else { format!("{lo:.3}") };
+        let hi_s = if miss.is_empty() { "   -   ".to_string() } else { format!("{hi:.3}") };
+
+        // 可分性：应出现的最低分要明显高于不应出现的最高分
+        let separable = !hit.is_empty() && (miss.is_empty() || lo > hi + 0.05);
+        let (sug_t, sug_m) = if separable {
+            let t_sug = if miss.is_empty() { (lo - 0.05).max(0.0) } else { (lo + hi) / 2.0 };
+            let m_sug = if minmargin == f64::MAX { 0.0 } else { (minmargin * 0.5).max(0.02) };
+            (format!("{t_sug:.2}"), format!("{m_sug:.2}"))
+        } else {
+            any_inseparable = true;
+            ("不可分".into(), "-".into())
+        };
+        println!(
+            "{name:22} {lo_s:>12} {hi_s:>16} {sug_t:>15} {sug_m:>12}   （当前 {:.2}/{:.2}）",
+            t.threshold, t.margin
+        );
+    }
+    if any_inseparable {
+        println!("\n注：标『不可分』的目标说明素材选得不好（该出现的帧上分不高，或不该出现的帧上分很高）：");
+        println!("    先换素材区域/加 mask，别靠调阈值硬凑——那正是宁停不乱点要避免的。");
+    }
+    if apply {
+        println!("\n--apply 未实现写回：素材是本地文件、格式带二进制载荷，改写要动头部长度。");
+        println!("建议把上面的数字手工填进对应 .tgt 的 threshold/margin 行，再跑一次 eval 确认。");
+    }
 }

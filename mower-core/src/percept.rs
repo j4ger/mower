@@ -904,6 +904,34 @@ impl Expr {
             Expr::Not(e) => e.targets(out),
         }
     }
+
+    /// 按**极性**拆分引用到的目标：`(肯定应当出现的, 明确要求不出现的)`。
+    ///
+    /// 自标定要用它把"这一帧上该目标应不应该在"分出来：`all(t_a, not(t_b))` 意味着
+    /// t_a 应出现、t_b 不应出现。没有这个极性信息，就只能靠人工标注每个目标。
+    pub fn split_targets(&self) -> (Vec<String>, Vec<String>) {
+        let mut pos = Vec::new();
+        let mut neg = Vec::new();
+        self.collect_polarity(true, &mut pos, &mut neg);
+        (pos, neg)
+    }
+
+    fn collect_polarity(&self, positive: bool, pos: &mut Vec<String>, neg: &mut Vec<String>) {
+        match self {
+            Expr::Target(n) => {
+                if positive {
+                    pos.push(n.clone())
+                } else {
+                    neg.push(n.clone())
+                }
+            }
+            Expr::All(v) | Expr::Any(v) => {
+                v.iter().for_each(|e| e.collect_polarity(positive, pos, neg))
+            }
+            // not 翻转极性；但 not(not(x)) 又翻回来
+            Expr::Not(e) => e.collect_polarity(!positive, pos, neg),
+        }
+    }
 }
 
 struct Parser<'a> {
@@ -1010,6 +1038,11 @@ impl ScreenRules {
 
     pub fn screens(&self) -> Vec<&str> {
         self.rules.iter().map(|(n, _)| n.as_str()).collect()
+    }
+
+    /// 某屏的规则表达式（自标定按极性取目标用）。
+    pub fn expr_of(&self, screen: &str) -> Option<&Expr> {
+        self.rules.iter().find(|(n, _)| n == screen).map(|(_, e)| e)
     }
 
     /// 识别当前屏。

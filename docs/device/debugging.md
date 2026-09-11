@@ -208,3 +208,22 @@ App 日志会报告 `route=static/lua`）：
   命令）被拒投递、帧处理与注入一并停摆；实测**建流前空转**最容易被冻，捕获真正跑起来
   后不再出现。省电策略「无限制」+ 自启动均已开启仍会被冻，故联调时保持帧流在跑。
   判据：`adb shell dumpsys greezer | grep "Frozen processes"` 里有本进程 pid。
+#### 阈值自标定（素材一多就别再手挑）
+
+`threshold`/`margin` 不该靠猜。用已标注的帧跑自标定，它会给出**分数分离度**与建议值：
+
+```bash
+uv run --with pillow training/collect/percept.py sweep \
+    training/perception/targets training/perception/screens.rules /tmp/frames
+```
+
+分组依据是**规则极性**（`all(t_a, not(t_b))` → t_a 应出现、t_b 不应出现），所以不需要
+逐目标人工标注。输出三列：该出现帧上的**最低分**、不该出现帧上的**最高分**、以及建议的
+`threshold`/`margin`（阈值取两侧中点，margin 取观察到的最小值的一半）。
+
+两点必须知道：
+
+- 建议只在两侧**确实可分**时给出；不可分会直接标"不可分"——那说明素材选得不好
+  （该出现的分不高，或不该出现的分很高），应当**换素材区域或加 mask**，别靠调阈值硬凑；
+- 帧集没覆盖"该目标不应出现"的情况时，阈值建议只是**下界**（只能从命中侧压下来）。
+  所以要故意采一些干扰帧（其他界面、弹窗、战斗中）进验收集。
