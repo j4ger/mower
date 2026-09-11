@@ -1446,3 +1446,88 @@ mod perf_tests {
         assert!(fast_ms < 125.0, "期望优先路径超预算：{fast_ms:.1}ms");
     }
 }
+
+#[cfg(test)]
+mod robustness_tests {
+    use super::tests::{badge, blit, permille};
+    use super::*;
+
+    /// 确定性伪随机（xorshift），避免测试依赖 rand 依赖。
+    fn rng(seed: u64) -> impl FnMut() -> u64 {
+        let mut s = seed | 1;
+        move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        }
+    }
+
+    /// **误判下限**：与目标无关的画面（噪声、纯色、条纹、渐变）不得被判成任何屏。
+    ///
+    /// 这条直接保护"宁停不乱点"：整套安全主张都建立在"识别不确定时落 Miss"之上，
+    /// 而 margin 唯一性判据正是为此设计。测试用五类典型干扰画面 × 多种子跑，要求
+    /// 命中数为零——一旦哪天有人把阈值调松或去掉 margin，这里会先炸。
+    #[test]
+    fn unrelated_frames_never_match_any_screen() {
+        let (fw, fh) = (1328u32, 610u32);
+        let short = fh as f64;
+        let (pw, ph) = (64u32, 48u32);
+
+        // 素材：从一帧裁一个结构化目标（模拟真实按钮）
+        let patch = badge(pw, ph, 0, 5);
+        let header = format!(
+            "name t_btn\nanchor rb\noffset -160 -120\nsize {} {}\nsearch 250\nthreshold 70\nmargin 10\nsrc {fw} {fh}\npatch {pw} {ph}\n\n",
+            permille(pw as f64, short),
+            permille(ph as f64, short),
+        );
+        let mut blob = header.into_bytes();
+        blob.extend_from_slice(&patch);
+        let set = TargetSet::from_blobs(vec![("t".into(), blob)]).unwrap();
+        let rules = ScreenRules::parse("btn_screen = all(t_btn)\n", &set).unwrap();
+        let q = HashMap::<String, Query>::new();
+
+        let mut frames: Vec<Vec<u8>> = Vec::new();
+        // 1) 纯色（含与素材同亮度的灰）
+        frames.push(vec![20u8; (fw * fh) as usize]);
+        frames.push(vec![128u8; (fw * fh) as usize]);
+        // 2) 白噪声
+        for seed in 0..6u64 {
+            let mut r = rng(seed * 7919 + 1);
+            frames.push(
+                (0..fw * fh).map(|_| (r() >> 33) as u8).collect(),
+            );
+        }
+        // 3) 高频竖条纹（最容易与结构化素材"撞形状"的干扰）
+        let mut stripes = vec![0u8; (fw * fh) as usize];
+        for y in 0..fh {
+            for x in 0..fw {
+                stripes[(y * fw + x) as usize] = if (x / 2) % 2 == 0 { 235 } else { 40 };
+            }
+        }
+        frames.push(stripes);
+        // 4) 渐变（低频、无结构）
+        let mut grad = vec![0u8; (fw * fh) as usize];
+        for y in 0..fh {
+            for x in 0..fw {
+                grad[(y * fw + x) as usize] = ((x * 255) / fw) as u8;
+            }
+        }
+        frames.push(grad);
+        // 5) 把目标原样画上、但整体位移到搜索域之外（"像但不在该在的地方"）
+        let mut shifted = vec![20u8; (fw * fh) as usize];
+        blit(&mut shifted, fw, &patch, pw, ph, 200.0, 150.0);
+        frames.push(shifted);
+
+        for (i, data) in frames.iter().enumerate() {
+            let f = Frame { luma: data, w: fw, h: fh };
+            let got = rules.identify(&set, &f, &q, None);
+            assert!(
+                got.screen.is_none(),
+                "第 {i} 号无关画面被误判为 {:?}（证据 {:?}）",
+                got.screen,
+                got.hits.iter().map(|(n, h)| (n.clone(), h.score, h.margin)).collect::<Vec<_>>()
+            );
+        }
+    }
+}
