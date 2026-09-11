@@ -12,6 +12,7 @@ pub mod farm;
 pub mod locate;
 pub mod lua_router;
 pub mod perception;
+pub mod percept;
 pub mod recruit;
 pub mod recruit_data;
 
@@ -269,3 +270,4 @@ mod tests {
         assert_eq!(m.still_frames(), 0);
     }
 }
+
