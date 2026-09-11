@@ -97,6 +97,13 @@ impl Router for LuaRouter {
         c.set("sanity", ctx.sanity).map_err(|e| e.to_string())?;
         c.set("round", ctx.round).map_err(|e| e.to_string())?;
         c.set("retries", ctx.retries).map_err(|e| e.to_string())?;
+        // 感知内容字段：脚本据此做内容相关决策（如招募选标签），
+        // 与 Rust 侧 Cond::FieldContains 同一份数据、同一套语义。
+        let fields = lua.create_table().map_err(|e| e.to_string())?;
+        for (i, f) in ctx.fields.iter().enumerate() {
+            fields.set(i + 1, f.as_str()).map_err(|e| e.to_string())?;
+        }
+        c.set("fields", fields).map_err(|e| e.to_string())?;
 
         // nil → None（无可用转移）；否则必须是完整路由行
         let out: Option<mlua::Table> = route.call((obs, c)).map_err(|e| format!("lua: {e}"))?;
@@ -157,7 +164,7 @@ mod tests {
             "function route(o) if o.screen == 'loop' then while true do end end return nil end",
         )
         .unwrap();
-        let ctx = Ctx { screen: None, sanity: None, round: 0, retries: 0 };
+        let ctx = Ctx { screen: None, sanity: None, round: 0, retries: 0, fields: &[] };
         let err = router
             .route(Some("loop"), &ctx)
             .expect_err("死循环应上抛预算错误");

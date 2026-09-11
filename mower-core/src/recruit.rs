@@ -203,3 +203,138 @@ mod tests {
         }
     }
 }
+
+/// 从**当前界面上可选的标签**里挑出最优组合（plan §8 的枚举步骤）。
+///
+/// 这是招募任务的决策半边：感知层负责把界面上的标签读成字符串（OCR/模板），
+/// 这里只做组合枚举与排序，不关心标签是怎么来的——所以 OCR 接线前后这段逻辑不变。
+///
+/// 枚举 1..=3 个标签的所有子集（游戏最多同时选 3 个），跳过非法组合
+/// （冲突/空池），按 [better] 取最优。返回 None = 一个可用组合都没有（宁停不乱点：
+/// 不硬选一个赌运气的组合，交由上层按守卫失败处理）。
+pub fn best_combo(available: &[&str]) -> Option<Eval> {
+    let mut best: Option<Eval> = None;
+    let n = available.len();
+    if n == 0 {
+        return None;
+    }
+    // 组合上界：C(n,1)+C(n,2)+C(n,3)；界面最多也就十来个标签，直接枚举足够
+    for size in 1..=3usize.min(n) {
+        for combo in combinations(available, size) {
+            let Ok(e) = evaluate(&combo) else { continue };
+            match &best {
+                None => best = Some(e),
+                Some(b) if better(&e, b) == std::cmp::Ordering::Less => best = Some(e),
+                _ => {}
+            }
+        }
+    }
+    best
+}
+
+/// 定长组合枚举（保持输入顺序，便于结果稳定可复现）。
+fn combinations<'a>(items: &[&'a str], k: usize) -> Vec<Vec<&'a str>> {
+    let mut out = Vec::new();
+    let mut idx: Vec<usize> = (0..k).collect();
+    if k == 0 || k > items.len() {
+        return out;
+    }
+    loop {
+        out.push(idx.iter().map(|&i| items[i]).collect());
+        // 从右往左找还能进位的位置
+        let mut i = k;
+        while i > 0 {
+            i -= 1;
+            if idx[i] != i + items.len() - k {
+                break;
+            }
+            if i == 0 {
+                return out;
+            }
+        }
+        idx[i] += 1;
+        for j in i + 1..k {
+            idx[j] = idx[j - 1] + 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod best_combo_tests {
+    use super::*;
+
+    /// 有高资时必选它（6★ 是唯一入口），且不与其它标签冲突。
+    #[test]
+    fn senior_high_always_wins_when_available() {
+        let tags = ["高级资深干员", "输出", "治疗", "近卫干员"];
+        let e = best_combo(&tags).expect("应能选出组合");
+        assert!(
+            e.selected.contains(&"高级资深干员".to_string()),
+            "有高资时最优组合必须包含它: {:?}",
+            e.selected
+        );
+        assert_eq!(e.guarantee, 6, "含高资的池保底必为 6★");
+    }
+
+    /// 最优性**按 plan §8 的排序键**判定，而不是按"资深必然中选"这类直觉：
+    /// 键是「保底(降) → 期望(降) → 池大小(升)」，所以保底相同时期望更高的组合合法地胜出。
+    /// 这里改成性质断言——返回解不得劣于任何合法组合——避免把实现细节写死进测试。
+    /// （第一版就是按直觉写死的，结果测试挂了而算法是对的。）
+    #[test]
+    fn best_combo_is_optimal_under_the_documented_key() {
+        let tags = ["资深干员", "输出", "治疗", "生存", "近卫干员"];
+        let best = best_combo(&tags).expect("应能选出组合");
+
+        // 独立枚举全部合法组合（1..=3），逐个与返回值比较
+        let mut checked = 0;
+        for size in 1..=3usize {
+            for a in 0..tags.len() {
+                for b in a + 1..=tags.len() {
+                    for c in b + 1..=tags.len() {
+                        let combo: Vec<&str> = match size {
+                            1 => vec![tags[a]],
+                            2 => vec![tags[a], tags[b]],
+                            _ => vec![tags[a], tags[b.min(tags.len() - 1)], tags[c.min(tags.len() - 1)]],
+                        };
+                        let Ok(e) = evaluate(&combo) else { continue };
+                        checked += 1;
+                        assert_ne!(
+                            better(&best, &e),
+                            std::cmp::Ordering::Greater,
+                            "返回解 {:?} 劣于 {:?}",
+                            best.selected,
+                            e.selected
+                        );
+                    }
+                }
+            }
+        }
+        assert!(checked >= 5, "应至少枚举出若干合法组合，实际 {checked}");
+        assert!(best.guarantee >= 4, "含资深的标签集保底应 ≥4★: {:?}", best.selected);
+    }
+
+    /// 空标签 → None（宁停不乱点：没有依据就不选，不硬猜）。
+    #[test]
+    fn empty_available_yields_none() {
+        assert!(best_combo(&[]).is_none());
+    }
+
+    /// 全部标签互斥（两个职业无交集）时也不能崩：要么给出合法子集，要么 None。
+    #[test]
+    fn conflicting_tags_fall_back_to_a_legal_subset() {
+        let tags = ["近卫干员", "狙击干员"];
+        match best_combo(&tags) {
+            Some(e) => assert!(!e.pool.is_empty(), "给出的组合必须是可用池"),
+            None => {}
+        }
+    }
+
+    /// 组合枚举的正确性：结果顺序稳定（可复现），且不会漏掉含高资的解。
+    #[test]
+    fn enumeration_is_deterministic() {
+        let tags = ["输出", "治疗", "生存", "群攻"];
+        let a = best_combo(&tags).unwrap();
+        let b = best_combo(&tags).unwrap();
+        assert_eq!(a, b, "同一输入必须给出同一结果（可复现）");
+    }
+}

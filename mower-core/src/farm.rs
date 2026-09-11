@@ -58,6 +58,13 @@ pub enum Cond {
     /// 本屏连续未推进次数 < 上限（发出动作后 settle 窗口过了仍停在本屏则 +1；
     /// 到达预期屏或跳到其他屏则清零。轮播归位序列靠它逐边推进）
     RetriesBelow(u32),
+    /// 本帧的「内容字段」里包含该值——**决策层消费感知内容**的唯一出口。
+    ///
+    /// 为什么要它：route 表此前只看得到屏名/理智/轮数/重试次数，于是任何
+    /// "看内容做决定"的任务（招募选标签、基建排班、领奖挑项目）都只能靠给引擎
+    /// 加分支——那正是 ADR-0003 禁止的方向。字段由感知层填（OCR/模板/规则），
+    /// 决策层只做**封闭枚举上的比较**，不引入闭包与脚本。
+    FieldContains(&'static str),
 }
 
 impl Cond {
@@ -69,6 +76,7 @@ impl Cond {
             Cond::SanityAtLeast(n) => ctx.sanity.map(|s| s >= *n as i64).unwrap_or(true),
             Cond::RoundBelow(n) => ctx.round < *n,
             Cond::RetriesBelow(n) => ctx.retries < *n,
+            Cond::FieldContains(v) => ctx.fields.iter().any(|f| f == v),
         }
     }
 }
@@ -80,6 +88,9 @@ pub struct Ctx<'a> {
     pub sanity: Option<i64>,
     pub round: u32,
     pub retries: u32,
+    /// 本帧的感知内容字段（如招募界面读到的标签名）。空切片 = 无内容信息，
+    /// 此时 FieldContains 一律为假（宁停不乱点：没有依据就不放行）。
+    pub fields: &'a [String],
 }
 
 // ---------- 2. 声明式转移表 ----------
@@ -203,6 +214,15 @@ pub struct TaskDef {
     pub dismiss_tap_px: (u32, u32),
     /// 一轮完成的到达屏（回到导航）
     pub done_screens: &'static [&'static str],
+    /// 到达即「整轮完成」的屏，**不依赖结算/等待阶段**。
+    ///
+    /// 为什么需要单独一个字段：`done_screens` 的"一轮完成"目前只在退出阶段
+    /// （结算连点后回到地图）被判定——那是"打一局"形状的产物。没有战斗/结算
+    /// 形状的任务（招募：看标签→选→确认，一次就是一轮）永远不会进入退出阶段，
+    /// 于是轮数永不增长、永远到不了 Done。写第二个任务形状的测试时立刻暴露了这点。
+    ///
+    /// 农场任务留空（轮数仍由结算路径计），因此对现有行为零影响。
+    pub complete_screens: &'static [&'static str],
     /// 预算止付闸：到达这些屏且计数不足 → 收工（开战前最后闸口）
     pub budget_gates: &'static [&'static str],
 }
@@ -216,6 +236,8 @@ pub static FARM_1_7: TaskDef = TaskDef {
     dismiss_tap_px: (1300, 610),
     done_screens: &["ep01_map", "home"],
     budget_gates: &["stage_detail", "squad"],
+    // 留空：农场的轮数仍由"结算后回到地图"计（见 complete_screens 的说明）
+    complete_screens: &[],
 };
 
 /// 任务注册表：UniFFI 按 id 选取；未注册任务拒绝启动（宁停不乱点）。
@@ -482,7 +504,7 @@ impl FarmFSM {
 
     /// 每帧推进。FSM 只在有新观测时被调用；动作发出后进入等待核验窗口。
     pub fn on_obs(&mut self, obs: Obs, now_ms: u64) -> Decision {
-        self.on_obs_view(obs, now_ms, None)
+        self.on_obs_view_fields(obs, now_ms, None, &[])
     }
 
     /// 同 [on_obs]，附本帧感知面（TapTpl 定位解算需要；纯逻辑测试传 None）。
@@ -491,6 +513,18 @@ impl FarmFSM {
         obs: Obs,
         now_ms: u64,
         view: Option<&crate::percept::PerceptView>,
+    ) -> Decision {
+        self.on_obs_view_fields(obs, now_ms, view, &[])
+    }
+
+    /// 带「感知内容字段」的观测入口：内容依赖型任务（招募选标签等）走这里。
+    /// 字段由感知层填，决策层只在封闭枚举上比较（见 [Cond::FieldContains]）。
+    pub fn on_obs_view_fields(
+        &mut self,
+        obs: Obs,
+        now_ms: u64,
+        view: Option<&crate::percept::PerceptView>,
+        fields: &[String],
     ) -> Decision {
         match self.phase {
             Phase::Done => Decision {
@@ -503,7 +537,7 @@ impl FarmFSM {
             },
             Phase::Wait => self.on_wait(obs, now_ms),
             Phase::Dismiss => self.on_dismiss(obs, now_ms),
-            Phase::Nav => self.on_nav(obs, now_ms, view),
+            Phase::Nav => self.on_nav(obs, now_ms, view, fields),
         }
     }
 
@@ -514,6 +548,7 @@ impl FarmFSM {
         obs: Obs,
         now_ms: u64,
         view: Option<&crate::percept::PerceptView>,
+        fields: &[String],
     ) -> Decision {
         // 预算闸：到达声明屏且计数不足 → 收工（多闸防漏——单闸失败后
         // 守卫不满足会落入「无可用转移」死等，永远到不了收工）
@@ -526,6 +561,28 @@ impl FarmFSM {
                 action: Action::DoNothing,
                 note: format!("预算不足（剩 {:?} < {}），收工", self.count, self.config.cost_per_round),
             };
+        }
+
+        // 「到达即完成」的屏：不依赖结算/等待阶段，直接计一轮（无战斗形状的任务靠它收工）
+        if let Some(s) = obs.screen {
+            if self.def.complete_screens.contains(&s) {
+                self.round += 1;
+                self.retries = 0;
+                self.last_edge = None;
+                self.issued_same_edge = 0;
+                if self.round >= self.config.max_rounds {
+                    self.phase = Phase::Done;
+                    self.stop_reason = Some(StopReason::RoundsDone);
+                    return Decision {
+                        action: Action::DoNothing,
+                        note: format!("完成 {} 轮（验收 {}）", self.round, self.config.max_rounds),
+                    };
+                }
+                return Decision {
+                    action: Action::DoNothing,
+                    note: format!("第 {} 轮完成，继续", self.round),
+                };
+            }
         }
 
         let Some(screen) = obs.screen else {
@@ -610,6 +667,7 @@ impl FarmFSM {
             sanity: self.count,
             round: self.round,
             retries: self.retries,
+            fields,
         };
         let matched = self.router.route(obs.screen, &ctx);
 
@@ -962,7 +1020,19 @@ impl FarmEngine {
     /// 每帧喂观测。`screen` 为 None 表示未识别（未知屏）。纯逻辑测试与
     /// "识别在别处完成"的场景用；真机路径走 [Self::on_frame]。
     pub fn on_obs(&self, screen: Option<String>, changed: bool, now_ms: u64) -> FarmTick {
-        self.on_obs_impl(screen, changed, now_ms, None)
+        self.on_obs_impl(screen, changed, now_ms, None, Vec::new())
+    }
+
+    /// 带「感知内容字段」的观测：内容依赖型任务（招募选标签、基建排班等）走这里。
+    /// 字段来源可以是 OCR、模板判定或屏幕规则，引擎不关心——它只在封闭枚举上比较。
+    pub fn on_obs_fields(
+        &self,
+        screen: Option<String>,
+        changed: bool,
+        now_ms: u64,
+        fields: Vec<String>,
+    ) -> FarmTick {
+        self.on_obs_impl(screen, changed, now_ms, None, fields)
     }
 
     /// 每帧喂完整帧：**识别与定位都在 Rust 内完成**（ADR-0004）。
@@ -977,7 +1047,7 @@ impl FarmEngine {
     ) -> FarmTick {
         if frame.len() != width as usize * height as usize * 4 {
             // 尺寸不符 = 本帧无感知面（不做任何识别，也不中止决策）
-            return self.on_obs_impl(None, changed, now_ms, None);
+            return self.on_obs_impl(None, changed, now_ms, None, Vec::new());
         }
         // 期望屏优先：FSM 知道上一步要去哪，先判它既省算力也缩小误判面
         let expected = self.inner.lock().unwrap().expected_screen().map(|s| s.to_string());
@@ -985,7 +1055,7 @@ impl FarmEngine {
         let f = crate::percept::Frame { luma: &luma, w: width, h: height };
         let got = self.rules.identify(&self.targets, &f, &std::collections::HashMap::new(), expected.as_deref());
         let view = crate::percept::PerceptView { frame: f, set: &self.targets };
-        self.on_obs_impl(got.screen, changed, now_ms, Some(view))
+        self.on_obs_impl(got.screen, changed, now_ms, Some(view), Vec::new())
     }
 
     pub fn phase(&self) -> String {
@@ -1024,12 +1094,14 @@ impl FarmEngine {
         changed: bool,
         now_ms: u64,
         view: Option<crate::percept::PerceptView>,
+        fields: Vec<String>,
     ) -> FarmTick {
         let mut fsm = self.inner.lock().unwrap();
-        let d = fsm.on_obs_view(
+        let d = fsm.on_obs_view_fields(
             Obs { screen: screen.as_deref(), changed, now_ms },
             now_ms,
             view.as_ref(),
+            &fields,
         );
         let tick = tick_of(&fsm, d, screen.as_deref());
         drop(fsm);
@@ -1089,7 +1161,7 @@ mod tests {
             let d = at(&mut f, screen, &mut now);
 
             // 期望：该屏首个 when 在当前上下文成立的边
-            let ctx = Ctx { screen: Some(screen), sanity: Some(999), round: 0, retries: 0 };
+            let ctx = Ctx { screen: Some(screen), sanity: Some(999), round: 0, retries: 0, fields: &[] };
             let expect = NAV_1_7
                 .iter()
                 .find(|tr| tr.from == screen && tr.when.eval(&ctx))
@@ -1130,7 +1202,7 @@ mod tests {
     /// 守卫条件本身的穷举测试（纯函数，无副作用）
     #[test]
     fn cond_eval_is_pure_and_correct() {
-        let ctx = Ctx { screen: Some("home"), sanity: Some(30), round: 2, retries: 1 };
+        let ctx = Ctx { screen: Some("home"), sanity: Some(30), round: 2, retries: 1, fields: &[] };
         assert!(Cond::Always.eval(&ctx));
         assert!(Cond::ScreenIs("home").eval(&ctx));
         assert!(!Cond::ScreenIs("terminal").eval(&ctx));
@@ -1636,7 +1708,7 @@ mod lua_router_tests {
         for &screen in &screens {
             for retries in 0..=5u32 {
                 for sanity in [None, Some(3i64), Some(999)] {
-                    let ctx = Ctx { screen: Some(screen), sanity, round: 1, retries };
+                    let ctx = Ctx { screen: Some(screen), sanity, round: 1, retries, fields: &[] };
                     assert_eq!(
                         stat.route(Some(screen), &ctx),
                         lua.route(Some(screen), &ctx),
@@ -1646,7 +1718,7 @@ mod lua_router_tests {
             }
         }
         // 未识别屏：双方都应返回 None
-        let ctx = Ctx { screen: None, sanity: Some(99), round: 0, retries: 0 };
+        let ctx = Ctx { screen: None, sanity: Some(99), round: 0, retries: 0, fields: &[] };
         assert_eq!(stat.route(None, &ctx), lua.route(None, &ctx));
         assert_eq!(stat.route(None, &ctx), Ok(None));
     }
@@ -2023,5 +2095,131 @@ mod stop_reason_tests {
         }
         assert!(!StopReason::UnknownScreen.is_expected());
         assert!(!StopReason::StepStuck.is_expected());
+    }
+}
+
+#[cfg(test)]
+mod content_task_tests {
+    use super::*;
+
+    /// 一个**结构完全不同**的第二个任务：没有导航循环、没有战斗等待、没有结算，
+    /// 决策完全由"感知内容字段"驱动。它存在的意义是证明 ADR-0003 的核心主张——
+    /// **新增任务 = 新增 TaskDef + 边表，引擎一行不改**。
+    ///
+    /// 招募就是这种形状：看界面上的标签列表做选择（标签由 OCR/模板填进字段），
+    /// 选完点确认就结束。这里用一个玩具任务把形状固定下来，等 OCR 接线后把真实
+    /// 屏名与坐标填进去即可。
+    static CONTENT_TASK: TaskDef = TaskDef {
+        name: "content_like_recruit",
+        nav: &[
+            // 有"高级资深干员"标签 → 走 6★ 组合分支
+            Transition {
+                from: "recruit",
+                when: Cond::FieldContains("高级资深干员"),
+                act: NavAct::Tap { x: 100, y: 100 },
+                to: "picked_six",
+                settle_ms: 300,
+            },
+            // 否则走常规组合（默认分支放最后）
+            Transition {
+                from: "recruit",
+                when: Cond::Always,
+                act: NavAct::Tap { x: 200, y: 200 },
+                to: "picked_normal",
+                settle_ms: 300,
+            },
+        ],
+        wait_screens: &[],
+        dismiss_screens: &[],
+        dismiss_tap_px: (0, 0),
+        done_screens: &["picked_six", "picked_normal"],
+        budget_gates: &[],
+        complete_screens: &["picked_six", "picked_normal"],
+    };
+
+    fn drive(fields: &[&str]) -> (Decision, Phase) {
+        let mut f = FarmFSM::new(&CONTENT_TASK, FarmConfig::default(), 0);
+        let fields: Vec<String> = fields.iter().map(|s| s.to_string()).collect();
+        let d = f.on_obs_view_fields(
+            Obs { screen: Some("recruit"), changed: true, now_ms: 1_000 },
+            1_000,
+            None,
+            &fields,
+        );
+        (d, f.phase)
+    }
+
+    /// 同一屏、同一引擎，仅凭内容字段走出不同的边。
+    #[test]
+    fn content_fields_select_different_edges() {
+        let (d, _) = drive(&["高级资深干员", "输出"]);
+        assert_eq!(d.action, tap_px(100, 100), "读到高资标签应走 6★ 分支");
+
+        let (d, _) = drive(&["输出", "治疗"]);
+        assert_eq!(d.action, tap_px(200, 200), "没有高资应走常规分支");
+    }
+
+    /// **没有内容就不放行**：字段为空时 FieldContains 一律为假，落到默认分支；
+    /// 这正是"宁停不乱点"在内容依赖场景下的落点（拿不到标签就不赌高资）。
+    #[test]
+    fn empty_fields_never_satisfy_content_conditions() {
+        let ctx = Ctx { screen: Some("recruit"), sanity: None, round: 0, retries: 0, fields: &[] };
+        assert!(!Cond::FieldContains("高级资深干员").eval(&ctx));
+        let (d, _) = drive(&[]);
+        assert_eq!(d.action, tap_px(200, 200), "无内容应落默认分支，而不是猜高资");
+    }
+
+    /// 第二个任务能跑到终态：说明"一轮完成"的收尾逻辑对非农场形状同样成立。
+    #[test]
+    fn second_task_shape_reaches_done_without_engine_changes() {
+        let mut f = FarmFSM::new(
+            &CONTENT_TASK,
+            FarmConfig { max_rounds: 1, ..Default::default() },
+            0,
+        );
+        let mut now = 0u64;
+        let fields = vec!["高级资深干员".to_string()];
+        now += 1_000;
+        f.on_obs_view_fields(
+            Obs { screen: Some("recruit"), changed: true, now_ms: now },
+            now,
+            None,
+            &fields.clone(),
+        );
+        now += 1_000;
+        f.on_obs(Obs { screen: Some("picked_six"), changed: true, now_ms: now }, now);
+        assert_eq!(f.phase, Phase::Done);
+        assert_eq!(f.stop_reason(), Some(StopReason::RoundsDone));
+    }
+
+    /// Lua 与静态表在 `FieldContains` 上语义必须一致（脚本读 `c.fields`）。
+    /// 否则"实验分支与主线等价"这句话在内容依赖任务上就不成立。
+    #[test]
+    fn lua_and_static_agree_on_field_conditions() {
+        const SCRIPT: &str = r#"
+function route(o, c)
+  if o.screen ~= "recruit" then return nil end
+  for _, f in ipairs(c.fields or {}) do
+    if f == "高级资深干员" then return tap_px(100, 100, "picked_six", 300) end
+  end
+  return tap_px(200, 200, "picked_normal", 300)
+end
+"#;
+        let mut lua = crate::lua_router::LuaRouter::new(SCRIPT).unwrap();
+        let mut stat = StaticRouter::new(&CONTENT_TASK);
+        for fields in [vec![], vec!["输出".to_string()], vec!["高级资深干员".to_string()]] {
+            let ctx = Ctx {
+                screen: Some("recruit"),
+                sanity: Some(30),
+                round: 0,
+                retries: 0,
+                fields: &fields,
+            };
+            assert_eq!(
+                stat.route(Some("recruit"), &ctx),
+                lua.route(Some("recruit"), &ctx),
+                "fields={fields:?} 时静态表与 Lua 路由不一致"
+            );
+        }
     }
 }
