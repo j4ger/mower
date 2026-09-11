@@ -1324,6 +1324,109 @@ end
         assert_eq!(f.rounds_done(), 2);
     }
 }
+    /// 三轮端到端走查：路由动作、预算扣减、结算节流、终止条件。
+    ///
+    /// 这是**决策层的端到端回归**。刚把"决策↔感知"契约整体换掉，此前只有单元测试护着；
+    /// 而真机上真正费时间的 bug（轮播不推进会卡死、结算连点、预算不扣、轮数不涨）
+    /// 都只在"多轮连续走"时才暴露。
+    #[test]
+    fn three_round_walk_tracks_route_budget_and_terminates() {
+        let max_rounds = 3u32;
+        let initial = 100u32;
+        let mut f = FarmFSM::new(
+            &FARM_1_7,
+            FarmConfig { max_rounds, initial_count: Some(initial), ..Default::default() },
+            0,
+        );
+        let cost = f.config.cost_per_round as i64;
+        let mut now = 0u64;
+        let mut dismiss_taps: Vec<u64> = Vec::new();
+        let mut stray_taps: Vec<(f64, f64)> = Vec::new();
+
+        // 允许出现的点击：路由表里所有 Tap 边 + 结算连点位（其余一律算"乱点"）
+        let mut allowed: Vec<(f64, f64)> = NAV_1_7
+            .iter()
+            .filter_map(|tr| match tr.act.route_act() {
+                RouteAct::Act(Action::Tap { x, y }) => Some((x, y)),
+                _ => None,
+            })
+            .collect();
+        if let Action::Tap { x, y } = tap_px(FARM_1_7.dismiss_tap_px.0, FARM_1_7.dismiss_tap_px.1) {
+            allowed.push((x, y));
+        }
+
+        let mut feed = |f: &mut FarmFSM, screen: &str, now: &mut u64, dt: u64| {
+            *now += dt;
+            f.on_obs(Obs { screen: Some(screen), changed: true, now_ms: *now }, *now)
+        };
+
+        for round in 0..max_rounds {
+            // 首轮从主页一路导航；之后每轮从地图接着打（真机实测就是这样循环）
+            let mut screens: Vec<&str> = Vec::new();
+            if round == 0 {
+                screens.extend(["home", "terminal", "maintheme", "ep_intro", "ep00_map", "ep01_intro"]);
+            }
+            screens.extend(["ep01_map", "stage_detail", "squad"]);
+            for s in screens {
+                let d = feed(&mut f, s, &mut now, 5_000);
+                assert!(
+                    !matches!(d.action, Action::PauseCapture),
+                    "第 {round} 轮 {s} 屏意外停机：{}",
+                    d.note
+                );
+                if let Action::Tap { x, y } = d.action {
+                    if !allowed.iter().any(|(ax, ay)| (ax - x).abs() < 1e-6 && (ay - y).abs() < 1e-6) {
+                        stray_taps.push((x, y));
+                    }
+                }
+            }
+            // 战斗：等待期不打断；结算页按 1.5s 节流点击；回到地图收尾计轮
+            feed(&mut f, "battle", &mut now, 5_000);
+            feed(&mut f, "battle", &mut now, 30_000);
+            let d = feed(&mut f, "settlement", &mut now, 2_000);
+            assert!(
+                !matches!(d.action, Action::PauseCapture),
+                "第 {round} 轮进结算意外停机：{}",
+                d.note
+            );
+            for _ in 0..8 {
+                let d = feed(&mut f, "settlement", &mut now, 1_000);
+                if matches!(d.action, Action::Tap { .. }) {
+                    dismiss_taps.push(now);
+                }
+            }
+            let d = feed(&mut f, "ep01_map", &mut now, 5_000);
+            assert!(
+                !matches!(d.action, Action::PauseCapture),
+                "第 {round} 轮回到地图意外停机：{}",
+                d.note
+            );
+            if let Action::Tap { x, y } = d.action {
+                if !allowed.iter().any(|(ax, ay)| (ax - x).abs() < 1e-6 && (ay - y).abs() < 1e-6) {
+                    stray_taps.push((x, y));
+                }
+            }
+        }
+
+        assert_eq!(f.phase, Phase::Done, "三轮走完应完成收工");
+        assert_eq!(f.rounds_done(), max_rounds, "轮数应记满");
+        assert_eq!(
+            f.count_estimate(),
+            Some(initial as i64 - (max_rounds as i64) * cost),
+            "理智应按轮扣减（每轮 {cost}）"
+        );
+        assert!(stray_taps.is_empty(), "出现了路由表外的点击: {stray_taps:?}");
+        // 结算连点必须被节流：先确认确实发生了多次点击（否则下面的窗口比较是空转），
+        // 再断言相邻两次点击间隔不小于节流窗口
+        assert!(
+            dismiss_taps.len() >= 2,
+            "走查里结算点击只有 {} 次，无法验证节流",
+            dismiss_taps.len()
+        );
+        for w in dismiss_taps.windows(2) {
+            assert!(w[1] - w[0] >= DISMISS_TAP_INTERVAL_MS, "结算点击未节流: {:?}", (w[0], w[1]));
+        }
+    }
 #[cfg(test)]
 mod ffi_tests {
     use super::*;

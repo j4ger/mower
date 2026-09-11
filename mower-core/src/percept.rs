@@ -1113,7 +1113,7 @@ mod tests {
     /// `unit` 是**方块边长（像素）**，必须随缩放一起变——真实 UI 放大时图案也放大；
     /// 若方块边长固定，画出来的就不是"同一元素的不同尺寸渲染"而是另一种图案，
     /// 匹配当然失败（这个坑测试自己踩过一次，别改回去）。
-    fn badge(w: u32, h: u32, phase: i32, unit: u32) -> Vec<u8> {
+    pub(super) fn badge(w: u32, h: u32, phase: i32, unit: u32) -> Vec<u8> {
         let u = unit.max(1);
         let mut v = vec![20u8; (w * h) as usize];
         for y in 0..h {
@@ -1132,7 +1132,7 @@ mod tests {
         v
     }
 
-    fn blit(frame: &mut [u8], fw: u32, patch: &[u8], pw: u32, ph: u32, cx: f64, cy: f64) {
+    pub(super) fn blit(frame: &mut [u8], fw: u32, patch: &[u8], pw: u32, ph: u32, cx: f64, cy: f64) {
         let ox = (cx - pw as f64 / 2.0).round().max(0.0) as u32;
         let oy = (cy - ph as f64 / 2.0).round().max(0.0) as u32;
         for y in 0..ph {
@@ -1142,7 +1142,7 @@ mod tests {
         }
     }
 
-    fn permille(px: f64, src_short: f64) -> i32 {
+    pub(super) fn permille(px: f64, src_short: f64) -> i32 {
         (px / src_short * 1000.0).round() as i32
     }
 
@@ -1363,5 +1363,86 @@ mod tests {
         // 反向：期望 a 但不成立（因为 t_badge 在场，not 为假）→ 落到 b
         let got2 = rules.identify(&set, &f, &HashMap::new(), Some("a"));
         assert_eq!(got2.screen.as_deref(), Some("b"));
+    }
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::tests::{badge, blit, permille};
+    use super::*;
+    use std::time::Instant;
+
+    /// 性能预算实测：**默认忽略**，用
+    /// `cargo test --release -- --ignored --nocapture perf_` 显式跑。
+    ///
+    /// 为什么需要它：识别从"一次哈希投票"变成"每帧 N 个目标 × 金字塔搜索"，这是本次
+    /// 重构**新引入的成本**。真机 LOW 档帧预算 250ms/帧，若一帧识别就吃掉大半，多目标
+    /// 场景会卡顿（进而影响采集与游戏帧率）。先在本机把量级量出来，别等上机才发现。
+    #[test]
+    #[ignore]
+    fn perf_identify_at_real_frame_size() {
+        let (fw, fh) = (1328u32, 610u32);
+        let short = fh as f64;
+        // 6 个目标分布在常见锚点；素材就从这一帧裁（所以必然命中，测的是纯搜索成本）
+        let specs: [(&str, &str, i32, i32); 6] = [
+            ("t0", "rb", -200, -150),
+            ("t1", "rt", -300, 200),
+            ("t2", "c", -400, -300),
+            ("t3", "lb", 200, -150),
+            ("t4", "lt", 300, 200),
+            ("t5", "bc", -600, -150),
+        ];
+        let (pw, ph) = (64u32, 48u32);
+        let mut frame = vec![20u8; (fw * fh) as usize];
+        let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+        for (i, (name, anchor, dx, dy)) in specs.iter().enumerate() {
+            let patch = badge(pw, ph, i as i32, 5);
+            let header = format!(
+                "name {name}\nanchor {anchor}\noffset {dx} {dy}\nsize {} {}\nsearch 250\nthreshold 70\nmargin 5\nsrc {fw} {fh}\npatch {pw} {ph}\n\n",
+                permille(pw as f64, short),
+                permille(ph as f64, short),
+            );
+            let mut b = header.into_bytes();
+            b.extend_from_slice(&patch);
+            blobs.push(("bench".to_string(), b));
+            let (ax, ay) = Anchor::parse(anchor).unwrap().point(fw as f64, fh as f64);
+            let cx = ax + *dx as f64 / 1000.0 * short;
+            let cy = ay + *dy as f64 / 1000.0 * short;
+            blit(&mut frame, fw, &patch, pw, ph, cx, cy);
+        }
+        let set = TargetSet::from_blobs(blobs).unwrap();
+        // 5 屏规则，每屏 2 个目标（含 not）——贴近真机形态
+        let rules_text = "s0 = all(t0, t1)\ns1 = all(t2, not(t0))\ns2 = all(t3, t4)\ns3 = all(t5, not(t2))\ns4 = all(t0, t5)\n";
+        let rules = ScreenRules::parse(rules_text, &set).unwrap();
+        let f = Frame { luma: &frame, w: fw, h: fh };
+        let q = HashMap::<String, Query>::new();
+
+        let iters = 30;
+
+        // 真·最坏情况：**什么都没有**的帧（未知屏）→ 规则全部不成立、
+        // 每个目标都要走完整个金字塔搜索。漏掉这一档会把成本低估成"一条规则的钱"
+        // （第一版就量错了：两条路径都在第一条规则早停，数字一样）。
+        let blank = vec![20u8; (fw * fh) as usize];
+        let fb = Frame { luma: &blank, w: fw, h: fh };
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let got = rules.identify(&set, &fb, &q, None);
+            assert!(got.screen.is_none(), "空白帧不该识别出屏幕");
+        }
+        let worst_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        // 常态：期望屏优先，且期望成立 → 早停（真机上大部分帧属于这一档）
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            let got = rules.identify(&set, &f, &q, Some("s2"));
+            assert_eq!(got.screen.as_deref(), Some("s2"));
+        }
+        let fast_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        println!("帧 {fw}×{fh} / {} 目标 / {} 屏：未知屏(全规则) {worst_ms:.1}ms，期望优先 {fast_ms:.1}ms", set.len(), rules.screens().len());
+        // 门槛取 LOW 档帧预算（250ms）的一半：识别只是一帧工作的一部分，
+        // 超过就说明该上位置缓存或预筛，而不是等真机卡顿。
+        assert!(worst_ms < 125.0, "最坏情况超预算：{worst_ms:.1}ms");
+        assert!(fast_ms < 125.0, "期望优先路径超预算：{fast_ms:.1}ms");
     }
 }
