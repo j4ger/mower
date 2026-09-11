@@ -75,6 +75,11 @@ object RuntimeBus {
         val line = LogLine(System.currentTimeMillis(), text)
         _state.update { s -> s.copy(events = (s.events + line).takeLast(MAX_EVENTS)) }
     }
+
+    /** 清空事件流水（调试页"清空"按钮；CLI 侧没有对应命令，属界面便利）。 */
+    fun clearEvents() {
+        _state.update { s -> s.copy(events = emptyList()) }
+    }
 }
 
 /** 农场阶段 → 中文标签（面板状态卡与常驻通知共用同一映射）。 */
@@ -85,4 +90,23 @@ fun phaseLabel(phase: String): String = when (phase) {
     "done" -> "已完成"
     "failsafe" -> "已停机（需人工介入）"
     else -> "准备中"
+}
+
+/**
+ * 状态字形：一个汉字概括"现在在做什么"。
+ *
+ * 悬浮球只有 46dp，放不下整句，但那个字必须与面板的标题同源——否则状态一多两处
+ * 就会各说各的（今天悬浮球显示"待"、面板显示"待命"这种，还能对得上；再多几种
+ * 状态必然错位）。放在这里当单一真相源。
+ */
+fun statusGlyph(s: RuntimeState): String = when {
+    s.border == BorderMode.FAIL_SAFE -> "停"
+    s.interactive -> "缓"
+    !s.capturing -> "待"
+    s.farmPhase == "wait" -> "战"
+    s.farmPhase == "dismiss" -> "结"
+    s.farmPhase == "done" -> "完"
+    s.farmPhase == "failsafe" -> "停"
+    s.farmPhase.isEmpty() -> "捕"
+    else -> "导"
 }

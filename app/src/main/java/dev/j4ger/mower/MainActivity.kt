@@ -7,6 +7,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -19,11 +20,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.j4ger.mower.capture.CaptureService
 import dev.j4ger.mower.core.MowerCore
@@ -129,17 +133,30 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun PanelRoot() {
     var tab by remember { mutableIntStateOf(0) }
+    val state by dev.j4ger.mower.RuntimeBus.state.collectAsState()
+    val (statusTitle, statusSub) = dev.j4ger.mower.ui.statusSummary(state)
     Scaffold(
         topBar = {
             TopAppBar(
+                // 顶栏带上状态：切到调试页时也看得见"现在在做什么"（
+                // 之前状态只在运行页，调试时反而只能靠猜）
                 title = {
-                    Column {
-                        Text("除草机", fontWeight = FontWeight.Bold, fontSize = 20.sp)
-                        Text(
-                            "mower-core v" + MowerCore.version,
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        dev.j4ger.mower.ui.StatusOrb(
+                            dev.j4ger.mower.statusGlyph(state),
+                            dev.j4ger.mower.ui.stateColor(state.border),
+                            size = 34,
                         )
+                        Column(modifier = Modifier.padding(start = 12.dp)) {
+                            Text(statusTitle, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                            Text(
+                                "mower-core v" + MowerCore.version + " · " + statusSub,
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 },
             )
