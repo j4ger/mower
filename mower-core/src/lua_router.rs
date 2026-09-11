@@ -63,6 +63,28 @@ impl LuaRouter {
 }
 
 const HELPERS: &str = r#"
+-- 锚定坐标（与 Rust 侧 Pos::Rel 同一套算式）：anchor 含 l/r 定横向、含 t/b 定纵向，
+-- 否则居中；dx/dy 为**短边千分比**偏移。界面框体用这个，跨宽高比稳定。
+-- FRAME_W/FRAME_H 由 Rust 侧每次调用前按当帧尺寸写入。
+-- 锚点 → 横/纵向比例。**故意不用 string 库**：砂箱只放了 TABLE|MATH，
+-- string.find 在那里是 nil（踩过一次）——所以这里用查表，零库依赖。
+local AX = { lt = 0, lc = 0, lb = 0, c = 0.5, tc = 0.5, bc = 0.5, rt = 1, rc = 1, rb = 1 }
+local AY = { lt = 0, tc = 0, rt = 0, lc = 0.5, c = 0.5, rc = 0.5, lb = 1, bc = 1, rb = 1 }
+local function rel_pt(anchor, dx, dy)
+  local s = math.min(FRAME_W, FRAME_H)
+  local ax = (AX[anchor] or 0.5) * FRAME_W
+  local ay = (AY[anchor] or 0.5) * FRAME_H
+  return (ax + dx / 1000 * s) / FRAME_W, (ay + dy / 1000 * s) / FRAME_H
+end
+tap_rel = function(anchor, dx, dy, to, settle_ms)
+  local x, y = rel_pt(anchor, dx, dy)
+  return { action = "tap", x = x, y = y, to = to, settle_ms = settle_ms }
+end
+swipe_rel = function(a0, dx0, dy0, a1, dx1, dy1, ms, to, settle_ms)
+  local x0, y0 = rel_pt(a0, dx0, dy0)
+  local x1, y1 = rel_pt(a1, dx1, dy1)
+  return { action = "swipe", x0 = x0, y0 = y0, x1 = x1, y1 = y1, ms = ms, to = to, settle_ms = settle_ms }
+end
 tap_px = function(x, y, to, settle_ms)
   return { action = "tap", x = x / NAV_BASE_W, y = y / NAV_BASE_H, to = to, settle_ms = settle_ms }
 end
@@ -107,6 +129,12 @@ impl Router for LuaRouter {
         // 本批次实际轮数（1 = 逐轮）：脚本据此决定是否走连续作战的设置阶梯。
         // 与 Rust 侧 Cond::BatchAbove 同一份数据、同一套语义。
         c.set("batch", ctx.batch).map_err(|e| e.to_string())?;
+        // 当帧尺寸：脚本里的 tap_rel/swipe_rel 要靠它解算锚点，
+        // 与 Rust 侧 Pos::resolve 用同一套算式（否则 f64 结果会有末位差异）。
+        // 当帧尺寸写入**全局**（不是 ctx）：header 里的 tap_rel/swipe_rel 要靠它解算锚点，
+        // 与 Rust 侧 Pos::resolve 用同一套算式（否则末位差异会破坏等价性）。
+        lua.globals().set("FRAME_W", ctx.frame.0).map_err(|e| e.to_string())?;
+        lua.globals().set("FRAME_H", ctx.frame.1).map_err(|e| e.to_string())?;
 
         // nil → None（无可用转移）；否则必须是完整路由行
         let out: Option<mlua::Table> = route.call((obs, c)).map_err(|e| format!("lua: {e}"))?;
@@ -167,7 +195,7 @@ mod tests {
             "function route(o) if o.screen == 'loop' then while true do end end return nil end",
         )
         .unwrap();
-        let ctx = Ctx { screen: None, sanity: None, round: 0, retries: 0, fields: &[], batch: 1 };
+        let ctx = Ctx { screen: None, sanity: None, round: 0, retries: 0, fields: &[], batch: 1, frame: (crate::farm::NAV_BASE_W, crate::farm::NAV_BASE_H) };
         let err = router
             .route(Some("loop"), &ctx)
             .expect_err("死循环应上抛预算错误");

@@ -26,34 +26,34 @@ function route(obs, c)
   if s == nil then return nil end
 
   if s == "home" then
-    return tap(2019, 243, "terminal", 2500)
+    return tap_rel("rt", -522, 199, "terminal", 2500)
   end
 
   if s == "terminal" then
-    return tap(657, 1134, "maintheme", 2500)
+    return tap_rel("lb", 539, -70, "maintheme", 2500)
   end
 
   -- 主题曲轮播：点标签归位 → 模板定位 EP01 卡片。
   -- 注意别在这里加「向右拖」：那个手势是唤出左侧章节抽屉，会把界面遮住
   -- （真机实测 2026-09-11）；卡片位置本身由 tap_tpl 现场解算。
   if s == "maintheme" then
-    if c.retries < 1 then return tap(430, 340, "maintheme", 2000) end
+    if c.retries < 1 then return tap_rel("lt", 352, 279, "maintheme", 2000) end
     -- 素材未采，先用实测坐标；采到 ep01_card 素材后换回：
     -- return tap_tpl("ep01_card", 1600, 680, "ep_intro", 3500)
-    return tap(1600, 680, "ep_intro", 3500)
+    return tap_rel("rc", -866, 57, "ep_intro", 3500)
   end
 
   if s == "ep_intro" then
-    return tap(2377, 1017, "ep00_map", 3500)
+    return tap_rel("rb", -229, -166, "ep00_map", 3500)
   end
 
   if s == "ep00_map" then
     -- 切 EPISODE 01：落地的是 EP01 章节介绍页（EP00=序章 0-x，EP01=主线的 1-x）
-    return tap(2483, 1068, "ep01_intro", 3500)
+    return tap_rel("rb", -142, -125, "ep01_intro", 3500)
   end
 
   if s == "ep01_intro" then
-    return tap(2377, 1017, "ep01_map", 3500)
+    return tap_rel("rb", -229, -166, "ep01_map", 3500)
   end
 
   if s == "ep01_map" then
@@ -67,30 +67,30 @@ function route(obs, c)
     -- 所以是"开列表 → 上拖饱和 → 逐次 +1 → 关列表"。
     -- batch <= 1（默认逐轮）时这些行全部不参与，行为与改造前一致。
     local r, b = c.retries, c.batch
-    if r < 1 and b > 1 then return tap(2160, 1000, "stage_detail", 700) end
-    if r < 2 and b > 1 then return swipe(2160, 670, 2160, 150, 400, "stage_detail", 700) end
+    if r < 1 and b > 1 then return tap_rel("rb", -407, -180, "stage_detail", 700) end
+    if r < 2 and b > 1 then return swipe_rel("rt", -407, 549, "rt", -407, 123, 400, "stage_detail", 700) end
     -- 第 1 段（×1 → ×2/×3/×4）；段内降序门控，先试最大的
-    if r < 3 and b > 3 then return tap(2160, 406, "stage_detail", 700) end
-    if r < 3 and b > 2 then return tap(2160, 494, "stage_detail", 700) end
-    if r < 3 and b > 1 then return tap(2160, 582, "stage_detail", 700) end
+    if r < 3 and b > 3 then return tap_rel("rt", -407, 333, "stage_detail", 700) end
+    if r < 3 and b > 2 then return tap_rel("rt", -407, 405, "stage_detail", 700) end
+    if r < 3 and b > 1 then return tap_rel("rt", -407, 477, "stage_detail", 700) end
     -- 第 2 段（×4 → ×5/×6/×7）
-    if r < 4 and b > 6 then return tap(2160, 406, "stage_detail", 700) end
-    if r < 4 and b > 5 then return tap(2160, 494, "stage_detail", 700) end
-    if r < 4 and b > 4 then return tap(2160, 582, "stage_detail", 700) end
+    if r < 4 and b > 6 then return tap_rel("rt", -407, 333, "stage_detail", 700) end
+    if r < 4 and b > 5 then return tap_rel("rt", -407, 405, "stage_detail", 700) end
+    if r < 4 and b > 4 then return tap_rel("rt", -407, 477, "stage_detail", 700) end
     -- 第 3 段（×7 → ×8/×9/×10）
-    if r < 5 and b > 9 then return tap(2160, 406, "stage_detail", 700) end
-    if r < 5 and b > 8 then return tap(2160, 494, "stage_detail", 700) end
-    if r < 5 and b > 7 then return tap(2160, 582, "stage_detail", 700) end
+    if r < 5 and b > 9 then return tap_rel("rt", -407, 333, "stage_detail", 700) end
+    if r < 5 and b > 8 then return tap_rel("rt", -407, 405, "stage_detail", 700) end
+    if r < 5 and b > 7 then return tap_rel("rt", -407, 477, "stage_detail", 700) end
     -- 关列表：按阶梯结束位置分三档（见静态表注释），每档只发一次
-    if r < 4 and b > 1 then return tap(700, 305, "stage_detail", 700) end
-    if r < 5 and b > 4 then return tap(700, 305, "stage_detail", 700) end
-    if r < 6 and b > 7 then return tap(700, 305, "stage_detail", 700) end
-    if sanity_ok(c, 6) then return tap(2463, 1088, "squad", 4000) end
+    if r < 4 and b > 1 then return tap_rel("lt", 574, 250, "stage_detail", 700) end
+    if r < 5 and b > 4 then return tap_rel("lt", 574, 250, "stage_detail", 700) end
+    if r < 6 and b > 7 then return tap_rel("lt", 574, 250, "stage_detail", 700) end
+    if sanity_ok(c, 6) then return tap_rel("rb", -158, -108, "squad", 4000) end
     return nil -- 理智不足：交给安全壳收工（不在脚本里赌点击）
   end
 
   if s == "squad" then
-    return tap(2086, 882, "battle", 4000)
+    return tap_rel("rb", -467, -277, "battle", 4000)
   end
 
   return nil

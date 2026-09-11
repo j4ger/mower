@@ -42,6 +42,60 @@ fn swipe_px(x0: u32, y0: u32, x1: u32, y1: u32, ms: u32) -> Action {
     }
 }
 
+
+/// 动作坐标的两种写法。
+///
+/// * [Pos::Px]：基准分辨率像素（按 base 宽高**各自**归一化）。给**内容**用——可平移
+///   地图上的关卡节点、轮播里的卡片，它们的位置由游戏内容决定，没有任何锚定公式成立。
+/// * [Pos::Rel]：锚点 + 短边 S 千分比偏移。给**界面框体**用（按钮/面板/滑轨），
+///   它们挂在屏幕的某条边或中心上，于是跨宽高比稳定。
+///
+/// 为什么必须分两种：按宽高各自归一化只解决**缩放**，不解决**锚定**。实测（见
+/// docs/device/debugging.md 的换算表）：同一个右侧按钮，在 2.22:1 上套用归一化只差 9px，
+/// 但在 16:9 上差 106px、4:3 平板上差 238px。批次滑轨的**行距只有 88px**——也就是说
+/// 在 16:9 设备上会点错行。界面框体必须按锚点算，内容才继续用像素基准。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pos {
+    Px { x: u32, y: u32 },
+    /// `anchor`: lt/tc/rt/lc/c/rc/lb/bc/rb（含 l/r 定横向，含 t/b 定纵向，否则居中）
+    Rel { anchor: &'static str, dx: i32, dy: i32 },
+}
+
+impl Pos {
+    /// 解算为归一化坐标。`(fw, fh)` 为**当帧尺寸**；采集帧与显示同比例，
+    /// 故解算结果可直接注入（归一化坐标在注入边界才变像素，见 Action 契约）。
+    pub fn resolve(&self, fw: u32, fh: u32) -> (f64, f64) {
+        match self {
+            Pos::Px { x, y } => (*x as f64 / NAV_BASE_W as f64, *y as f64 / NAV_BASE_H as f64),
+            Pos::Rel { anchor, dx, dy } => {
+                let s = fw.min(fh) as f64;
+                let ax = match anchor.chars().next() {
+                    Some('l') => 0.0,
+                    Some('r') => fw as f64,
+                    _ => fw as f64 / 2.0,
+                };
+                let ay = match anchor.chars().last() {
+                    Some('t') => 0.0,
+                    Some('b') => fh as f64,
+                    _ => fh as f64 / 2.0,
+                };
+                (
+                    (ax + *dx as f64 / 1000.0 * s) / fw as f64,
+                    (ay + *dy as f64 / 1000.0 * s) / fh as f64,
+                )
+            }
+        }
+    }
+}
+
+/// 表内坐标写法的便捷构造：`px(2019, 243)` / `rel("rb", -158, -108)`。
+const fn px(x: u32, y: u32) -> Pos {
+    Pos::Px { x, y }
+}
+const fn rel(anchor: &'static str, dx: i32, dy: i32) -> Pos {
+    Pos::Rel { anchor, dx, dy }
+}
+
 // ---------- 1. 守卫条件 ----------
 
 /// 转移守卫：只读观测与运行上下文，无副作用 → 可穷举测试。
@@ -103,6 +157,9 @@ pub struct Ctx<'a> {
     /// 本批次实际轮数（1 = 逐轮）；route 表用 [Cond::BatchAbove] 决定是否走
     /// 批量设置阶梯。
     pub batch: u32,
+    /// 当帧尺寸（宽, 高）：[Pos::Rel] 解算锚点要用它。测试与无帧路径用 NAV 基准，
+    /// 于是"基准设备上的行为"始终是默认参照。
+    pub frame: (u32, u32),
 }
 
 // ---------- 2. 声明式转移表 ----------
@@ -111,19 +168,28 @@ pub struct Ctx<'a> {
 /// 逐条可对照；发边时经 [NavAct::route_act] 归一化，见模块头注释。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NavAct {
-    Tap { x: u32, y: u32 },
-    Swipe { x0: u32, y0: u32, x1: u32, y1: u32, ms: u32 },
+    /// 点击。坐标写法见 [Pos]：界面框体用 [Pos::Rel]，内容用 [Pos::Px]。
+    Tap { pos: Pos },
+    /// 滑动：两端点各自写法（通常同一个锚点，保证方向与相对位移不变）。
+    Swipe { from: Pos, to: Pos, ms: u32 },
     /// 点「语义目标」：安全壳在帧上现场定位模板再点解算位置，未命中即守卫失败。
     /// x/y 只是基准像素先验（搜索中心），**绝不盲点**——ADR-0003。
     TapTpl { name: &'static str, x: u32, y: u32 },
 }
 
 impl NavAct {
-    /// 归一化为跨分辨率路由动作（像素换算唯一入口 [tap_px]/[swipe_px]）。
-    fn route_act(self) -> RouteAct {
+    /// 归一化为跨分辨率路由动作。`frame` 是**当帧尺寸**，[Pos::Rel] 靠它解算锚点。
+    fn route_act(self, frame: (u32, u32)) -> RouteAct {
         match self {
-            NavAct::Tap { x, y } => RouteAct::Act(tap_px(x, y)),
-            NavAct::Swipe { x0, y0, x1, y1, ms } => RouteAct::Act(swipe_px(x0, y0, x1, y1, ms)),
+            NavAct::Tap { pos } => {
+                let (x, y) = pos.resolve(frame.0, frame.1);
+                RouteAct::Act(Action::Tap { x, y })
+            }
+            NavAct::Swipe { from, to, ms } => {
+                let (x0, y0) = from.resolve(frame.0, frame.1);
+                let (x1, y1) = to.resolve(frame.0, frame.1);
+                RouteAct::Act(Action::Swipe { x0, y0, x1, y1, ms })
+            }
             NavAct::TapTpl { name, x, y } => RouteAct::TapTpl {
                 name: name.to_string(),
                 prior: (x as f64 / NAV_BASE_W as f64, y as f64 / NAV_BASE_H as f64),
@@ -150,12 +216,12 @@ pub static NAV_1_7: &[Transition] = &[
     // 主页 → 终端
     Transition {
         from: "home", when: Cond::Always,
-        act: NavAct::Tap { x: 2019, y: 243 }, to: "terminal", settle_ms: 2500,
+        act: NavAct::Tap { pos: rel("rt", -522, 199) }, to: "terminal", settle_ms: 2500,
     },
     // 终端 → 主线主题曲
     Transition {
         from: "terminal", when: Cond::Always,
-        act: NavAct::Tap { x: 657, y: 1134 }, to: "maintheme", settle_ms: 2500,
+        act: NavAct::Tap { pos: rel("lb", 539, -70) }, to: "maintheme", settle_ms: 2500,
     },
     // 主题曲轮播 → 点标签归位后定位 EP01 卡片（plan §7.2 每步验证）。
     // 真机实测（2026-09-11）两处修正：
@@ -166,19 +232,19 @@ pub static NAV_1_7: &[Transition] = &[
     // 本身就能吸收一两格的滚动漂移）。
     Transition {
         from: "maintheme", when: Cond::RetriesBelow(1),
-        act: NavAct::Tap { x: 430, y: 340 }, to: "maintheme", settle_ms: 2000,
+        act: NavAct::Tap { pos: rel("lt", 352, 279) }, to: "maintheme", settle_ms: 2000,
     },
     Transition {
         from: "maintheme", when: Cond::Always,
         // 素材未采（目标 ep01_card 还不存在），先用实测坐标；采到素材后换回
         // NavAct::TapTpl { name: "ep01_card", x: 1600, y: 680 }——语义化定位一旦可用
         // 就该用它：写死坐标会随滚动状态漂移（0.60 是当前最左端的位置）。
-        act: NavAct::Tap { x: 1600, y: 680 }, to: "ep_intro", settle_ms: 3500,
+        act: NavAct::Tap { pos: rel("rc", -866, 57) }, to: "ep_intro", settle_ms: 3500,
     },
     // 章节介绍页 → 前往章节
     Transition {
         from: "ep_intro", when: Cond::Always,
-        act: NavAct::Tap { x: 2377, y: 1017 }, to: "ep00_map", settle_ms: 3500,
+        act: NavAct::Tap { pos: rel("rb", -229, -166) }, to: "ep00_map", settle_ms: 3500,
     },
     // EP00 地图（序章 0-x）→ 切到 EPISODE 01。
     // 真机实测（2026-09-11）：这一步落地的不是地图，而是**EP01 的章节介绍页**
@@ -186,17 +252,17 @@ pub static NAV_1_7: &[Transition] = &[
     // 需要再点一次「前往章节」才进 EP01 地图。
     Transition {
         from: "ep00_map", when: Cond::Always,
-        act: NavAct::Tap { x: 2483, y: 1068 }, to: "ep01_intro", settle_ms: 3500,
+        act: NavAct::Tap { pos: rel("rb", -142, -125) }, to: "ep01_intro", settle_ms: 3500,
     },
     // EP01 章节介绍页 → 前往章节 → EP01 地图
     Transition {
         from: "ep01_intro", when: Cond::Always,
-        act: NavAct::Tap { x: 2377, y: 1017 }, to: "ep01_map", settle_ms: 3500,
+        act: NavAct::Tap { pos: rel("rb", -229, -166) }, to: "ep01_map", settle_ms: 3500,
     },
     // EP01 地图 → 关卡 1-7
     Transition {
         from: "ep01_map", when: Cond::Always,
-        act: NavAct::Tap { x: 1215, y: 350 }, to: "stage_detail", settle_ms: 3000,
+        act: NavAct::Tap { pos: px(1215, 350) }, to: "stage_detail", settle_ms: 3000,
     },
     // ---- 游戏内置「连续作战」的批次设置阶梯（仅 batch > 1 时参与）----
     //
@@ -216,72 +282,72 @@ pub static NAV_1_7: &[Transition] = &[
     // OCR 时读不到，盲点可能把它关掉。上机前请在游戏里确认。
     Transition {
         from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(1), Cond::BatchAbove(1)]),
-        act: NavAct::Tap { x: 2160, y: 1000 }, to: "stage_detail", settle_ms: 700,
+        act: NavAct::Tap { pos: rel("rb", -407, -180) }, to: "stage_detail", settle_ms: 700,
     },
     Transition {
         from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(2), Cond::BatchAbove(1)]),
-        act: NavAct::Swipe { x0: 2160, y0: 670, x1: 2160, y1: 150, ms: 400 },
+        act: NavAct::Swipe { from: rel("rt", -407, 549), to: rel("rt", -407, 123), ms: 400 },
         to: "stage_detail", settle_ms: 700,
     },
     Transition {
         from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(3), Cond::BatchAbove(3)]),
-        act: NavAct::Tap { x: 2160, y: 406 }, to: "stage_detail", settle_ms: 700,
+        act: NavAct::Tap { pos: rel("rt", -407, 333) }, to: "stage_detail", settle_ms: 700,
     },
     Transition {
         from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(3), Cond::BatchAbove(2)]),
-        act: NavAct::Tap { x: 2160, y: 494 }, to: "stage_detail", settle_ms: 700,
+        act: NavAct::Tap { pos: rel("rt", -407, 405) }, to: "stage_detail", settle_ms: 700,
     },
     Transition {
         from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(3), Cond::BatchAbove(1)]),
-        act: NavAct::Tap { x: 2160, y: 582 }, to: "stage_detail", settle_ms: 700,
+        act: NavAct::Tap { pos: rel("rt", -407, 477) }, to: "stage_detail", settle_ms: 700,
     },
     Transition {
         from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(4), Cond::BatchAbove(6)]),
-        act: NavAct::Tap { x: 2160, y: 406 }, to: "stage_detail", settle_ms: 700,
+        act: NavAct::Tap { pos: rel("rt", -407, 333) }, to: "stage_detail", settle_ms: 700,
     },
     Transition {
         from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(4), Cond::BatchAbove(5)]),
-        act: NavAct::Tap { x: 2160, y: 494 }, to: "stage_detail", settle_ms: 700,
+        act: NavAct::Tap { pos: rel("rt", -407, 405) }, to: "stage_detail", settle_ms: 700,
     },
     Transition {
         from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(4), Cond::BatchAbove(4)]),
-        act: NavAct::Tap { x: 2160, y: 582 }, to: "stage_detail", settle_ms: 700,
+        act: NavAct::Tap { pos: rel("rt", -407, 477) }, to: "stage_detail", settle_ms: 700,
     },
     Transition {
         from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(5), Cond::BatchAbove(9)]),
-        act: NavAct::Tap { x: 2160, y: 406 }, to: "stage_detail", settle_ms: 700,
+        act: NavAct::Tap { pos: rel("rt", -407, 333) }, to: "stage_detail", settle_ms: 700,
     },
     Transition {
         from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(5), Cond::BatchAbove(8)]),
-        act: NavAct::Tap { x: 2160, y: 494 }, to: "stage_detail", settle_ms: 700,
+        act: NavAct::Tap { pos: rel("rt", -407, 405) }, to: "stage_detail", settle_ms: 700,
     },
     Transition {
         from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(5), Cond::BatchAbove(7)]),
-        act: NavAct::Tap { x: 2160, y: 582 }, to: "stage_detail", settle_ms: 700,
+        act: NavAct::Tap { pos: rel("rt", -407, 477) }, to: "stage_detail", settle_ms: 700,
     },
     // 关列表：阶梯在哪一档结束取决于 batch（第 1/2/3 段的末尾分别是 retries 3/4/5），
     // 所以关闭行也要**分成三档**、每档窗口只覆盖一种结束位置——否则它会在自己的
     // 窗口内连发，而同一行连发就是"同一条边卡住"，会被守卫升级成 FAIL_SAFE（踩过）。
     Transition {
         from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(4), Cond::BatchAbove(1)]),
-        act: NavAct::Tap { x: 700, y: 305 }, to: "stage_detail", settle_ms: 700,
+        act: NavAct::Tap { pos: rel("lt", 574, 250) }, to: "stage_detail", settle_ms: 700,
     },
     Transition {
         from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(5), Cond::BatchAbove(4)]),
-        act: NavAct::Tap { x: 700, y: 305 }, to: "stage_detail", settle_ms: 700,
+        act: NavAct::Tap { pos: rel("lt", 574, 250) }, to: "stage_detail", settle_ms: 700,
     },
     Transition {
         from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(6), Cond::BatchAbove(7)]),
-        act: NavAct::Tap { x: 700, y: 305 }, to: "stage_detail", settle_ms: 700,
+        act: NavAct::Tap { pos: rel("lt", 574, 250) }, to: "stage_detail", settle_ms: 700,
     },
     Transition {
         from: "stage_detail", when: Cond::SanityAtLeast(6),
-        act: NavAct::Tap { x: 2463, y: 1088 }, to: "squad", settle_ms: 4000,
+        act: NavAct::Tap { pos: rel("rb", -158, -108) }, to: "squad", settle_ms: 4000,
     },
     // 编队 → 开战
     Transition {
         from: "squad", when: Cond::Always,
-        act: NavAct::Tap { x: 2086, y: 882 }, to: "battle", settle_ms: 4000,
+        act: NavAct::Tap { pos: rel("rb", -467, -277) }, to: "battle", settle_ms: 4000,
     },
 ];
 
@@ -297,8 +363,8 @@ pub struct TaskDef {
     pub wait_screens: &'static [&'static str],
     /// 进入即退出阶段（结算/掉落/多页领取）：连点 [dismiss_tap] 直到 done
     pub dismiss_screens: &'static [&'static str],
-    /// 退出连点目标（基准像素，发边时归一化）
-    pub dismiss_tap_px: (u32, u32),
+    /// 退出连点目标：结算页中央附近（界面框体，故用锚定写法，跨宽高比稳定）
+    pub dismiss_tap: Pos,
     /// 一轮完成的到达屏（回到导航）
     pub done_screens: &'static [&'static str],
     /// 到达即「整轮完成」的屏，**不依赖结算/等待阶段**。
@@ -320,7 +386,7 @@ pub static FARM_1_7: TaskDef = TaskDef {
     nav: NAV_1_7,
     wait_screens: &["battle"],
     dismiss_screens: &["settlement"],
-    dismiss_tap_px: (1300, 610),
+    dismiss_tap: rel("c", -23, 0),
     done_screens: &["ep01_map", "home"],
     budget_gates: &["stage_detail", "squad"],
     // 留空：农场的轮数仍由"结算后回到地图"计（见 complete_screens 的说明）
@@ -391,7 +457,7 @@ impl Router for StaticRouter {
             .enumerate()
             .find(|(_, tr)| tr.from == s && tr.when.eval(ctx))
             .map(|(i, tr)| RouteOut {
-                act: tr.act.route_act(),
+                act: tr.act.route_act(ctx.frame),
                 to: tr.to.to_string(),
                 settle_ms: tr.settle_ms,
                 // 行序号即身份：静态表在编译期固定，天然稳定
@@ -509,6 +575,8 @@ pub struct FarmFSM {
     /// 路由器连续故障次数（脚本异常 → 计错，超过上限 FAIL_SAFE）
     router_errors: u32,
     last_issued_ms: u64,
+    /// 当帧尺寸（[Pos::Rel] 解算锚点用）。默认 NAV 基准，on_frame 每帧更新。
+    frame: (u32, u32),
     /// 停机原因（进入 Done/FailSafe 时写入；未停机为 None）。类型化是为了让
     /// 面板与日志能指向下一步动作，而不是只说"停机了"。
     stop_reason: Option<StopReason>,
@@ -554,6 +622,7 @@ impl FarmFSM {
             issued_same_edge: 0,
             router_errors: 0,
             last_issued_ms: now_ms,
+            frame: (NAV_BASE_W, NAV_BASE_H),
             stop_reason: None,
         }
     }
@@ -762,7 +831,7 @@ impl FarmFSM {
             self.phase = Phase::Dismiss;
             self.dismiss_since_ms = now_ms;
             self.last_issued_ms = now_ms; // 首击即起算节流窗口
-            return Decision { action: tap_px(self.def.dismiss_tap_px.0, self.def.dismiss_tap_px.1), note: "进入结算".into() };
+            return Decision { action: self.dismiss_action(), note: "进入结算".into() };
         }
 
         // 上一步的核验窗口：settle 内等转场；窗口过了仍停在出发屏（或自环边
@@ -798,6 +867,7 @@ impl FarmFSM {
             retries: self.retries,
             fields,
             batch: self.batch(),
+            frame: self.frame,
         };
         let matched = self.router.route(obs.screen, &ctx);
 
@@ -886,7 +956,7 @@ impl FarmFSM {
                 self.dismiss_since_ms = now_ms;
                 self.last_issued_ms = now_ms; // 首击即起算节流窗口
                 return Decision {
-                    action: tap_px(self.def.dismiss_tap_px.0, self.def.dismiss_tap_px.1),
+                    action: self.dismiss_action(),
                     note: "战斗胜利 → 关闭结算".into(),
                 };
             }
@@ -929,7 +999,7 @@ impl FarmFSM {
                     return Decision { action: Action::Wait { ms: 500 }, note: "结算点击节流".into() };
                 }
                 self.last_issued_ms = now_ms;
-                Decision { action: tap_px(self.def.dismiss_tap_px.0, self.def.dismiss_tap_px.1), note: "关闭结算/掉落摘要".into() }
+                Decision { action: self.dismiss_action(), note: "关闭结算/掉落摘要".into() }
             }
             Some(s) if self.def.done_screens.contains(&s) => {
                 // 回到地图/主页：一轮（批量模式下是整批）完成
@@ -965,7 +1035,7 @@ impl FarmFSM {
                     return Decision { action: Action::Wait { ms: 500 }, note: "结算点击节流".into() };
                 }
                 self.last_issued_ms = now_ms;
-                Decision { action: tap_px(self.def.dismiss_tap_px.0, self.def.dismiss_tap_px.1), note: "继续点击离开结算".into() }
+                Decision { action: self.dismiss_action(), note: "继续点击离开结算".into() }
             }
         }
     }
@@ -979,6 +1049,17 @@ impl FarmFSM {
         if let Some(s) = self.count.as_mut() {
             *s -= self.config.cost_per_round as i64 * n;
         }
+    }
+
+    /// 结算连点动作（按当帧尺寸解算锚点）。
+    fn dismiss_action(&self) -> Action {
+        let (x, y) = self.def.dismiss_tap.resolve(self.frame.0, self.frame.1);
+        Action::Tap { x, y }
+    }
+
+    /// 感知层填内容字段前的占位：无帧时用 NAV 基准，于是"基准设备上的行为"是默认参照。
+    pub fn set_frame_dims(&mut self, w: u32, h: u32) {
+        self.frame = (w, h);
     }
 
     /// OCR 校准入口：外部识别到理智数值时调用（plan §7.2 本地算术跟踪 + 校准）。
@@ -1191,6 +1272,10 @@ impl FarmEngine {
             return self.on_obs_impl(None, changed, now_ms, None, Vec::new());
         }
         // 期望屏优先：FSM 知道上一步要去哪，先判它既省算力也缩小误判面
+        {
+            // 记录当帧尺寸：[Pos::Rel] 的锚点解算要用（见 Pos 的说明）
+            self.inner.lock().unwrap().set_frame_dims(width, height);
+        }
         let expected = self.inner.lock().unwrap().expected_screen().map(|s| s.to_string());
         let luma = crate::percept::rgba_to_luma(&frame);
         let f = crate::percept::Frame { luma: &luma, w: width, h: height };
@@ -1302,6 +1387,19 @@ mod tests {
         }
     }
 
+    /// 点击位置比较**按像素容差**，不做逐位相等：
+    /// 界面框体走的是"锚点 + 短边千分比"解算（Pos::Rel），与"基准像素直接归一化"在
+    /// 末位必然有差（千分比是把像素四舍五入回整数存的）。容差取 1px 的量级。
+    pub(super) fn approx_tap(a: &Action, x: u32, y: u32) -> bool {
+        match a {
+            Action::Tap { x: ax, y: ay } => {
+                (ax - x as f64 / NAV_BASE_W as f64).abs() < 1e-3
+                    && (ay - y as f64 / NAV_BASE_H as f64).abs() < 1e-3
+            }
+            _ => false,
+        }
+    }
+
     /// 路由决策的**可比较投影**：只取 (act, to, settle)，刻意排除 `edge`。
     ///
     /// 边身份只有静态表能给（行序号），脚本路由给 None——那是实现细节，不是决策。
@@ -1329,11 +1427,11 @@ mod tests {
             let d = at(&mut f, screen, &mut now);
 
             // 期望：该屏首个 when 在当前上下文成立的边
-            let ctx = Ctx { screen: Some(screen), sanity: Some(999), round: 0, retries: 0, fields: &[], batch: 1 };
+            let ctx = Ctx { screen: Some(screen), sanity: Some(999), round: 0, retries: 0, fields: &[], batch: 1, frame: (NAV_BASE_W, NAV_BASE_H) };
             let expect = NAV_1_7
                 .iter()
                 .find(|tr| tr.from == screen && tr.when.eval(&ctx))
-                .and_then(|tr| match tr.act.route_act() {
+                .and_then(|tr| match tr.act.route_act((NAV_BASE_W, NAV_BASE_H)) {
                     RouteAct::Act(a) => Some(a),
                     // 模板定位要帧才能解算；retries=0 不该走到模板行
                     RouteAct::TapTpl { .. } => None,
@@ -1370,7 +1468,7 @@ mod tests {
     /// 守卫条件本身的穷举测试（纯函数，无副作用）
     #[test]
     fn cond_eval_is_pure_and_correct() {
-        let ctx = Ctx { screen: Some("home"), sanity: Some(30), round: 2, retries: 1, fields: &[], batch: 1 };
+        let ctx = Ctx { screen: Some("home"), sanity: Some(30), round: 2, retries: 1, fields: &[], batch: 1, frame: (NAV_BASE_W, NAV_BASE_H) };
         assert!(Cond::Always.eval(&ctx));
         assert!(Cond::ScreenIs("home").eval(&ctx));
         assert!(!Cond::ScreenIs("terminal").eval(&ctx));
@@ -1479,9 +1577,13 @@ mod tests {
         let _ = at(&mut f, "home", &mut now);
         let _ = at(&mut f, "terminal", &mut now);
         let d1 = at(&mut f, "maintheme", &mut now);
-        assert_eq!(d1.action, tap_px(430, 340), "第 1 次应点标签归位");
+        assert!(approx_tap(&d1.action, 430, 340), "第 1 次应点标签归位: {:?}", d1.action);
         let d2 = at(&mut f, "maintheme", &mut now);
-        assert_eq!(d2.action, tap_px(1600, 680), "归位后点 EP01 卡片（素材未采，用实测坐标）");
+        assert!(
+            approx_tap(&d2.action, 1600, 680),
+            "归位后点 EP01 卡片（素材未采，用实测坐标）: {:?}",
+            d2.action
+        );
     }
 
     /// 语义化定位（TapTpl）在 FSM 层的契约：**没有感知面时不得盲点先验**，
@@ -1646,14 +1748,14 @@ end
         // 允许出现的点击：路由表里所有 Tap 边 + 结算连点位（其余一律算"乱点"）
         let mut allowed: Vec<(f64, f64)> = NAV_1_7
             .iter()
-            .filter_map(|tr| match tr.act.route_act() {
+            .filter_map(|tr| match tr.act.route_act((NAV_BASE_W, NAV_BASE_H)) {
                 RouteAct::Act(Action::Tap { x, y }) => Some((x, y)),
                 _ => None,
             })
             .collect();
-        if let Action::Tap { x, y } = tap_px(FARM_1_7.dismiss_tap_px.0, FARM_1_7.dismiss_tap_px.1) {
-            allowed.push((x, y));
-        }
+        // 结算连点位置也按基准设备解算，与路由行的期望坐标同口径
+        let (dx, dy) = FARM_1_7.dismiss_tap.resolve(NAV_BASE_W, NAV_BASE_H);
+        allowed.push((dx, dy));
 
         let mut feed = |f: &mut FarmFSM, screen: &str, now: &mut u64, dt: u64| {
             *now += dt;
@@ -1867,7 +1969,7 @@ mod lua_router_tests {
             for retries in 0..=13u32 {
                 for sanity in [None, Some(3i64), Some(999)] {
                     for batch in [1u32, 2, 3, 5, 10] {
-                        let ctx = Ctx { screen: Some(screen), sanity, round: 1, retries, fields: &[], batch };
+                        let ctx = Ctx { screen: Some(screen), sanity, round: 1, retries, fields: &[], batch, frame: (NAV_BASE_W, NAV_BASE_H) };
                         assert_eq!(
                             project(stat.route(Some(screen), &ctx)),
                             project(lua.route(Some(screen), &ctx)),
@@ -1878,10 +1980,11 @@ mod lua_router_tests {
             }
         }
         // 未识别屏：双方都应返回 None
-        let ctx = Ctx { screen: None, sanity: Some(99), round: 0, retries: 0, fields: &[], batch: 1 };
+        let ctx = Ctx { screen: None, sanity: Some(99), round: 0, retries: 0, fields: &[], batch: 1, frame: (NAV_BASE_W, NAV_BASE_H) };
         assert_eq!(stat.route(None, &ctx), lua.route(None, &ctx));
         assert_eq!(stat.route(None, &ctx), Ok(None));
     }
+
 
     /// 坏脚本 → 降级静态表（宁停不乱点：不用半残脚本决策）
     #[test]
@@ -2270,7 +2373,7 @@ mod content_task_tests {
             Transition {
                 from: "recruit",
                 when: Cond::FieldContains("高级资深干员"),
-                act: NavAct::Tap { x: 100, y: 100 },
+                act: NavAct::Tap { pos: px(100, 100) },
                 to: "picked_six",
                 settle_ms: 300,
             },
@@ -2278,14 +2381,14 @@ mod content_task_tests {
             Transition {
                 from: "recruit",
                 when: Cond::Always,
-                act: NavAct::Tap { x: 200, y: 200 },
+                act: NavAct::Tap { pos: px(200, 200) },
                 to: "picked_normal",
                 settle_ms: 300,
             },
         ],
         wait_screens: &[],
         dismiss_screens: &[],
-        dismiss_tap_px: (0, 0),
+        dismiss_tap: px(0, 0),
         done_screens: &["picked_six", "picked_normal"],
         budget_gates: &[],
         complete_screens: &["picked_six", "picked_normal"],
@@ -2317,7 +2420,7 @@ mod content_task_tests {
     /// 这正是"宁停不乱点"在内容依赖场景下的落点（拿不到标签就不赌高资）。
     #[test]
     fn empty_fields_never_satisfy_content_conditions() {
-        let ctx = Ctx { screen: Some("recruit"), sanity: None, round: 0, retries: 0, fields: &[], batch: 1 };
+        let ctx = Ctx { screen: Some("recruit"), sanity: None, round: 0, retries: 0, fields: &[], batch: 1, frame: (NAV_BASE_W, NAV_BASE_H) };
         assert!(!Cond::FieldContains("高级资深干员").eval(&ctx));
         let (d, _) = drive(&[]);
         assert_eq!(d.action, tap_px(200, 200), "无内容应落默认分支，而不是猜高资");
@@ -2369,6 +2472,7 @@ end
                 retries: 0,
                 fields: &fields,
                 batch: 1,
+                frame: (NAV_BASE_W, NAV_BASE_H),
             };
             assert_eq!(
                 project(stat.route(Some("recruit"), &ctx)),
@@ -2411,7 +2515,7 @@ mod batch_tests {
     const START: (u32, u32) = (2463, 1088);
 
     fn is_tap_on(a: &Action, p: (u32, u32)) -> bool {
-        *a == tap_px(p.0, p.1)
+        super::tests::approx_tap(a, p.0, p.1)
     }
 
     /// 在关卡页把阶梯走完，返回 (阶梯内动作序列, 是否到达"开始行动")。
@@ -2436,7 +2540,12 @@ mod batch_tests {
         let mut f = fsm(1, Some(999));
         let mut now = 0u64;
         let d = at(&mut f, "stage_detail", &mut now);
-        assert_eq!(d.action, tap_px(2463, 1088), "batch=1 应直接开始行动: {}", d.note);
+        assert!(
+            super::tests::approx_tap(&d.action, 2463, 1088),
+            "batch=1 应直接开始行动: {:?} ({})",
+            d.action,
+            d.note
+        );
     }
 
     /// 阶梯形状：开列表 → 上拖饱和 → 点 (b-1) 次（每次一行位）→ 关列表 → 开始行动。
@@ -2519,7 +2628,7 @@ mod batch_tests {
     /// `Cond::All` 的语义：全真才真，空列表视为真。
     #[test]
     fn all_cond_requires_every_clause() {
-        let ctx = Ctx { screen: Some("x"), sanity: Some(5), round: 0, retries: 1, fields: &[], batch: 3 };
+        let ctx = Ctx { screen: Some("x"), sanity: Some(5), round: 0, retries: 1, fields: &[], batch: 3, frame: (NAV_BASE_W, NAV_BASE_H) };
         assert!(Cond::All(&[Cond::Always, Cond::RetriesBelow(2)]).eval(&ctx));
         assert!(!Cond::All(&[Cond::Always, Cond::RetriesBelow(1)]).eval(&ctx), "有一项不成立就应整体为假");
         assert!(Cond::All(&[]).eval(&ctx), "空合取视为成立");
@@ -2539,5 +2648,44 @@ mod batch_tests {
         // batch=10 的第 1/2/3 段点击都落在同一个行位（上方 3 行）——正是"动作相同、边不同"
         let repeated = seq.iter().filter(|a| is_tap_on(a, (2160, 406))).count();
         assert_eq!(repeated, 3, "batch=10 应有三次同位置点击（分属三条边）");
+    }
+}
+
+#[cfg(test)]
+mod coord_tests {
+    use super::*;
+
+    /// 锚定坐标的**意图**：界面框体在别的宽高比上仍落在"相对同一条边"的位置。
+    ///
+    /// 这条测试锁的是性质而不是数字：`rel("rb", dx, dy)` 在任意尺寸下解出来都应是
+    /// `(fw - dx'·S, fh - dy'·S)`。若哪天有人把界面框体改回按宽高各自归一化，
+    /// 右侧按钮在 16:9 上会偏出 100px 量级（实测见 docs/device/debugging.md），
+    /// 而这批次设置滑轨的行距只有 88px——那时会静默点错行。
+    #[test]
+    fn anchored_positions_follow_the_edge_across_aspect() {
+        let p = rel("rb", -158, -108); // 关卡页「开始行动」
+        for (fw, fh) in [(2656u32, 1220u32), (2560, 1440), (2048, 1536), (1600, 720)] {
+            let (nx, ny) = p.resolve(fw, fh);
+            let s = fw.min(fh) as f64;
+            let want_x = (fw as f64 - 158.0 / 1000.0 * s) / fw as f64;
+            let want_y = (fh as f64 - 108.0 / 1000.0 * s) / fh as f64;
+            assert!((nx - want_x).abs() < 1e-9 && (ny - want_y).abs() < 1e-9, "{fw}x{fh}");
+        }
+        // 基准设备上的往返：锚定解算应回到当初实测的那个像素（容差 1px 量级——
+        // 千分比是把像素往返成整数存的，必然有末位舍入）
+        let (nx_base, ny_base) = p.resolve(2656, 1220);
+        assert!((nx_base - 2463.0 / 2656.0).abs() < 1e-3, "x 往返: {nx_base}");
+        assert!((ny_base - 1088.0 / 1220.0).abs() < 1e-3, "y 往返: {ny_base}");
+    }
+
+    /// 内容坐标（关卡节点）仍走基准像素：它在地图上随内容移动，没有锚定公式成立。
+    #[test]
+    fn content_positions_keep_pixel_basis() {
+        let p = px(1215, 350);
+        for (fw, fh) in [(2656u32, 1220u32), (2560, 1440)] {
+            let (nx, ny) = p.resolve(fw, fh);
+            assert!((nx - 1215.0 / 2656.0).abs() < 1e-9, "内容坐标不应随帧尺寸变化");
+            assert!((ny - 350.0 / 1220.0).abs() < 1e-9);
+        }
     }
 }
