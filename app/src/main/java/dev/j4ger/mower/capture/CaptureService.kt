@@ -380,8 +380,8 @@ class CaptureService : Service() {
         // M1 回环验证开关：连续静止后点屏幕中心（面板控制，默认关）
         if (RuntimeBus.state.value.testHeartbeat) core?.enableHeartbeatTap()
 
-        // 农场模式（plan §7.2）：指纹库/模板/路由脚本三者都支持外置覆盖（见
-        // readScreenDb/readTemplates/readRouteScript），逐帧 T1 → FSM → Action
+        // 农场模式（plan §7.2 / ADR-0004）：感知目标/屏幕规则/路由脚本都支持外置覆盖
+        // （见 readTargets/readRules/readRouteScript），识别与定位都在 Rust 内完成
         if (RuntimeBus.state.value.farmMode) {
             farm = buildFarm()
             Log.i(TAG, "farm mode: available=${farm?.available} route=${farm?.routeBackend()}")
@@ -422,18 +422,24 @@ class CaptureService : Service() {
     }
 
     /**
-     * 构建农场驱动。三份输入（指纹库/模板包/路由脚本）都走「外部目录优先」，
-     * 于是采集迭代可以在机上 push 文件 + `reload` 完成，不必每改一条指纹重装 APK。
+     * 构建农场驱动。三份输入（感知目标 / 屏幕规则 / 路由脚本）都走「外部目录优先」，
+     * 于是采集迭代可以在机上 push 文件 + `reload` 完成，不必重装 APK（ADR-0004）。
+     *
+     * 缺素材就不建驱动：没有目标就无法识别，硬跑只会一路未知屏升到 FAIL_SAFE，
+     * 不如当面说清"农场不可用：缺感知素材"。
      */
     private fun buildFarm(): dev.j4ger.mower.core.FarmDriver? {
-        val dbText = readScreenDb() ?: run {
-            Log.e(TAG, "指纹库缺失，农场模式降级为回环模式")
-            RuntimeBus.log("指纹库缺失，农场模式降级为回环模式")
+        val targets = readTargets()
+        val rules = readRules()
+        if (targets.isEmpty() || rules.isNullOrBlank()) {
+            Log.e(TAG, "感知素材缺失（目标 ${targets.size} 个，规则 ${if (rules.isNullOrBlank()) "无" else "有"}）→ 农场不可用")
+            RuntimeBus.log("农场不可用：缺感知素材（用 percept.py 采目标 + sync 推送）")
             return null
         }
         return dev.j4ger.mower.core.FarmDriver(
             task = TASK_FARM_1_7,
-            dbText = dbText,
+            targets = targets,
+            rules = rules,
             config = uniffi.mower_core.FarmConfig(
                 costPerRound = FARM_SANITY_COST,
                 maxRounds = RuntimeBus.state.value.maxRounds.toUInt(),
@@ -443,7 +449,6 @@ class CaptureService : Service() {
                 stepRetryLimit = 2u,
             ),
             routeScript = readRouteScript(),
-            templates = readTemplates(),
             dispatch = ::dispatchFarmAction,
             onProgress = { tick ->
                 RuntimeBus.update {
@@ -730,42 +735,47 @@ class CaptureService : Service() {
             .getOrNull()
     }
 
-    /** 读指纹库：外部 `screen_db.txt` 优先，其次 APK 内置 asset。 */
-    private fun readScreenDb(): String? {
-        val ext = getExternalFilesDir(null)?.resolve("screen_db.txt")
+    /**
+     * 读感知目标素材：**assets 先、外部目录后**（外部按名覆盖 assets，即"后者优先"）。
+     *
+     * 分层顺序与 ADR-0004 一致：default(assets) → device/client/overlay(外部目录)。
+     * 覆盖语义在 Rust 侧按 name 完成，这里只负责按优先级排好序。
+     */
+    private fun readTargets(): List<uniffi.mower_core.TargetBlob> {
+        val out = mutableListOf<uniffi.mower_core.TargetBlob>()
+        // 1) APK 内置（default 层；通常没有，素材不入库）
+        runCatching {
+            assets.list("perception/targets")?.sorted()?.forEach { name ->
+                runCatching { assets.open("perception/targets/$name").use { it.readBytes() } }
+                    .getOrNull()
+                    ?.let { out += uniffi.mower_core.TargetBlob(source = "assets", bytes = it) }
+            }
+        }
+        // 2) 设备外部目录（overlay 层，优先级最高）
+        val extDir = getExternalFilesDir(null)?.resolve("perception/targets")
+        extDir?.listFiles { f -> f.isFile && f.name.endsWith(".tgt") }
+            ?.sortedBy { it.name }
+            ?.forEach { f ->
+                runCatching { f.readBytes() }.getOrNull()
+                    ?.let { out += uniffi.mower_core.TargetBlob(source = "user", bytes = it) }
+            }
+        if (out.isNotEmpty()) Log.i(TAG, "感知目标：${out.size} 个（${out.groupingBy { it.source }.eachCount()}）")
+        return out
+    }
+
+    /** 读屏幕规则：外部 `perception/screens.rules` 优先，其次 assets。 */
+    private fun readRules(): String? {
+        val ext = getExternalFilesDir(null)?.resolve("perception/screens.rules")
         if (ext != null && ext.isFile) {
             val text = runCatching { ext.readText() }.getOrNull()
             if (!text.isNullOrBlank()) {
-                Log.i(TAG, "指纹库：使用外部文件（${text.lines().size} 行）")
+                Log.i(TAG, "屏幕规则：使用外部文件（${text.lines().count { it.isNotBlank() && !it.startsWith("#") }} 条）")
                 return text
             }
         }
         return runCatching {
-            assets.open("screen_db.txt").bufferedReader().use { it.readText() }
+            assets.open("perception/screens.rules").bufferedReader().use { it.readText() }
         }.getOrNull()
-    }
-
-    /**
-     * 读模板包：外部 `templates` 目录下的 .tpl 存在则整包用它，否则用 assets 内置包。
-     *
-     * 注意别在注释里写「斜杠+星号」形式的路径通配（Kotlin 块注释会嵌套，
-     * 会吃掉后面整段代码，编译报一大片莫名其妙的未解析引用——已踩过一次）。
-     * 不做「外部 + 内置」合并：`TemplatePack::from_entries` 把重名视为打包错误并
-     * 整包弃用（两个来源给同一目标 → 无法判定用哪个，宁停不乱点），合并反而更容易
-     * 踩到重名。要迭代模板就往外部目录放全套。
-     */
-    private fun readTemplates(): List<ByteArray> {
-        val extDir = getExternalFilesDir(null)?.resolve("templates")
-        val ext = extDir?.listFiles { f -> f.isFile && f.name.endsWith(".tpl") } ?: emptyArray()
-        if (ext.isNotEmpty()) {
-            Log.i(TAG, "模板包：使用外部目录（${ext.size} 个）")
-            return ext.mapNotNull { runCatching { it.readBytes() }.getOrNull() }
-        }
-        return runCatching {
-            assets.list("templates")?.mapNotNull { name ->
-                runCatching { assets.open("templates/$name").use { it.readBytes() } }.getOrNull()
-            } ?: emptyList()
-        }.getOrDefault(emptyList())
     }
 
     // ---------- INTERACTIVE：展开即暂停（plan §4.2） ----------

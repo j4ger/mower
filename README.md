@@ -52,7 +52,8 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 **M3 刷理智已跑通一轮**（M1 打地基已真机验收，M2 感知链路可用）：
 - flake 三 devShell（mower-core / android / training），构建全走 cargo / gradlew 原生流程
-- Rust 核 + UniFFI：T0 帧差分、T1 屏幕指纹（pHash 锚区）、T1.5 模板定位（找到才点）；
+- Rust 核 + UniFFI：T0 帧差分、T1 感知目标（局部素材 + 布尔屏幕规则，ADR-0004）、
+  语义化定位（找到才点）；
   刷理智 FSM（状态驱动导航图 + 守卫，ADR-0002；任务声明 TaskDef 数据化 + 阶段壳零任务词汇，ADR-0003）
 - 捕获链路：MediaProjection **单应用投影**（只录游戏窗口，overlay 不进帧）→ 半分辨率
   → LOW/IDLE 两档节流（FSM 转移即下发）→ 帧帧必 close
@@ -62,14 +63,15 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 - 宿主机 CLI（`training/collect/mowerctl.sh`）：status/screen/events/dump/pause/resume/
   reload/**capture**（一键授权并选捕获目标）/注入 等 adb 直达命令，
   联调工作流见 [docs/device/debugging.md](./docs/device/debugging.md)
-- 采集工具：`fingerprint.py`（屏幕指纹多变体）、`make_template.py`（`.tpl` 裁剪），
-  与 Rust 实现共用已知答案基准，避免工具悄悄偏离核心算法
+- 采集工具：`percept.py`（目标素材裁剪 + 离线验收 `eval`）、`synth_frames.py`（无设备合成回归），
+  验收跑的是**生产匹配器**（`percept_eval`），并共用亮度公式基准防工具偏离核心
 
 **实验分支 `experiment/lua-decision`**：Lua 决策路由（脚本出路由行、安全壳留
 Rust，热换免重装）+ 定位器管线（模板匹配，`tap_tpl` 找到才点）——实测数据与
 取舍见 [ADR-0003](./docs/adr/0003-locator-pipeline-no-dsl.md)，主线合入待触发条件。
 
-下一步 **M3 收尾**：多轮连续跑（`rounds 3`，验证结算 → 地图 → 再进关的循环）→ 稳健性（锁屏/来电/
+下一步 **M3 收尾**：采第一屏真实目标素材并过离线验收（`percept.py eval`）→ 多轮连续跑
+（`rounds 3`）→ 稳健性（锁屏/来电/
 误触返回后的恢复）→ 逐屏复核 `home / terminal / ep00_map` 的旧指纹条目 → 10 轮无人值守验收。
 
 ## 真机调试

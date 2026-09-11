@@ -105,44 +105,49 @@ MediaProjection 弹窗里要选**共享一个应用 → 明日方舟**，不要�
   等于让指纹依赖决策状态；
 - 单应用捕获只含游戏窗口，overlay 天然被排除，指纹与「面板不被录进帧流」的设计一致。
 
-`mowerctl.sh capture` 已按这套选择自动点按。
+### 感知素材：目标（`.tgt`）与屏幕规则（ADR-0004）
 
-### 指纹失效与刷新（写路由前必做）
+识别不再是"整屏指纹投票"，而是**目标 + 布尔规则**：屏幕 X = "只属于 X 的那些东西在不在"。
 
-指纹条目与采集条件强相关（分辨率、是否有 overlay、游戏内动画相位）。换采集模式或
-游戏版本更新后，旧条目会**整屏级**失配。判定与刷新：
-
-```bash
-# 判定：拿一帧看最近邻与各锚区汉明距离（容差 6/64，命中线 3/4 锚区）
-uv run --with pillow training/collect/fingerprint.py /tmp/frame_<n>.png <假定屏名>
-# 刷新：确认画面与标注无误后追加为新变体（同屏多变体，任一变体命中即算命中）
-uv run --with pillow training/collect/fingerprint.py /tmp/frame_<n>.png <屏名> \
-    --db app/src/main/assets/screen_db.txt --append
-```
-
-标注前**务必先看帧**：识别分数可能对两个屏都很接近，标错会污染指纹库。
-
-### 模板定位（`.tpl`）
-
-动作要「找到才点」时用 `tap_tpl(名字, 先验x, 先验y, to, settle)`（坐标是基准像素
-先验，安全壳按先验 ±3×模板尺寸搜索，未命中按守卫失败处理，绝不盲点先验）：
+- **目标**（`training/perception/targets/*.tgt`）：一块参考素材 + 搜索域 + 策略 + 验收。
+  位置元数据一律是**短边 S 的千分比**（锚点 + 偏移 + 尺寸），所以同一份素材能在
+  不同尺寸与比例的设备上使用；素材可带 mask 遮蔽动画区/随机立绘。
+- **规则**（`training/perception/screens.rules`）：
+  `stage_detail = all(t_stage_node, t_start_action)`、`ep01_map = all(t_stage_node, not(t_start_action))`。
+  组合原语只有 `all / any / not`（**前缀式**，没有中缀 `and/or`）；`not` 用于区分
+  "同屏不同态"（地图 vs 地图+面板）。
 
 ```bash
-# 1. dump 两帧（确认目标区域在动画帧间是否稳定；可用逐像素差值挑稳定区）
-# 2. 裁模板（工具会报方差与饱和告警，并打印先验坐标）
-uv run --with pillow training/collect/make_template.py <frame.png> x0 y0 x1 y1 <名字> \
-    training/templates/<名字>.tpl
-# 3. 把输出里的先验坐标填进 NAV 表 / task_1_7.lua 的 tap_tpl
+# 1. 取帧（真实设备）或生成合成帧（无设备时回归用）
+training/collect/mowerctl.sh dump && adb pull <设备上的最新帧> /tmp/
+uv run --with pillow training/collect/synth_frames.py /tmp/synth   # 合成：两套尺寸+比例、含 not 区分
+
+# 2. 裁目标素材（工具自动生成锚点/偏移/尺寸元数据，并报方差/饱和）
+uv run --with pillow training/collect/percept.py cut /tmp/frame_<n>.png t_start_action \
+    1170 511 1304 575 --anchor rb --out training/perception/targets/t_start_action.tgt
+
+# 3. 离线验收（跑的是**生产匹配器**，不是另写一遍 Python）
+uv run --with pillow training/collect/percept.py frames /tmp/frames_png /tmp/frames
+nix develop -c cargo build --release --manifest-path mower-core/Cargo.toml --bin percept_eval
+uv run --with pillow training/collect/percept.py eval \
+    training/perception/targets training/perception/screens.rules /tmp/frames
+
+# 4. 推到设备（免重装，秒级生效）
+training/collect/mowerctl.sh sync && training/collect/mowerctl.sh reload
 ```
 
-`cargo test` 会校验本地 `training/templates/` 下的所有 `.tpl` 可解析、方差达标、无重名
-（目录不存在则跳过）。
+**验收口径**（不符就别上机）：
 
-**模板不入库**，与 `training/data/`、`training/packs/` 同一策略：`.tpl` 里是游戏画面
-派生的亮度面，属采集素材。运行时由 `mowerctl.sh sync` 推到设备外部目录加载
-（`readTemplates()` 外部目录优先），所以仓库里没有 .tpl 也能正常构建与运行，
-只是没有模板可用（`tap_tpl` 会按守卫失败停机）。
+- 每屏 precision/recall 必须全对；允许"该弃权时弃权"（期望屏写 `unknown` 的帧）；
+- 命中 margin 应显著高于素材声明的门槛（实测合成回归 0.28~0.68 对门槛 0.10）；
+- eval 退出码非零表示有未过线帧，可直接接进脚本/CI 当门槛。
 
+**素材不入库**（与 `training/data/`、`training/packs/` 同策略）：`.tgt` 内是游戏画面
+派生的亮度面。仓库里没有素材时农场会**拒绝启动**并明确报"缺感知素材"——这是有意的：
+没有目标就无法识别，硬跑只会一路未知屏升到 FAIL_SAFE，不如当面说清。
+
+`cargo test` 会校验本地素材可解析、方差达标、无重名（目录不存在则跳过），
+并钉住"亮度公式与采集工具逐位一致"（`percept.py --self-test` 用同一基准）。
 ## 决策路由（实验分支：`experiment/lua-decision`）
 
 农场决策的路由来源有两个后端（`mowerctl.sh status` 里 `available` 与

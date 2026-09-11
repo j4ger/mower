@@ -6,10 +6,10 @@ import uniffi.mower_core.Action
 import uniffi.mower_core.FarmConfig
 import uniffi.mower_core.FarmEngine
 import uniffi.mower_core.FarmTick
-import uniffi.mower_core.ScreenClassifier
+import uniffi.mower_core.TargetBlob
 
 /**
- * 刷理智驱动（plan §7.2）：每帧 T1 识别屏幕 → 喂 FarmEngine → 分发 Action。
+ * 刷理智驱动（plan §7.2）：每帧把帧交给 FarmEngine，识别与定位都在 Rust 内完成（ADR-0004）。
  *
  * 时序模型：CaptureService 在 LOW 节流（250ms）下每帧调用 [onFrame]；
  * 驱动内部按 FSM 的 settle/守卫核验决定何时（重）发导航动作，
@@ -20,38 +20,39 @@ import uniffi.mower_core.ScreenClassifier
 class FarmDriver(
     /** 任务 id（任务注册表选取；未注册任务构造抛 FarmException → 农场不可用） */
     task: String,
-    dbText: String,
+    /** 感知目标素材（.tgt 字节 + 来源标签，按优先级排列；识别与定位的唯一依据） */
+    targets: List<TargetBlob>,
+    /** 屏幕规则文本（屏幕 = 目标上的布尔规则） */
+    rules: String,
     config: FarmConfig,
     /** 决策路由脚本；null = 静态边表（默认） */
     routeScript: String?,
-    /** 模板包（.tpl 原始字节，TapTpl 定位用；空 = 定位不可用） */
-    templates: List<ByteArray>,
     /** 动作执行回调：Tap/Swipe 已换算为屏幕坐标；返回是否成功。 */
     private val dispatch: (Action) -> Unit,
     private val onProgress: (FarmTick) -> Unit,
 ) {
     private val taskCopy: String = task
     private val configCopy: FarmConfig = config
-    private val templatesCopy: List<ByteArray> = templates
-    private val classifier: ScreenClassifier?
+    private val targetsCopy: List<TargetBlob> = targets
+    private val rulesCopy: String = rules
     @Volatile
     private var engine: FarmEngine? = try {
-        FarmEngine(task, config, nowMs(), routeScript, templates)
+        FarmEngine(task, config, nowMs(), routeScript, targets, rules)
     } catch (e: uniffi.mower_core.FarmException) {
-        Log.e(TAG, "任务未注册，农场模式不可用: ${e.message}")
+        Log.e(TAG, "农场不可用（任务未注册或感知素材缺失）: ${e.message}")
         null
     }
     private var lastTick: FarmTick? = null
     private var paused = false
 
     init {
-        classifier = runCatching { ScreenClassifier.fromDbText(dbText) }
-            .onFailure { Log.e(TAG, "指纹库加载失败，农场模式不可用: ${it.message}") }
-            .getOrNull()
-        Log.i(TAG, "FarmDriver init: ${classifier?.screenCount() ?: 0} 个屏幕, ${templates.size} 模板, route=${engine?.routeBackend()}")
+        Log.i(
+            TAG,
+            "FarmDriver init: ${engine?.assetCounts() ?: "无素材"}, route=${engine?.routeBackend()}"
+        )
     }
 
-    val available: Boolean get() = classifier != null && engine != null
+    val available: Boolean get() = engine != null
 
     /** 路由后端标识（static / lua），调试面板与日志用。 */
     fun routeBackend(): String = engine?.routeBackend() ?: "none"
@@ -62,7 +63,7 @@ class FarmDriver(
      */
     fun reload(routeScript: String?) {
         engine = try {
-            FarmEngine(taskCopy, configCopy, nowMs(), routeScript, templatesCopy)
+            FarmEngine(taskCopy, configCopy, nowMs(), routeScript, targetsCopy, rulesCopy)
         } catch (e: uniffi.mower_core.FarmException) {
             Log.e(TAG, "热换失败（任务未注册）: ${e.message}")
             null
@@ -96,25 +97,17 @@ class FarmDriver(
 
     /**
      * 每帧入口。[frame] 为半分辨率 RGBA 字节。
-     * 返回当前屏幕身份（供 UI/日志），未识别为 null。
+     *
+     * 识别与定位都在 Rust 内完成（ADR-0004）：Kotlin 只递字节、不参与感知判断，
+     * 因此这里不再有"先分类再喂屏 id"的两段式。
+     * 返回识别到的屏名（供 UI/日志），未识别为 null。
      */
     fun onFrame(frame: ByteArray, width: Int, height: Int): String? {
         if (paused) return null
-        val clf = classifier ?: return null
-        val now = nowMs()
-
-        val screen = runCatching {
-            clf.identify(frame, width.toUInt(), height.toUInt())?.screen
-        }.getOrElse {
-            Log.w(TAG, "T1 识别异常: ${it.message}")
-            null
-        }
-
-        // 边表驱动：喂完整帧（TapTpl 定位在 Rust 侧现场解算，找到才点）
-        val tick = engine?.onFrame(frame, width.toUInt(), height.toUInt(), screen, changed = true, nowMs = now)
-            ?: return screen
+        val engine = engine ?: return null
+        val tick = engine.onFrame(frame, width.toUInt(), height.toUInt(), changed = true, nowMs = nowMs())
         handle(tick)
-        return screen
+        return tick.screen?.takeIf { it.isNotEmpty() }
     }
 
     private fun handle(tick: FarmTick) {

@@ -93,18 +93,24 @@ case "$cmd" in
       echo "已推送 task_1_7.lua"
     fi
     # 模板为本地采集素材（不入库）：优先 training/templates/，其次旧的 assets 位置
-    tpl_dir="$ROOT/training/templates"
-    [ -d "$tpl_dir" ] || tpl_dir="$ROOT/app/src/main/assets/templates"
-    if ls "$tpl_dir"/*.tpl >/dev/null 2>&1; then
-      # 先清空设备侧目录：否则删掉的模板会残留在设备上继续生效，排查时极易误判
-      "${A[@]}" shell rm -rf "$EXT/templates" >/dev/null
-      "${A[@]}" shell mkdir -p "$EXT/templates" >/dev/null
-      for f in "$tpl_dir"/*.tpl; do
-        "${A[@]}" push "$f" "$EXT/templates/" >/dev/null
+    # 感知素材与规则（ADR-0004）：目标 .tgt + screens.rules。
+    # 先清空设备侧目录，否则删掉的素材会残留在设备上继续生效，排查时极易误判。
+    pdir="$ROOT/training/perception"
+    if ls "$pdir"/targets/*.tgt >/dev/null 2>&1; then
+      "${A[@]}" shell rm -rf "$EXT/perception" >/dev/null
+      "${A[@]}" shell mkdir -p "$EXT/perception/targets" >/dev/null
+      for f in "$pdir"/targets/*.tgt; do
+        "${A[@]}" push "$f" "$EXT/perception/targets/" >/dev/null
       done
-      echo "已推送 templates/（$(ls "$tpl_dir"/*.tpl | wc -l) 个，来源 ${tpl_dir##*/}）"
+      echo "已推送 perception/targets（$(ls "$pdir"/targets/*.tgt | wc -l) 个目标）"
+      if [ -f "$pdir/screens.rules" ]; then
+        "${A[@]}" push "$pdir/screens.rules" "$EXT/perception/screens.rules" >/dev/null
+        echo "已推送 perception/screens.rules"
+      else
+        echo "警告：$pdir/screens.rules 不存在，设备上会保留旧规则"
+      fi
     else
-      echo "未找到模板（$tpl_dir），跳过 templates 推送"
+      echo "未找到感知素材（$pdir/targets），跳过推送"
     fi
     bc --es cmd reload; sleep 1
     "${A[@]}" shell logcat -d -s Mower:I | grep -E "农场已重建|指纹库|模板包" | tail -3 ;;

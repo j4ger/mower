@@ -38,7 +38,9 @@ function route(obs, c)
   -- （真机实测 2026-09-11）；卡片位置本身由 tap_tpl 现场解算。
   if s == "maintheme" then
     if c.retries < 1 then return tap(430, 340, "maintheme", 2000) end
-    return tap_tpl("ep01_card", 1600, 680, "ep_intro", 3500)
+    -- 素材未采，先用实测坐标；采到 ep01_card 素材后换回：
+    -- return tap_tpl("ep01_card", 1600, 680, "ep_intro", 3500)
+    return tap(1600, 680, "ep_intro", 3500)
   end
 
   if s == "ep_intro" then

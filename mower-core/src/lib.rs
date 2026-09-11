@@ -9,9 +9,7 @@ uniffi::setup_scaffolding!("mower_core");
 use std::sync::Mutex;
 
 pub mod farm;
-pub mod locate;
 pub mod lua_router;
-pub mod perception;
 pub mod percept;
 pub mod recruit;
 pub mod recruit_data;

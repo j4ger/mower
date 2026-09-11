@@ -46,8 +46,9 @@ training/smoke/dataset/
 training/smoke/*.pt
 weights/
 
-# 定位模板（.tpl 内是游戏画面派生的亮度面，属采集素材）：本地生成，由 sync 推到设备
-training/templates/
+# 感知素材（.tgt 内是游戏画面派生的亮度面）：本地采集、不入库，由 sync 推到设备
+training/perception
+training/templates
 
 # 真机转储帧与截图（排查用，不入库）
 frame_*.png

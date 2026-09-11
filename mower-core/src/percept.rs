@@ -379,7 +379,8 @@ impl TargetSet {
 
 // ---------- 帧 ----------
 
-/// 一帧的亮度面 + 尺寸。与旧实现一致：**帧不过 Kotlin 的 Bitmap**，RK 侧只递字节。
+/// 一帧的亮度面 + 尺寸。与旧实现一致：**帧不过 Kotlin 的 Bitmap**，Rust 侧只收字节。
+#[derive(Clone, Copy)]
 pub struct Frame<'a> {
     pub luma: &'a [u8],
     pub w: u32,
@@ -389,6 +390,41 @@ pub struct Frame<'a> {
 impl<'a> Frame<'a> {
     pub fn short(&self) -> f64 {
         self.w.min(self.h) as f64
+    }
+}
+
+/// RGBA → 亮度（Rec.601，整数除法）。
+///
+/// 与 Rust 侧其余部分、以及离线采集工具必须**逐位一致**：工具算出的素材亮度面直接
+/// 参与匹配，公式若有偏差就是系统性失配。这条不变式由 `training/collect/percept.py`
+/// 的 `--self-test` 与核心的 `rgba_to_luma_reference` 测试共同钉住。
+pub fn rgba_to_luma(frame: &[u8]) -> Vec<u8> {
+    frame
+        .chunks_exact(4)
+        .map(|px| ((px[0] as u32 * 299 + px[1] as u32 * 587 + px[2] as u32 * 114) / 1000) as u8)
+        .collect()
+}
+
+/// 决策壳眼里的"感知面"：一帧 + 目标集，按名解算。
+///
+/// 这是 percept 与 FSM 的**唯一接缝**：FSM 只说"要目标 X、给个先验"，不知道匹配是怎么
+/// 做的；匹配的升级（mask、金字塔、将来的特征匹配）都不会漏到决策层。
+pub struct PerceptView<'a> {
+    pub frame: Frame<'a>,
+    pub set: &'a TargetSet,
+}
+
+impl PerceptView<'_> {
+    /// 解算一个目标，返回归一化中心；未命中时给出**可读原因**（直接进决策日志）。
+    pub fn resolve_named(&self, name: &str, prior: Option<(f64, f64)>) -> Result<(f64, f64), String> {
+        let Some(t) = self.set.get(name) else {
+            return Err(format!("目标 {name} 未定义"));
+        };
+        let q = Query { prior, radius: None };
+        match resolve(t, &self.frame, &q) {
+            Outcome::Hit(h) => Ok(h.center),
+            Outcome::Miss(m) => Err(format!("{name} {m:?}")),
+        }
     }
 }
 
@@ -1164,6 +1200,21 @@ mod tests {
 
     fn one_target(blob: Vec<u8>) -> TargetSet {
         TargetSet::from_blobs(vec![("test".into(), blob)]).unwrap()
+    }
+
+    /// 跨语言基准：亮度公式必须与采集工具（`training/collect/percept.py --self-test`）
+    /// 逐位一致。素材是**在工具里算好亮度面**再交给这个模块匹配的，公式一有偏差就是
+    /// 系统性失配，而症状只是"识别率莫名偏低"，极难反查——故用一个人手可核的
+    /// 已知答案钉死（三原色 + 黑白，期望值可直接笔算）。
+    #[test]
+    fn rgba_to_luma_reference() {
+        let rgba = vec![
+            0, 0, 0, 255, // 黑 → 0
+            255, 255, 255, 255, // 白 → 255
+            255, 0, 0, 255, // 纯红 → 76
+            0, 0, 255, 255, // 纯蓝 → 29
+        ];
+        assert_eq!(rgba_to_luma(&rgba), vec![0u8, 255, 76, 29]);
     }
 
     /// 核心性质：**同一份素材在不同尺寸与比例的帧上都能定位**（ADR-0004 决策二）。

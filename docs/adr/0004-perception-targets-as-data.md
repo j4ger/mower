@@ -2,8 +2,18 @@
 
 ## 状态
 
-提案（方向已定，分阶段落地；实现未开始）。前置：ADR-0002（状态驱动导航）、
-ADR-0003（任务表数据化 + 定位器管线）。
+已采纳（感知层已落地）。前置：ADR-0002（状态驱动导航）、ADR-0003（任务表数据化 + 定位器管线）。
+
+实现位置：`mower-core/src/percept.rs`（Target/Hit/Miss、锚点+短边几何、金字塔 NCC + 亚像素、
+mask、唯一性 margin、屏幕规则、分层加载）、`training/collect/percept.py`（cut/frames/eval）、
+`training/collect/synth_frames.py`（无设备合成回归）、`mower-core/src/bin/percept_eval.rs`
+（离线验收台，**复用生产匹配器**）。
+
+旧的锚区指纹路线（`screen_db.txt` / `ScreenClassifier` / `AnchorMatcher` / `perception.rs`）
+与 `.tpl` 模板路线（`locate.rs` / `TemplatePack`）**已整体删除**，不做兼容层。
+
+未落地部分：按目标可选的**特征匹配升级项**（无旋转假设下的 (dx,dy,scale) 投票），
+以及动作层坐标统一换成"锚点 + 短边偏移"（本文 Phase 4）。
 
 ## 背景
 
@@ -96,7 +106,7 @@ target  t_stage_1_7_node = patch(...)
 target  t_batch_picker   = patch(...)
 
 screen  stage_detail = all(t_start_action, t_stage_1_7_node)
-screen  ep01_map     = all(t_stage_1_7_node) and not(t_start_action)
+screen  ep01_map     = all(t_stage_1_7_node, not(t_start_action))
 screen  settlement   = all(t_mission_results) and not(t_batch_picker)
 ```
 
