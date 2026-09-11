@@ -104,6 +104,9 @@ impl Router for LuaRouter {
             fields.set(i + 1, f.as_str()).map_err(|e| e.to_string())?;
         }
         c.set("fields", fields).map_err(|e| e.to_string())?;
+        // 本批次实际轮数（1 = 逐轮）：脚本据此决定是否走连续作战的设置阶梯。
+        // 与 Rust 侧 Cond::BatchAbove 同一份数据、同一套语义。
+        c.set("batch", ctx.batch).map_err(|e| e.to_string())?;
 
         // nil → None（无可用转移）；否则必须是完整路由行
         let out: Option<mlua::Table> = route.call((obs, c)).map_err(|e| format!("lua: {e}"))?;
@@ -140,7 +143,7 @@ fn parse_route(t: &mlua::Table) -> Result<RouteOut, String> {
         },
         other => return Err(format!("lua: 未知动作 {other}")),
     };
-    Ok(RouteOut { act, to, settle_ms })
+    Ok(RouteOut { act, to, settle_ms, edge: None })
 }
 
 #[cfg(test)]
@@ -164,7 +167,7 @@ mod tests {
             "function route(o) if o.screen == 'loop' then while true do end end return nil end",
         )
         .unwrap();
-        let ctx = Ctx { screen: None, sanity: None, round: 0, retries: 0, fields: &[] };
+        let ctx = Ctx { screen: None, sanity: None, round: 0, retries: 0, fields: &[], batch: 1 };
         let err = router
             .route(Some("loop"), &ctx)
             .expect_err("死循环应上抛预算错误");

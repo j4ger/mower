@@ -22,6 +22,7 @@ import dev.j4ger.mower.capture.CaptureService
  *   farm_on / farm_off          切换刷理智模式（下次启动生效）
  *   sanity --ei value 171       入场理智
  *   rounds --ei value 3         最大轮数
+ *   batch --ei value 3          连续作战批次次数（1=逐轮；需游戏内已开代理指挥）
  *   pause / resume              INTERACTIVE 暂停 / 恢复（帧流关断/挂回）
  *   dump                        转储下一帧 PNG（路径见 events）
  *   reload                      就地重建农场：重读指纹库/模板/路由脚本（外部文件优先，
@@ -47,6 +48,12 @@ class ControlReceiver : BroadcastReceiver() {
             "rounds" -> {
                 val v = intent.getIntExtra("value", 10)
                 RuntimeBus.update { it.copy(maxRounds = v.coerceIn(1, 99)) }
+            }
+            "batch" -> {
+                // 连续作战批次次数：1 = 逐轮（默认，行为与改造前一致）；2..10 走游戏内置批量。
+                // 需要游戏里已开启「代理指挥」，否则批量不会生效。
+                val v = intent.getIntExtra("value", 1)
+                RuntimeBus.update { it.copy(batchSize = v.coerceIn(1, 10)) }
             }
             "status" -> Log.i(
                 TAG,

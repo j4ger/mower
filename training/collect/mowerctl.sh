@@ -12,6 +12,7 @@
 #   mowerctl.sh farm_on | farm_off     刷理智模式（下次启动生效）
 #   mowerctl.sh sanity 171             入场理智
 #   mowerctl.sh rounds 3               最大轮数
+#   mowerctl.sh batch 3                连续作战批次次数（1=逐轮；需游戏内已开代理指挥）
 #   mowerctl.sh pause | resume         INTERACTIVE 暂停 / 恢复
 #   mowerctl.sh dump                   转储下一帧 PNG（adb pull 路径见 screen）
 #   mowerctl.sh reload                 就地重建农场（重读指纹库/模板/路由脚本）
@@ -93,6 +94,7 @@ case "$cmd" in
   farm_off)    bc --es cmd farm_off && echo "farm mode OFF" ;;
   sanity)      bc --es cmd sanity --ei value "${1:-30}" && echo "sanity=${1:-30}" ;;
   rounds)      bc --es cmd rounds --ei value "${1:-10}" && echo "rounds=${1:-10}" ;;
+  batch)       bc --es cmd batch --ei value "${1:-1}" && echo "batch=${1:-1}（1=逐轮；需游戏内已开代理指挥）" ;;
   pause)       bc --es cmd pause && echo "已暂停（INTERACTIVE：帧流关断）" ;;
   resume)      bc --es cmd resume && echo "已恢复（重同步）" ;;
   dump)        bc --es cmd dump && echo "已请求转储，路径见: $0 screen / events" ;;

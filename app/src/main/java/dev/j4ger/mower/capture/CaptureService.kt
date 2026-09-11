@@ -452,6 +452,7 @@ class CaptureService : Service() {
                 allowRefill = false,
                 initialCount = RuntimeBus.state.value.sanityInput.toUInt(),
                 stepRetryLimit = 2u,
+                batchSize = RuntimeBus.state.value.batchSize.coerceAtLeast(1).toUInt(),
             ),
             routeScript = readRouteScript(),
             dispatch = ::dispatchFarmAction,

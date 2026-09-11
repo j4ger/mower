@@ -65,6 +65,13 @@ pub enum Cond {
     /// 加分支——那正是 ADR-0003 禁止的方向。字段由感知层填（OCR/模板/规则），
     /// 决策层只做**封闭枚举上的比较**，不引入闭包与脚本。
     FieldContains(&'static str),
+    /// 本批次实际要打的轮数 > n（批量设置的阶梯用它逐档放行；单轮模式下恒为假，
+    /// 于是批次设置行**完全不参与**——这是"默认行为零改动"的保证）。
+    BatchAbove(u32),
+    /// 合取：全部成立才成立（空列表视为成立）。
+    /// 有它才能表达"第 k 档 **且** 批次还没设够"这类组合守卫——只靠单一 Cond
+    /// 会让阶梯在批次门控下同时满足、永远只发第一条。
+    All(&'static [Cond]),
 }
 
 impl Cond {
@@ -77,6 +84,8 @@ impl Cond {
             Cond::RoundBelow(n) => ctx.round < *n,
             Cond::RetriesBelow(n) => ctx.retries < *n,
             Cond::FieldContains(v) => ctx.fields.iter().any(|f| f == v),
+            Cond::BatchAbove(n) => ctx.batch > *n,
+            Cond::All(cs) => cs.iter().all(|c| c.eval(ctx)),
         }
     }
 }
@@ -91,6 +100,9 @@ pub struct Ctx<'a> {
     /// 本帧的感知内容字段（如招募界面读到的标签名）。空切片 = 无内容信息，
     /// 此时 FieldContains 一律为假（宁停不乱点：没有依据就不放行）。
     pub fields: &'a [String],
+    /// 本批次实际轮数（1 = 逐轮）；route 表用 [Cond::BatchAbove] 决定是否走
+    /// 批量设置阶梯。
+    pub batch: u32,
 }
 
 // ---------- 2. 声明式转移表 ----------
@@ -186,7 +198,82 @@ pub static NAV_1_7: &[Transition] = &[
         from: "ep01_map", when: Cond::Always,
         act: NavAct::Tap { x: 1215, y: 350 }, to: "stage_detail", settle_ms: 3000,
     },
-    // 关卡页：理智足够 → 开始行动（守卫示例）
+    // ---- 游戏内置「连续作战」的批次设置阶梯（仅 batch > 1 时参与）----
+    //
+    // 交互实测（docs/device/real-device-debug-2026-09-11.md §12）：关卡详情页右下的
+    // `↻ ×N` 控件点开是纵向滚轮，**高亮行固定在 y≈670（基准像素）、行距 88、列 x=2160**，
+    // 上方依次是 N+1..N+3；拖动有惯性但**拖到端部会饱和**，而"点高亮行上方第 k 行"
+    // 精确 +k。于是选 N 的做法是：开列表 → 大幅上拖饱和到 ×1 → 视需要点 1~3 次 → 关列表。
+    //
+    // 三段式（每段对应"当前选中值"不同，可用行位都是 582/494/406 = 上方 1/2/3 行）：
+    //   第 1 段从 ×1 出发可达 ×2/×3/×4；第 2 段从 ×4 出发可达 ×5/×6/×7；
+    //   第 3 段从 ×7 出发可达 ×8/×9/×10。每段内**降序门控**（先试最大的），
+    //   于是 2..=10 都能精确命中，且最多 3 次点击、关闭档位固定在第 4 档。
+    // 每档的 retries 上界不同（1/2/3/4），保证按序只发一次：retries 由"发出动作后
+    // settle 窗口过了仍停在本屏"驱动，阶梯每发一档就前进一档。
+    //
+    // 实测待补：**代理指挥必须已勾选**（批量依赖它）。这里不去点它——勾选框状态在没有
+    // OCR 时读不到，盲点可能把它关掉。上机前请在游戏里确认。
+    Transition {
+        from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(1), Cond::BatchAbove(1)]),
+        act: NavAct::Tap { x: 2160, y: 1000 }, to: "stage_detail", settle_ms: 700,
+    },
+    Transition {
+        from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(2), Cond::BatchAbove(1)]),
+        act: NavAct::Swipe { x0: 2160, y0: 670, x1: 2160, y1: 150, ms: 400 },
+        to: "stage_detail", settle_ms: 700,
+    },
+    Transition {
+        from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(3), Cond::BatchAbove(3)]),
+        act: NavAct::Tap { x: 2160, y: 406 }, to: "stage_detail", settle_ms: 700,
+    },
+    Transition {
+        from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(3), Cond::BatchAbove(2)]),
+        act: NavAct::Tap { x: 2160, y: 494 }, to: "stage_detail", settle_ms: 700,
+    },
+    Transition {
+        from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(3), Cond::BatchAbove(1)]),
+        act: NavAct::Tap { x: 2160, y: 582 }, to: "stage_detail", settle_ms: 700,
+    },
+    Transition {
+        from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(4), Cond::BatchAbove(6)]),
+        act: NavAct::Tap { x: 2160, y: 406 }, to: "stage_detail", settle_ms: 700,
+    },
+    Transition {
+        from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(4), Cond::BatchAbove(5)]),
+        act: NavAct::Tap { x: 2160, y: 494 }, to: "stage_detail", settle_ms: 700,
+    },
+    Transition {
+        from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(4), Cond::BatchAbove(4)]),
+        act: NavAct::Tap { x: 2160, y: 582 }, to: "stage_detail", settle_ms: 700,
+    },
+    Transition {
+        from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(5), Cond::BatchAbove(9)]),
+        act: NavAct::Tap { x: 2160, y: 406 }, to: "stage_detail", settle_ms: 700,
+    },
+    Transition {
+        from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(5), Cond::BatchAbove(8)]),
+        act: NavAct::Tap { x: 2160, y: 494 }, to: "stage_detail", settle_ms: 700,
+    },
+    Transition {
+        from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(5), Cond::BatchAbove(7)]),
+        act: NavAct::Tap { x: 2160, y: 582 }, to: "stage_detail", settle_ms: 700,
+    },
+    // 关列表：阶梯在哪一档结束取决于 batch（第 1/2/3 段的末尾分别是 retries 3/4/5），
+    // 所以关闭行也要**分成三档**、每档窗口只覆盖一种结束位置——否则它会在自己的
+    // 窗口内连发，而同一行连发就是"同一条边卡住"，会被守卫升级成 FAIL_SAFE（踩过）。
+    Transition {
+        from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(4), Cond::BatchAbove(1)]),
+        act: NavAct::Tap { x: 700, y: 305 }, to: "stage_detail", settle_ms: 700,
+    },
+    Transition {
+        from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(5), Cond::BatchAbove(4)]),
+        act: NavAct::Tap { x: 700, y: 305 }, to: "stage_detail", settle_ms: 700,
+    },
+    Transition {
+        from: "stage_detail", when: Cond::All(&[Cond::RetriesBelow(6), Cond::BatchAbove(7)]),
+        act: NavAct::Tap { x: 700, y: 305 }, to: "stage_detail", settle_ms: 700,
+    },
     Transition {
         from: "stage_detail", when: Cond::SanityAtLeast(6),
         act: NavAct::Tap { x: 2463, y: 1088 }, to: "squad", settle_ms: 4000,
@@ -257,6 +344,14 @@ pub struct RouteOut {
     /// 预期到达屏（诊断与边核验用）
     pub to: String,
     pub settle_ms: u64,
+    /// **边的身份**（静态表 = 行序号；脚本路由没有稳定标识 → None）。
+    ///
+    /// 为什么需要：先前靠 (from,to,settle) 结构指纹判"同一条边"，于是任何
+    /// "同一屏、同样动作、连发多次"的阶梯（批次设置、轮播归位）都会被错判成
+    /// "卡住"并升级 FAIL_SAFE——实测批次阶梯第 3 档就炸。行为上它们确实是不同的
+    /// 边（不同档位），只是动作恰好相同；所以身份必须显式，而不是从时长推断。
+    /// 脚本侧拿不到行号，故回退结构指纹（并接受该限制，见 ADR-0003 增补）。
+    pub edge: Option<u32>,
 }
 
 /// 路由行动作：直接动作，或待现场解算的模板定位点击（ADR-0003 定位器管线）。
@@ -293,11 +388,14 @@ impl Router for StaticRouter {
         Ok(self
             .nav
             .iter()
-            .find(|tr| tr.from == s && tr.when.eval(ctx))
-            .map(|tr| RouteOut {
+            .enumerate()
+            .find(|(_, tr)| tr.from == s && tr.when.eval(ctx))
+            .map(|(i, tr)| RouteOut {
                 act: tr.act.route_act(),
                 to: tr.to.to_string(),
                 settle_ms: tr.settle_ms,
+                // 行序号即身份：静态表在编译期固定，天然稳定
+                edge: Some(i as u32),
             }))
     }
 }
@@ -316,6 +414,12 @@ pub struct FarmConfig {
     pub initial_count: Option<u32>,
     /// 每步重发上限，超过改用返回键
     pub step_retry_limit: u32,
+    /// 游戏内置「连续作战」的批次次数（1 = 不用批量，走逐轮老路径）。
+    ///
+    /// 语义是"**一批 = N 轮**"：游戏内部连打，我们只在开打时扣 N 轮资源、
+    /// 在收尾时记 N 轮，中途不干预（实测批内各场之间不需要操作）。
+    /// 实际批次会按理智可负担轮数收敛（见 FarmFSM::batch），避免打到一半卡住。
+    pub batch_size: u32,
 }
 
 impl Default for FarmConfig {
@@ -327,6 +431,7 @@ impl Default for FarmConfig {
             allow_refill: false,
             initial_count: None,
             step_retry_limit: 2,
+            batch_size: 1,
         }
     }
 }
@@ -417,6 +522,8 @@ struct LastEdge {
     from: String,
     to: String,
     settle_ms: u64,
+    /// 见 [RouteOut::edge]：静态表带行序号，脚本路由为 None（回退结构指纹）。
+    edge: Option<u32>,
 }
 
 impl FarmFSM {
@@ -496,9 +603,31 @@ impl FarmFSM {
     }
 
     fn budget_ok(&self) -> bool {
+        // 闸口按**一次批次**的消耗算：批量模式下要能负担得起整批，
+        // 否则会出现"打到一半没理智"的中间态（那是最难恢复的状态）。
+        let need = self.config.cost_per_round as i64 * self.batch() as i64;
         match self.count {
-            Some(s) => s >= self.config.cost_per_round as i64,
+            Some(s) => s >= need,
             None => true,
+        }
+    }
+
+    /// 本批次实际要打的轮数（22651）。
+    ///
+    /// 批量模式（`config.batch_size > 1`）下取"设定值"与"理智负担得起的轮数"的较小者：
+    /// 理智只够 4 轮就不设 10，免得打到一半卡住；不足则退回逐轮（=1）。
+    /// 单轮模式（默认）恒为 1，行为与改造前完全一致。
+    pub fn batch(&self) -> u32 {
+        let want = self.config.batch_size;
+        if want <= 1 {
+            return 1;
+        }
+        match self.count {
+            Some(s) => {
+                let afford = (s / self.config.cost_per_round as i64).max(0) as u32;
+                want.min(afford).max(1)
+            }
+            None => want,
         }
     }
 
@@ -566,7 +695,7 @@ impl FarmFSM {
         // 「到达即完成」的屏：不依赖结算/等待阶段，直接计一轮（无战斗形状的任务靠它收工）
         if let Some(s) = obs.screen {
             if self.def.complete_screens.contains(&s) {
-                self.round += 1;
+                self.round += self.batch();
                 self.retries = 0;
                 self.last_edge = None;
                 self.issued_same_edge = 0;
@@ -668,6 +797,7 @@ impl FarmFSM {
             round: self.round,
             retries: self.retries,
             fields,
+            batch: self.batch(),
         };
         let matched = self.router.route(obs.screen, &ctx);
 
@@ -692,10 +822,15 @@ impl FarmFSM {
                 };
                 // 同一条边重发多次仍无进展 → 升级 FAIL_SAFE（宁停不乱点；
                 // 轮播序列的每条边只发一次，不受此限制）
+                // 边身份：两侧都有显式身份（静态表）就按身份比；只要有一侧没有
+                // （脚本路由），回退到 (from,to,settle) 结构指纹。
                 let same = self
                     .last_edge
                     .as_ref()
-                    .map(|e| e.to == out.to && e.settle_ms == out.settle_ms && e.from == screen)
+                    .map(|e| match (e.edge, out.edge) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => e.to == out.to && e.settle_ms == out.settle_ms && e.from == screen,
+                    })
                     .unwrap_or(false);
                 if same {
                     self.issued_same_edge += 1;
@@ -718,6 +853,7 @@ impl FarmFSM {
                     from: screen.to_string(),
                     to: out.to.clone(),
                     settle_ms: out.settle_ms,
+                    edge: out.edge,
                 });
                 Decision { action, note: format!("{screen} → {}", out.to) }
             }
@@ -796,8 +932,8 @@ impl FarmFSM {
                 Decision { action: tap_px(self.def.dismiss_tap_px.0, self.def.dismiss_tap_px.1), note: "关闭结算/掉落摘要".into() }
             }
             Some(s) if self.def.done_screens.contains(&s) => {
-                // 回到地图/主页：一轮完成
-                self.round += 1;
+                // 回到地图/主页：一轮（批量模式下是整批）完成
+                self.round += self.batch();
                 if self.round >= self.config.max_rounds {
             self.stop_reason = Some(StopReason::RoundsDone);
                     self.phase = Phase::Done;
@@ -834,9 +970,14 @@ impl FarmFSM {
         }
     }
 
+    /// 记资源账：批量模式下**一次进战斗即扣整批**（游戏内部连打，中途不再经过我们的
+    /// 记账点，所以必须一次算清）；单轮模式扣一轮，行为不变。
+    /// 注意轮数计数不在这里——"完成"才计轮（见 done_screens / complete_screens），
+    /// 资源在"开打"时扣、轮数在"收尾"时加，这是两个不同的记账点。
     fn spend_round(&mut self) {
+        let n = self.batch() as i64;
         if let Some(s) = self.count.as_mut() {
-            *s -= self.config.cost_per_round as i64;
+            *s -= self.config.cost_per_round as i64 * n;
         }
     }
 
@@ -1143,6 +1284,33 @@ mod tests {
     }
 
     /// 表驱动核心断言：对每个 from 屏，FSM 输出的动作必须等于
+
+    /// 到战斗之前的**屏序列**（真机实测顺序）。
+    ///
+    /// 测试一律按屏序列驱动，**不要**按 NAV 表的行序走：表里同一屏可以有多条自环边
+    /// （批次设置阶梯、轮播归位），按行喂会在 batch=1 时重复喂同一屏、把"同一条边连发"
+    /// 的守卫喂成 FAIL_SAFE——那是测试的走法问题，不是引擎问题（这个坑踩过一次）。
+    pub(super) const SCREENS_TO_BATTLE: &[&str] = &[
+        "home", "terminal", "maintheme", "ep_intro", "ep00_map", "ep01_intro", "ep01_map",
+        "stage_detail", "squad",
+    ];
+
+    /// 按屏序列走到编队屏。
+    pub(super) fn walk_to_squad(f: &mut FarmFSM, now: &mut u64) {
+        for s in SCREENS_TO_BATTLE {
+            at(f, s, now);
+        }
+    }
+
+    /// 路由决策的**可比较投影**：只取 (act, to, settle)，刻意排除 `edge`。
+    ///
+    /// 边身份只有静态表能给（行序号），脚本路由给 None——那是实现细节，不是决策。
+    /// 等价性要断言的是"同一观测下两个后端做同样的决定"，故比较投影而非整个结构。
+    pub(super) fn project(
+        r: Result<Option<RouteOut>, String>,
+    ) -> Result<Option<(RouteAct, String, u64)>, String> {
+        r.map(|o| o.map(|o| (o.act, o.to, o.settle_ms)))
+    }
     /// **该屏首个守卫满足的边**的动作（路由表语义）。
     /// 表改了测试自动跟随，无需手工维护。
     #[test]
@@ -1161,7 +1329,7 @@ mod tests {
             let d = at(&mut f, screen, &mut now);
 
             // 期望：该屏首个 when 在当前上下文成立的边
-            let ctx = Ctx { screen: Some(screen), sanity: Some(999), round: 0, retries: 0, fields: &[] };
+            let ctx = Ctx { screen: Some(screen), sanity: Some(999), round: 0, retries: 0, fields: &[], batch: 1 };
             let expect = NAV_1_7
                 .iter()
                 .find(|tr| tr.from == screen && tr.when.eval(&ctx))
@@ -1202,7 +1370,7 @@ mod tests {
     /// 守卫条件本身的穷举测试（纯函数，无副作用）
     #[test]
     fn cond_eval_is_pure_and_correct() {
-        let ctx = Ctx { screen: Some("home"), sanity: Some(30), round: 2, retries: 1, fields: &[] };
+        let ctx = Ctx { screen: Some("home"), sanity: Some(30), round: 2, retries: 1, fields: &[], batch: 1 };
         assert!(Cond::Always.eval(&ctx));
         assert!(Cond::ScreenIs("home").eval(&ctx));
         assert!(!Cond::ScreenIs("terminal").eval(&ctx));
@@ -1224,9 +1392,7 @@ mod tests {
         let mut f = fsm();
         let mut now = 0u64;
         // 沿边表走到 squad
-        for t in NAV_1_7.iter().take_while(|t| t.to != "battle") {
-            at(&mut f, t.from, &mut now);
-        }
+        walk_to_squad(&mut f, &mut now);
         // 编队屏 → 开战
         at(&mut f, "squad", &mut now);
         at(&mut f, "battle", &mut now); // 点击后屏幕变战斗 → 切相位
@@ -1247,9 +1413,7 @@ mod tests {
     fn settlement_to_map_completes_round() {
         let mut f = fsm();
         let mut now = 0u64;
-        for t in NAV_1_7.iter().take_while(|t| t.to != "battle") {
-            at(&mut f, t.from, &mut now);
-        }
+        walk_to_squad(&mut f, &mut now);
         at(&mut f, "squad", &mut now);
         at(&mut f, "battle", &mut now); // 点击后屏幕变战斗 → 切相位
         now += 120_000;
@@ -1268,9 +1432,7 @@ mod tests {
         let mut f = fsm(); // 20 / 6 → 3 轮后剩 2
         let mut now = 0u64;
         for _ in 0..3 {
-            for t in NAV_1_7.iter().take_while(|t| t.to != "battle") {
-                at(&mut f, t.from, &mut now);
-            }
+            walk_to_squad(&mut f, &mut now);
             at(&mut f, "squad", &mut now);
             at(&mut f, "battle", &mut now);
             now += 120_000;
@@ -1384,9 +1546,7 @@ end
     fn settle_taps_are_throttled() {
         let mut f = fsm();
         let mut now = 0u64;
-        for t in NAV_1_7.iter().take_while(|t| t.to != "battle") {
-            at(&mut f, t.from, &mut now);
-        }
+        walk_to_squad(&mut f, &mut now);
         at(&mut f, "squad", &mut now);
         at(&mut f, "battle", &mut now);
         now += 120_000;
@@ -1406,9 +1566,7 @@ end
             0,
         );
         let mut now = 0u64;
-        for t in NAV_1_7.iter().take_while(|t| t.to != "battle") {
-            at(&mut f, t.from, &mut now);
-        }
+        walk_to_squad(&mut f, &mut now);
         at(&mut f, "squad", &mut now);
         at(&mut f, "battle", &mut now);
         // INTERACTIVE 暂停 10 分钟后恢复：resync 平移时间基线
@@ -1426,9 +1584,7 @@ end
             0,
         );
         let mut now = 0u64;
-        for t in NAV_1_7.iter().take_while(|t| t.to != "battle") {
-            at(&mut f, t.from, &mut now);
-        }
+        walk_to_squad(&mut f, &mut now);
         at(&mut f, "squad", &mut now);
         at(&mut f, "battle", &mut now); // 点击后屏幕变战斗 → 切相位
         now += 11_000;
@@ -1454,9 +1610,7 @@ end
         );
         let mut now = 0u64;
         for _ in 0..2 {
-            for t in NAV_1_7.iter().take_while(|t| t.to != "battle") {
-                at(&mut f, t.from, &mut now);
-            }
+            walk_to_squad(&mut f, &mut now);
             at(&mut f, "squad", &mut now);
             at(&mut f, "battle", &mut now);
             now += 120_000;
@@ -1576,6 +1730,7 @@ end
 #[cfg(test)]
 mod ffi_tests {
     use super::*;
+    use super::tests::{walk_to_squad, SCREENS_TO_BATTLE};
 
     /// 最小可用感知素材（一个居中目标）+ 一条把 `home` 定义为"该目标在场"的规则。
     /// 这些用例关心的是决策与 FFI 契约，不是识别精度，故素材刻意做得简单。
@@ -1621,12 +1776,12 @@ mod ffi_tests {
         assert_eq!(engine.phase(), "nav");
 
         let mut now = 0u64;
-        // 沿边表喂 from 屏，直到进入战斗
-        for tr in NAV_1_7.iter().take_while(|tr| tr.to != "battle") {
+        // 按屏序列走（不要按表行序：同一屏可能有多条自环边）
+        for s in SCREENS_TO_BATTLE {
             now += 5_000;
-            let t = engine.on_obs(Some(tr.from.to_string()), true, now);
-            assert_eq!(t.phase, "nav", "边 {} 后应仍在导航", tr.from);
-            now += tr.settle_ms;
+            let t = engine.on_obs(Some(s.to_string()), true, now);
+            assert_eq!(t.phase, "nav", "{s} 后应仍在导航");
+            now += 5_000;
         }
         // 编队屏 → 开战（点击）
         now += 10_000;
@@ -1664,10 +1819,10 @@ mod ffi_tests {
         assert_eq!(engine.route_backend(), "lua", "脚本应成功加载");
 
         let mut now = 0u64;
-        for tr in NAV_1_7.iter().take_while(|tr| tr.to != "battle") {
+        for s in SCREENS_TO_BATTLE {
             now += 5_000;
-            engine.on_obs(Some(tr.from.to_string()), true, now);
-            now += tr.settle_ms;
+            engine.on_obs(Some(s.to_string()), true, now);
+            now += 5_000;
         }
         now += 10_000;
         let t = engine.on_obs(Some("squad".into()), true, now);
@@ -1690,6 +1845,7 @@ mod ffi_tests {
 #[cfg(test)]
 mod lua_router_tests {
     use super::*;
+    use super::tests::project;
     use crate::farm::{Router, RouteOut};
 
     /// 等价矩阵：静态表 vs Lua 脚本，对全部 from 屏 × 重试序 × 理智档
@@ -1705,20 +1861,24 @@ mod lua_router_tests {
         screens.dedup();
         screens.push("not_in_db");
 
+        // retries 要盖到批次阶梯的最后一档（12），batch 要盖住"设 1/部分/满"三段——
+        // 阶梯的静态行与 Lua 行正是在 batch > 1 时才分叉，不覆盖就等于没测。
         for &screen in &screens {
-            for retries in 0..=5u32 {
+            for retries in 0..=13u32 {
                 for sanity in [None, Some(3i64), Some(999)] {
-                    let ctx = Ctx { screen: Some(screen), sanity, round: 1, retries, fields: &[] };
-                    assert_eq!(
-                        stat.route(Some(screen), &ctx),
-                        lua.route(Some(screen), &ctx),
-                        "screen={screen} retries={retries} sanity={sanity:?} 路由不一致"
-                    );
+                    for batch in [1u32, 2, 3, 5, 10] {
+                        let ctx = Ctx { screen: Some(screen), sanity, round: 1, retries, fields: &[], batch };
+                        assert_eq!(
+                            project(stat.route(Some(screen), &ctx)),
+                            project(lua.route(Some(screen), &ctx)),
+                            "screen={screen} retries={retries} sanity={sanity:?} batch={batch} 路由不一致"
+                        );
+                    }
                 }
             }
         }
         // 未识别屏：双方都应返回 None
-        let ctx = Ctx { screen: None, sanity: Some(99), round: 0, retries: 0, fields: &[] };
+        let ctx = Ctx { screen: None, sanity: Some(99), round: 0, retries: 0, fields: &[], batch: 1 };
         assert_eq!(stat.route(None, &ctx), lua.route(None, &ctx));
         assert_eq!(stat.route(None, &ctx), Ok(None));
     }
@@ -1850,6 +2010,7 @@ end
 #[cfg(test)]
 mod frame_rate_tests {
     use super::*;
+    use super::tests::{walk_to_squad, SCREENS_TO_BATTLE};
 
     #[test]
     fn interval_mapping_is_low_for_nav_idle_for_battle() {
@@ -1865,11 +2026,7 @@ mod frame_rate_tests {
 
         // 走到战斗
         let mut now = 0u64;
-        for tr in NAV_1_7.iter().take_while(|tr| tr.to != "battle") {
-            now += 5_000;
-            f.on_obs(Obs { screen: Some(tr.from), changed: true, now_ms: now }, now);
-            now += tr.settle_ms;
-        }
+        walk_to_squad(&mut f, &mut now);
         now += 5_000;
         f.on_obs(Obs { screen: Some("battle"), changed: true, now_ms: now }, now);
         assert_eq!(f.frame_rate_mode(), FrameRateMode::Idle, "战斗期应降帧");
@@ -1891,11 +2048,7 @@ mod frame_rate_tests {
             0,
         );
         let mut now = 0u64;
-        for tr in NAV_1_7.iter().take_while(|tr| tr.to != "battle") {
-            now += 5_000;
-            f.on_obs(Obs { screen: Some(tr.from), changed: true, now_ms: now }, now);
-            now += tr.settle_ms;
-        }
+        walk_to_squad(&mut f, &mut now);
         now += 5_000;
         f.on_obs(Obs { screen: Some("battle"), changed: true, now_ms: now }, now);
         now += 6_000;
@@ -2101,6 +2254,7 @@ mod stop_reason_tests {
 #[cfg(test)]
 mod content_task_tests {
     use super::*;
+    use super::tests::project;
 
     /// 一个**结构完全不同**的第二个任务：没有导航循环、没有战斗等待、没有结算，
     /// 决策完全由"感知内容字段"驱动。它存在的意义是证明 ADR-0003 的核心主张——
@@ -2163,7 +2317,7 @@ mod content_task_tests {
     /// 这正是"宁停不乱点"在内容依赖场景下的落点（拿不到标签就不赌高资）。
     #[test]
     fn empty_fields_never_satisfy_content_conditions() {
-        let ctx = Ctx { screen: Some("recruit"), sanity: None, round: 0, retries: 0, fields: &[] };
+        let ctx = Ctx { screen: Some("recruit"), sanity: None, round: 0, retries: 0, fields: &[], batch: 1 };
         assert!(!Cond::FieldContains("高级资深干员").eval(&ctx));
         let (d, _) = drive(&[]);
         assert_eq!(d.action, tap_px(200, 200), "无内容应落默认分支，而不是猜高资");
@@ -2214,12 +2368,176 @@ end
                 round: 0,
                 retries: 0,
                 fields: &fields,
+                batch: 1,
             };
             assert_eq!(
-                stat.route(Some("recruit"), &ctx),
-                lua.route(Some("recruit"), &ctx),
+                project(stat.route(Some("recruit"), &ctx)),
+                project(lua.route(Some("recruit"), &ctx)),
                 "fields={fields:?} 时静态表与 Lua 路由不一致"
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    fn fsm(batch: u32, count: Option<u32>) -> FarmFSM {
+        FarmFSM::new(
+            &FARM_1_7,
+            FarmConfig {
+                batch_size: batch,
+                initial_count: count,
+                max_rounds: 10,
+                ..Default::default()
+            },
+            0,
+        )
+    }
+
+    fn at(f: &mut FarmFSM, screen: &str, now: &mut u64) -> Decision {
+        *now += 5_000;
+        f.on_obs(Obs { screen: Some(screen), changed: true, now_ms: *now }, *now)
+    }
+
+    /// 滑轨相关位置的**基准像素**。注意 Action::Tap 携带的是**归一化坐标**，
+    /// 比较时必须经 tap_px 换算——测试助手一开始把像素常量直接跟归一化坐标比，
+    /// 于是"明明开始了行动却判成没开始"（踩过一次，别再把单位搞混）。
+    const SLIDER_ROWS: [u32; 3] = [582, 494, 406];
+    const OPEN: (u32, u32) = (2160, 1000);
+    const CLOSE: (u32, u32) = (700, 305);
+    const START: (u32, u32) = (2463, 1088);
+
+    fn is_tap_on(a: &Action, p: (u32, u32)) -> bool {
+        *a == tap_px(p.0, p.1)
+    }
+
+    /// 在关卡页把阶梯走完，返回 (阶梯内动作序列, 是否到达"开始行动")。
+    fn run_ladder(f: &mut FarmFSM, now: &mut u64) -> (Vec<Action>, bool) {
+        let mut out = Vec::new();
+        for _ in 0..20 {
+            let d = at(f, "stage_detail", now);
+            eprintln!("LADDER {} {:?} | {}", out.len(), d.action, d.note);
+            let a = d.action.clone();
+            if is_tap_on(&a, START) {
+                return (out, true);
+            }
+            out.push(a);
+        }
+        (out, false)
+    }
+
+    /// **默认（batch = 1）行为必须与改造前一致**：关卡页直接点开始行动，阶梯一步都不参与。
+    /// 这是"零改动"的回归防线。
+    #[test]
+    fn single_round_path_is_untouched() {
+        let mut f = fsm(1, Some(999));
+        let mut now = 0u64;
+        let d = at(&mut f, "stage_detail", &mut now);
+        assert_eq!(d.action, tap_px(2463, 1088), "batch=1 应直接开始行动: {}", d.note);
+    }
+
+    /// 阶梯形状：开列表 → 上拖饱和 → 点 (b-1) 次（每次一行位）→ 关列表 → 开始行动。
+    /// 点击次数必须**精确**等于 ceil((b-1)/3)：多一次多打一场，少一次少打一场。
+    #[test]
+    fn ladder_shape_and_tap_count_match_batch_size() {
+        for b in [2u32, 3, 4, 5, 7, 10] {
+            let mut f = fsm(b, Some(9999));
+            let mut now = 0u64;
+            let (seq, started) = run_ladder(&mut f, &mut now);
+            assert!(started, "batch={b} 应在阶梯结束后开始行动");
+
+            assert!(
+                seq.first().map(|a| is_tap_on(a, OPEN)).unwrap_or(false),
+                "batch={b} 首步应是开列表: {seq:?}"
+            );
+            assert!(
+                matches!(seq.get(1), Some(Action::Swipe { .. })),
+                "batch={b} 第二步应是上拖饱和: {seq:?}"
+            );
+            assert!(
+                seq.last().map(|a| is_tap_on(a, CLOSE)).unwrap_or(false),
+                "batch={b} 末步应是关列表: {seq:?}"
+            );
+
+            // 阶梯内的点击 = 全部 Tap 里去掉开列表与关列表
+            let taps: Vec<Action> = seq
+                .iter()
+                .filter(|a| matches!(a, Action::Tap { .. }) && !is_tap_on(a, OPEN) && !is_tap_on(a, CLOSE))
+                .cloned()
+                .collect();
+            let expect_taps = ((b - 1) as f64 / 3.0).ceil() as usize;
+            assert_eq!(taps.len(), expect_taps, "batch={b} 的点击次数不符: {taps:?}");
+            for a in &taps {
+                assert!(
+                    SLIDER_ROWS.iter().any(|r| is_tap_on(a, (2160, *r))),
+                    "batch={b} 出现了行位之外的点击: {a:?}"
+                );
+            }
+        }
+    }
+
+    /// 理智不够就**收敛批次**，而不是硬设大次数打到一半卡住：
+    /// 设 10 但只够 3 轮 → 实际按 3 走（点 1 次）。
+    #[test]
+    fn batch_is_capped_by_affordable_sanity() {
+        // 20 理智 / 每轮 6 → 负担得起 3 轮
+        let mut f = fsm(10, Some(20));
+        assert_eq!(f.batch(), 3, "应收敛到理智可负担的轮数");
+
+        let mut now = 0u64;
+        let (seq, started) = run_ladder(&mut f, &mut now);
+        assert!(started);
+        let taps = seq.iter().filter(|a| matches!(a, Action::Tap { .. }) && !is_tap_on(a, OPEN) && !is_tap_on(a, CLOSE)).count();
+        // 收敛到 3 轮：从饱和的 ×1 只需点 1 次（×2 → ×3）
+        assert_eq!(taps, 1, "收敛到 3 轮应只点 1 次行位");
+    }
+
+    /// 计数语义：**一批 = N 轮**。开打时一次扣整批资源，收尾时一次记 N 轮——
+    /// 因为游戏内部连打，中途不再经过我们的记账点。
+    #[test]
+    fn one_batch_credits_n_rounds_and_n_costs() {
+        let mut f = fsm(3, Some(100));
+        let mut now = 0u64;
+        at(&mut f, "ep01_map", &mut now);
+        let (_, started) = run_ladder(&mut f, &mut now);
+        assert!(started);
+        at(&mut f, "squad", &mut now);
+        // 进战斗：资源一次扣 3 轮
+        at(&mut f, "battle", &mut now);
+        assert_eq!(f.count_estimate(), Some(100 - 3 * 6), "开打应一次扣整批资源");
+        assert_eq!(f.rounds_done(), 0, "轮数在收尾时才记");
+        // 收尾：一次记 3 轮
+        at(&mut f, "settlement", &mut now);
+        let d = at(&mut f, "ep01_map", &mut now);
+        assert_eq!(f.rounds_done(), 3, "一批应记 3 轮");
+        assert!(d.note.contains("轮"), "note: {}", d.note);
+    }
+
+    /// `Cond::All` 的语义：全真才真，空列表视为真。
+    #[test]
+    fn all_cond_requires_every_clause() {
+        let ctx = Ctx { screen: Some("x"), sanity: Some(5), round: 0, retries: 1, fields: &[], batch: 3 };
+        assert!(Cond::All(&[Cond::Always, Cond::RetriesBelow(2)]).eval(&ctx));
+        assert!(!Cond::All(&[Cond::Always, Cond::RetriesBelow(1)]).eval(&ctx), "有一项不成立就应整体为假");
+        assert!(Cond::All(&[]).eval(&ctx), "空合取视为成立");
+        assert!(Cond::BatchAbove(2).eval(&ctx));
+        assert!(!Cond::BatchAbove(3).eval(&ctx));
+    }
+
+    /// 边身份显式化后的关键性质：**同一屏、同样动作、连发多次的阶梯不再被误判成卡住**。
+    /// 这是改造前会 FAIL_SAFE 的场景（实测第 3 档炸），必须钉住。
+    #[test]
+    fn repeated_identical_taps_are_not_mistaken_for_stuck() {
+        let mut f = fsm(10, Some(9999));
+        let mut now = 0u64;
+        let (seq, started) = run_ladder(&mut f, &mut now);
+        assert!(started, "连发同位置点击不应升级 FAIL_SAFE");
+        assert_ne!(f.phase, Phase::FailSafe, "note 链: {seq:?}");
+        // batch=10 的第 1/2/3 段点击都落在同一个行位（上方 3 行）——正是"动作相同、边不同"
+        let repeated = seq.iter().filter(|a| is_tap_on(a, (2160, 406))).count();
+        assert_eq!(repeated, 3, "batch=10 应有三次同位置点击（分属三条边）");
     }
 }

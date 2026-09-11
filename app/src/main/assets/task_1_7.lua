@@ -61,6 +61,30 @@ function route(obs, c)
   end
 
   if s == "stage_detail" then
+    -- 连续作战的批次设置阶梯（与 NAV 表逐行等价）。
+    -- 交互实测见 docs/device/real-device-debug-2026-09-11.md §12：控件点开是滚轮，
+    -- 高亮行固定、行距已知，拖动会饱和而"点高亮行上方第 k 行"精确 +k，
+    -- 所以是"开列表 → 上拖饱和 → 逐次 +1 → 关列表"。
+    -- batch <= 1（默认逐轮）时这些行全部不参与，行为与改造前一致。
+    local r, b = c.retries, c.batch
+    if r < 1 and b > 1 then return tap(2160, 1000, "stage_detail", 700) end
+    if r < 2 and b > 1 then return swipe(2160, 670, 2160, 150, 400, "stage_detail", 700) end
+    -- 第 1 段（×1 → ×2/×3/×4）；段内降序门控，先试最大的
+    if r < 3 and b > 3 then return tap(2160, 406, "stage_detail", 700) end
+    if r < 3 and b > 2 then return tap(2160, 494, "stage_detail", 700) end
+    if r < 3 and b > 1 then return tap(2160, 582, "stage_detail", 700) end
+    -- 第 2 段（×4 → ×5/×6/×7）
+    if r < 4 and b > 6 then return tap(2160, 406, "stage_detail", 700) end
+    if r < 4 and b > 5 then return tap(2160, 494, "stage_detail", 700) end
+    if r < 4 and b > 4 then return tap(2160, 582, "stage_detail", 700) end
+    -- 第 3 段（×7 → ×8/×9/×10）
+    if r < 5 and b > 9 then return tap(2160, 406, "stage_detail", 700) end
+    if r < 5 and b > 8 then return tap(2160, 494, "stage_detail", 700) end
+    if r < 5 and b > 7 then return tap(2160, 582, "stage_detail", 700) end
+    -- 关列表：按阶梯结束位置分三档（见静态表注释），每档只发一次
+    if r < 4 and b > 1 then return tap(700, 305, "stage_detail", 700) end
+    if r < 5 and b > 4 then return tap(700, 305, "stage_detail", 700) end
+    if r < 6 and b > 7 then return tap(700, 305, "stage_detail", 700) end
     if sanity_ok(c, 6) then return tap(2463, 1088, "squad", 4000) end
     return nil -- 理智不足：交给安全壳收工（不在脚本里赌点击）
   end
