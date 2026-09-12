@@ -26,7 +26,12 @@ rm -f "$build_log"
 
 # 防「构建失败但仍装了旧包」：APK 必须比所有源码/资产新。
 # （真机上表现为改了代码、装完却还是旧行为，曾因此白排查一轮。）
-newest_src=$(find app/src mower-core/src -type f -newer "$APK" -print -quit 2>/dev/null || true)
+# 排除生成物：build-android.sh 每次都会重写 uniffi 绑定与 jniLibs（内容相同也刷新 mtime），
+# 会假报「APK 早于源文件」。这两处是 gradle 的输入，内容真变了 gradle 自己会重编。
+newest_src=$(find app/src mower-core/src -type f -newer "$APK" \
+  -not -path 'app/src/main/java/uniffi/*' \
+  -not -path 'app/src/main/jniLibs/*' \
+  -print -quit 2>/dev/null || true)
 [ -z "$newest_src" ] || {
   echo "APK 早于源文件（$newest_src），构建未生效，拒绝安装" >&2
   exit 1
