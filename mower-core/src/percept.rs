@@ -576,7 +576,11 @@ pub fn resolve(target: &Target, frame: &Frame, q: &Query) -> Outcome {
         let fy = region.y0 as f64 + (by + th as f64 / 2.0) * region_scale;
 
         if let Some(h) = best.as_ref() {
-            if !h.better_than(bc, target.strategy) {
+            // 现有解更好就保留，只有候选确实更优才替换（这里曾漏成 `!h.better_than`
+            // ——比较反了，于是声明多个 scales 的素材静默退化成"取最差档"：
+            // 症状是"明明把正确尺度写进候选了，反而认不出来"。单尺度不受影响，
+            // 所以潜伏了很久，直到离线画布模型台扫多尺度组合才暴露）。
+            if h.better_than(bc, target.strategy) {
                 continue;
             }
             runner = best_max(runner, second, target.strategy);
@@ -1235,6 +1239,115 @@ mod tests {
         TargetSet::from_blobs(vec![("test".into(), blob)]).unwrap()
     }
 
+    // ---------- 画布模型台：离线评估「跨比例/跨设备」设计的最坏情况 ----------
+    //
+    // 素材格式（锚点 + 短边千分比偏移）隐含假设 `scale = 短边比`，那是
+    // Unity `matchWidthOrHeight(m)` 在 m=1 且横屏时的特例。换一个 m，元素的
+    // **尺寸与相对锚点的偏移**都会变，于是「离锚点越远偏得越多」。
+    // 这正是内容坐标（离锚点远）会漂、角落界面框体（离锚点近）不漂的原因。
+    // 台子把 m 与「离锚点距离 D」做成两个轴，用生产匹配器量出偏多少、要多大
+    // 搜索半径才兜得住、以及「宽域扫尺度」能不能救（不能——病根是位置不是尺度）。
+
+    /// Unity 画布缩放：`scaleFactor ∝ (W_s/W_r)^(1-m)·(H_s/H_r)^m`（对数加权插值
+    /// 两端点，m=1 高度基准、m=0 宽度基准）。返回**当前帧相对素材参考帧**的倍数。
+    fn model_scale(m: f64, src_w: u32, src_h: u32, fw: u32, fh: u32) -> f64 {
+        (fw as f64 / src_w as f64).powf(1.0 - m) * (fh as f64 / src_h as f64).powf(m)
+    }
+
+    /// 按画布模型 m 把目标画到帧上。`off_pm` 与素材头里的 `offset` **同符号同单位**
+    /// （素材参考帧短边千分比），但尺寸与偏移都乘 `model_scale`——即元素是
+    /// 「同一元素在新画布下被缩放」，而不是「被搬到别处」。
+    fn draw_under_model(
+        frame: &mut [u8],
+        fw: u32,
+        fh: u32,
+        src_w: u32,
+        src_h: u32,
+        m: f64,
+        off_pm: (i32, i32),
+        pw: u32,
+        ph: u32,
+    ) -> (f64, f64) {
+        let scale = model_scale(m, src_w, src_h, fw, fh);
+        let s_src = src_w.min(src_h) as f64;
+        let cx = fw as f64 + off_pm.0 as f64 / 1000.0 * s_src * scale;
+        let cy = fh as f64 + off_pm.1 as f64 / 1000.0 * s_src * scale;
+        let tw = ((pw as f64 * scale).round().max(2.0)) as u32;
+        let th = ((ph as f64 * scale).round().max(2.0)) as u32;
+        // 图案随缩放一起放大，否则画出来是"另一种图案"而非"同一元素的不同尺寸"
+        let unit = ((UNIT as f64 * scale).round() as u32).max(1);
+        blit(frame, fw, &badge(tw, th, 0, unit), tw, th, cx, cy);
+        (cx, cy)
+    }
+
+    /// 素材头，可声明候选尺度列表（`scales`）——用来对比 v1.0 的「宽域暴力扫」。
+    fn material_scales(
+        src_w: u32,
+        src_h: u32,
+        patch: &[u8],
+        pw: u32,
+        ph: u32,
+        off_pm: (i32, i32),
+        search_pm: i32,
+        scales: &[f64],
+    ) -> Vec<u8> {
+        let s = src_w.min(src_h) as f64;
+        let scales_line = if scales.len() > 1 {
+            format!(
+                "scales {}\n",
+                scales.iter().map(|v| format!("{v:.4}")).collect::<Vec<_>>().join(" ")
+            )
+        } else {
+            String::new()
+        };
+        let header = format!(
+            "name t_badge\nanchor rb\noffset {} {}\nsize {} {}\nsearch {search_pm}\nthreshold 70\nmargin 10\nsrc {src_w} {src_h}\n{scales_line}patch {pw} {ph}\n\n",
+            off_pm.0,
+            off_pm.1,
+            permille(pw as f64, s),
+            permille(ph as f64, s),
+        );
+        let mut out = header.into_bytes();
+        out.extend_from_slice(patch);
+        out
+    }
+
+    /// 跑一格，返回 `(命中, 位置误差像素, margin, 命中尺度)`。
+    #[allow(clippy::too_many_arguments)]
+    fn probe_cell(
+        src: (u32, u32),
+        frame: (u32, u32),
+        m: f64,
+        off_pm: (i32, i32),
+        pw: u32,
+        ph: u32,
+        search_pm: i32,
+        scales: &[f64],
+        q: &Query,
+    ) -> (bool, f64, f64, f64) {
+        let ((src_w, src_h), (fw, fh)) = (src, frame);
+        let mut buf = vec![20u8; (fw * fh) as usize];
+        let (cx, cy) = draw_under_model(&mut buf, fw, fh, src_w, src_h, m, off_pm, pw, ph);
+        let blob = material_scales(
+            src_w, src_h, &badge(pw, ph, 0, UNIT), pw, ph, off_pm, search_pm, scales,
+        );
+        let set = one_target(blob);
+        let t = set.get("t_badge").unwrap();
+        let f = Frame { luma: &buf, w: fw, h: fh };
+        match resolve(t, &f, q) {
+            Outcome::Hit(h) => {
+                let (hx, hy) = (h.center.0 * fw as f64, h.center.1 * fh as f64);
+                (
+                    true,
+                    ((hx - cx).powi(2) + (hy - cy).powi(2)).sqrt(),
+                    h.margin,
+                    h.scale,
+                )
+            }
+            Outcome::Miss(_) => (false, f64::NAN, 0.0, 0.0),
+        }
+    }
+
     /// 跨语言基准：亮度公式必须与采集工具（`training/collect/percept.py --self-test`）
     /// 逐位一致。素材是**在工具里算好亮度面**再交给这个模块匹配的，公式一有偏差就是
     /// 系统性失配，而症状只是"识别率莫名偏低"，极难反查——故用一个人手可核的
@@ -1273,6 +1386,480 @@ mod tests {
                 }
                 Outcome::Miss(m) => panic!("{fw}x{fh}: 应命中却 Miss {m:?}"),
             }
+        }
+    }
+
+    // ---------- 画布模型台（离线量测，需显式跑） ----------
+    //
+    // 跑法：cargo test --release canvas_model -- --ignored --nocapture
+    //
+    // 短边一律 240，素材取自**本机比例 2.176:1**，其余比例当作"别的设备"。
+    // 所有帧短边相同 ⇒ base = s_now/s_src = 1，唯一变量就是画布模型本身，
+    // 不会把分辨率差混进来。
+
+    const BENCH_SRC: (u32, u32) = (522, 240);
+    const BENCH_PATCH: (u32, u32) = (32, 24);
+    const BENCH_ASPECTS: &[(&str, u32, u32)] = &[
+        ("21:9", 560, 240),
+        ("2.18*", 522, 240),
+        ("2:1", 480, 240),
+        ("16:9", 427, 240),
+        ("16:10", 384, 240),
+        ("3:2", 360, 240),
+        ("4:3", 320, 240),
+        ("1:1", 240, 240),
+    ];
+    const BENCH_MODELS: &[(&str, f64)] = &[
+        ("m=0宽", 0.0),
+        ("m=.25", 0.25),
+        ("m=.5", 0.5),
+        ("m=.75", 0.75),
+        ("m=1高", 1.0),
+    ];
+    /// 离锚点（rb）的距离：只看水平向，纵向固定 -100‰，这样 D 能开大而不出画。
+    const BENCH_DY: i32 = -100;
+
+    /// 表 1：模型误差 → 是否命中 / 命中位置偏多少像素（search 用解析默认 250‰）。
+    ///
+    /// 读法：m=1 那一行全 0 是**预期**——素材格式就是按短边（横屏下即高度）
+    /// 写的，m=1 时它精确正确。往下每一行代表"游戏其实用的是另一种 Match"，
+    /// 于是离锚点越远（D 越大）、比例越极端（scale 越偏 1），偏得越多。
+    #[test]
+    #[ignore = "离线量测台，见函数上方注释"]
+    fn canvas_model_sweep() {
+        let (pw, ph) = BENCH_PATCH;
+        let (src_w, src_h) = BENCH_SRC;
+        for &(dlabel, d) in &[("D=200", 200i32), ("D=500", 500), ("D=800", 800)] {
+            println!(
+                "\n表1 {dlabel}（离锚点 {d}‰ 短边）  素材取自 {src_w}×{src_h} 2.18:1，search=250‰"
+            );
+            print!("{:<7}", "模型\\设备");
+            for (a, _, _) in BENCH_ASPECTS {
+                print!("{a:>7}");
+            }
+            println!("   ← 单位：命中位置误差(px)，✗=未命中");
+            for &(mname, m) in BENCH_MODELS {
+                print!("{mname:<7}");
+                for &(_, fw, fh) in BENCH_ASPECTS {
+                    let (hit, err, _, _) = probe_cell(
+                        (src_w, src_h),
+                        (fw, fh),
+                        m,
+                        (-d, BENCH_DY),
+                        pw,
+                        ph,
+                        250,
+                        &[1.0],
+                        &Query::default(),
+                    );
+                    if hit {
+                        print!("{:>7}", format!("{err:.0}"));
+                    } else {
+                        print!("{:>7}", "✗");
+                    }
+                }
+                println!();
+            }
+        }
+        println!(
+            "\n结论读法：m=1 全 0 ⇒ 我们对「游戏=高度基准」的假设本身是自洽的；\n\
+             但 m<1 时误差随 D 线性增长 ⇒ **光靠调阈值/加尺度候选救不回来**（见表3），\n\
+             要么把搜索域做宽（表2，成本按面积涨），要么让目标不依赖锚点偏移。"
+        );
+    }
+
+    /// 表 2：要多大搜索半径才兜得住（D=800‰，表 1 里会 miss 的那些格子）。
+    /// 成本按半径平方增长，所以这张表就是"位置无关性"的价签。
+    #[test]
+    #[ignore = "离线量测台，见函数上方注释"]
+    fn canvas_model_required_search() {
+        let (pw, ph) = BENCH_PATCH;
+        let (src_w, src_h) = BENCH_SRC;
+        let radii = [250i32, 400, 700, 1100];
+        println!("\n表2 D=800‰ 时，最小的可用 search（‰短边）");
+        print!("{:<7}", "模型\\设备");
+        for (a, _, _) in BENCH_ASPECTS {
+            print!("{a:>7}");
+        }
+        println!();
+        for &(mname, m) in BENCH_MODELS {
+            print!("{mname:<7}");
+            for &(_, fw, fh) in BENCH_ASPECTS {
+                let mut need = ">1100";
+                for &r in &radii {
+                    let (hit, err, _, _) =
+                        probe_cell((src_w, src_h), (fw, fh), m, (-800, BENCH_DY), pw, ph, r, &[1.0], &Query::default());
+                    if hit && err <= 3.0 {
+                        need = match r {
+                            250 => "250",
+                            400 => "400",
+                            700 => "700",
+                            _ => "1100",
+                        };
+                        break;
+                    }
+                }
+                print!("{need:>7}");
+            }
+            println!();
+        }
+    }
+
+    /// 表 3（**本台子的主结论，但请注意它的已知偏差**）：把「搜索域宽度」与
+    /// 「尺度候选档数」当成两个正交维度，量出每一格最小的可用组合与各组合单价。
+    ///
+    /// 两条轴为什么必须分开：画布模型一变，元素**同时**发生两件事——
+    ///   ① 位置移（相对锚点的偏移被缩放）；
+    ///   ② 图案自身的像素尺度变。
+    ///
+    /// **已知偏差（读表前必看）**：本台子的 badge 图案单元是 `round(unit×scale)`，
+    /// 也就是把小尺寸渲染量化成整数单元；真实美术是平滑（双线性）缩放的。
+    /// 于是"目标被画得比素材小"的那几格会**按构造**匹配不上，表里的绝对覆盖率
+    /// 偏悲观，只有**同一行内的相对比较**（宽域 vs 窄域、单档 vs 多档）可信。
+    /// 位置那一轴不受此偏差影响，单独由 `drift_budget_before_miss` 量（表 5）。
+    /// 要得到可信的绝对覆盖率，得把素材换成真实帧里裁的图块（下一步）。
+    #[test]
+    #[ignore = "离线量测台，见函数上方注释"]
+    fn canvas_model_design_matrix() {
+        let (pw, ph) = BENCH_PATCH;
+        let (src_w, src_h) = BENCH_SRC;
+        let d = -800;
+        let ladder: Vec<f64> = [0.7, 0.85, 1.0, 1.18, 1.4].to_vec();
+        let brute: Vec<f64> = (0..=32).map(|i| 0.40 + i as f64 * 0.05).collect();
+        // 按「预估成本从低到高」排列，取第一个能命中的就是该格的最优解。
+        let combos: &[(&str, i32, &[f64])] = &[
+            ("窄域×单档", 250, &[1.0]),
+            ("宽域×单档", 1600, &[1.0]),
+            ("窄域×5档", 250, &ladder),
+            ("宽域×5档", 1600, &ladder),
+            ("宽域×31档", 1600, &brute),
+        ];
+        let ok = |combo: &(&str, i32, &[f64]), m: f64, fw: u32, fh: u32| -> bool {
+            let (hit, err, _, _) = probe_cell(
+                (src_w, src_h), (fw, fh), m, (d, BENCH_DY), pw, ph, combo.1, combo.2,
+                &Query::default(),
+            );
+            hit && err <= 3.0
+        };
+        println!("\n表3 每格「最小可用组合」（D=800‰；成本序：窄×1 < 宽×1 < 窄×5 < 宽×5 < 宽×31）");
+        print!("{:<7}", "模型\\设备");
+        for (a, _, _) in BENCH_ASPECTS {
+            print!("{a:>7}");
+        }
+        println!("   图例: 1=窄×1 2=宽×1 3=窄×5 4=宽×5 5=宽×31 ✗=都不行");
+        let mut alone = [0usize; 5];
+        let mut cells = 0usize;
+        for &(mname, m) in BENCH_MODELS {
+            print!("{mname:<7}");
+            for &(_, fw, fh) in BENCH_ASPECTS {
+                cells += 1;
+                let works: Vec<bool> = combos.iter().map(|c| ok(c, m, fw, fh)).collect();
+                for (i, w) in works.iter().enumerate() {
+                    if *w {
+                        alone[i] += 1;
+                    }
+                }
+                // 本格最便宜的可用组合（组合已按成本升序排列）
+                let mark = match works.iter().position(|w| *w) {
+                    Some(0) => "1",
+                    Some(1) => "2",
+                    Some(2) => "3",
+                    Some(3) => "4",
+                    Some(4) => "5",
+                    _ => "✗",
+                };
+                print!("{mark:>7}");
+            }
+            println!();
+        }
+        println!("\n各组合的**单独覆盖率**与单价（在 {src_w}×{src_h} 上实测）：");
+        let (fw, fh) = (522u32, 240u32);
+        for (c, n) in combos.iter().zip(alone) {
+            let reps = 10;
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps {
+                let _ = probe_cell((src_w, src_h), (fw, fh), 1.0, (d, BENCH_DY), pw, ph, c.1, c.2, &Query::default());
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+            println!("  {:<10} 覆盖 {n:>2}/{cells}   {ms:>7.2}ms/次", c.0);
+        }
+        // 神谕档：把**由模型 m 直接算出的正确尺度**作为唯一候选——这是"解析尺度解算器
+        // 标定正确"的能力上限（v2.0 主张的那条路）。代价是仍需 2~3 台设备标定 m，
+        // 而覆盖上限本身受制于"素材裁得比目标大"这个完全不同的瓶颈。
+        let mut oracle_cov = 0usize;
+        let mut worst_uncovered = Vec::new();
+        for &(mname, m) in BENCH_MODELS {
+            for &(aname, fw, fh) in BENCH_ASPECTS {
+                let s = model_scale(m, src_w, src_h, fw, fh);
+                let (hit, err, _, _) = probe_cell(
+                    (src_w, src_h), (fw, fh), m, (d, BENCH_DY), pw, ph, 1600, &[s], &Query::default(),
+                );
+                if hit && err <= 3.0 {
+                    oracle_cov += 1;
+                } else {
+                    worst_uncovered.push(format!("{mname}/{aname}"));
+                }
+            }
+        }
+        println!("  神谕×宽域（正确尺度单档，需标定 m） 覆盖 {oracle_cov:>2}/{cells}");
+        if !worst_uncovered.is_empty() {
+            println!("  连神谕都覆盖不了的格子：{}", worst_uncovered.join(" "));
+        }
+        // 预测（可证伪）：窄域下**任何**尺度档数都救不了位置漂移。
+        let (_, fw1, fh1) = BENCH_ASPECTS[7]; // 1:1，位移最大
+        let tight_any = combos
+            .iter()
+            .filter(|c| c.1 == 250)
+            .any(|c| ok(c, 0.0, fw1, fh1));
+        assert!(
+            !tight_any,
+            "预测被证伪：窄域 + 多档尺度救回了位置漂移——那 v2.0 的解析尺度方案值得投入"
+        );
+        // 宽域 + 5 档应当能覆盖整个模型类（否则"零标定"这条路走不通）。
+        let wide_ladder_covers_all = BENCH_MODELS.iter().all(|&(_, m)| {
+            BENCH_ASPECTS
+                .iter()
+                .all(|&(_, fw, fh)| ok(&combos[3], m, fw, fh))
+        });
+        println!(
+            "宽域+5档是否覆盖整个模型类：{}",
+            if wide_ladder_covers_all { "是 ⇒ 零标定可行" } else { "否 ⇒ 仍需标定或更细档位" }
+        );
+        println!(
+            "注意：'神谕'一档代表把正确尺度直接算出来（v2.0 那条路的上限）。\n\
+             它在本次合成图案下并未超过单档——因为失败原因是「目标被画小后图案量化」这个\n\
+             合成器的构造性偏差，不是尺度没算对。**要判断解析尺度方案值不值，必须先把\n\
+             素材换成真实帧图块**（训练集里已有 18 帧真机画面），否则结论会指向错误方向。"
+        );
+    }
+
+    /// 表 4：位置无关性的价签——搜索半径 vs 单次定位耗时（release 下才有意义）。
+    #[test]
+    #[ignore = "离线量测台，见函数上方注释"]
+    fn canvas_model_search_cost() {
+        let (pw, ph) = BENCH_PATCH;
+        let (src_w, src_h) = BENCH_SRC;
+        let (fw, fh) = (522u32, 240u32);
+        println!("\n表4 搜索半径 vs 单次定位耗时（{fw}×{fh}，{pw}×{ph} 素材）");
+        for &r in &[250i32, 400, 700, 1100, 1600] {
+            let reps = 20;
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps {
+                let _ = probe_cell((src_w, src_h), (fw, fh), 1.0, (-800, BENCH_DY), pw, ph, r, &[1.0], &Query::default());
+            }
+            let us = t0.elapsed().as_secs_f64() * 1e6 / reps as f64;
+            let area = (2.0 * r as f64 / 1000.0 * 240.0 + pw as f64)
+                * (2.0 * r as f64 / 1000.0 * 240.0 + ph as f64);
+            println!("  search={r:>5}‰  域面积≈{area:>9.0}px²  {us:>8.1}µs/次");
+        }
+    }
+
+    /// 诊断用：把一格的完整结果打出来（含 Miss 的具体类型）。
+    /// bench 出现反直觉的 0 覆盖率时，先看这里再谈结论——别把台子的瑕疵当结论。
+    #[allow(clippy::too_many_arguments)]
+    fn probe_detail(
+        src: (u32, u32),
+        frame: (u32, u32),
+        m: f64,
+        off_pm: (i32, i32),
+        pw: u32,
+        ph: u32,
+        search_pm: i32,
+        scales: &[f64],
+    ) -> String {
+        let ((src_w, src_h), (fw, fh)) = (src, frame);
+        let mut buf = vec![20u8; (fw * fh) as usize];
+        let (cx, cy) = draw_under_model(&mut buf, fw, fh, src_w, src_h, m, off_pm, pw, ph);
+        let blob = material_scales(
+            src_w, src_h, &badge(pw, ph, 0, UNIT), pw, ph, off_pm, search_pm, scales,
+        );
+        let set = one_target(blob);
+        let t = set.get("t_badge").unwrap();
+        let f = Frame { luma: &buf, w: fw, h: fh };
+        match resolve(t, &f, &Query::default()) {
+            Outcome::Hit(h) => {
+                let (hx, hy) = (h.center.0 * fw as f64, h.center.1 * fh as f64);
+                format!(
+                    "HIT  真值({cx:.0},{cy:.0}) 报({hx:.0},{hy:.0}) err={:.1} score={:.3} margin={:.3} scale={:.2}",
+                    ((hx - cx).powi(2) + (hy - cy).powi(2)).sqrt(),
+                    h.score,
+                    h.margin,
+                    h.scale
+                )
+            }
+            Outcome::Miss(Miss::WeakEvidence { best, threshold }) => {
+                format!("MISS WeakEvidence best={best:.3} < {threshold:.3}")
+            }
+            Outcome::Miss(Miss::Ambiguous { best, second, margin }) => {
+                format!("MISS Ambiguous best={best:.3} second={second:.3} gap={margin:.3}")
+            }
+            Outcome::Miss(o) => format!("MISS {o:?}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "离线量测台，见函数上方注释"]
+    fn canvas_model_probe_detail() {
+        let (pw, ph) = BENCH_PATCH;
+        let (src_w, src_h) = BENCH_SRC;
+        let ladder: Vec<f64> = vec![0.7, 0.85, 1.0, 1.18, 1.4];
+        let brute: Vec<f64> = (0..=30).map(|i| 0.5 + i as f64 * 0.05).collect();
+        for &(label, m, fw, fh) in &[
+            ("m=1 & 基准 2.18:1", 1.0f64, 522u32, 240u32),
+            ("m=0 & 1:1", 0.0, 240, 240),
+        ] {
+            println!("\n诊断 {label}（D=800‰）");
+            for &(cname, r, s) in &[
+                ("窄域×单档", 250i32, &[1.0f64][..]),
+                ("宽域×单档", 1600, &[1.0][..]),
+                ("窄域×5档", 250, &ladder[..]),
+                ("宽域×5档", 1600, &ladder[..]),
+                ("宽域×31档", 1600, &brute[..]),
+            ] {
+                println!(
+                    "  {cname:<10} {}",
+                    probe_detail((src_w, src_h), (fw, fh), m, (-800, BENCH_DY), pw, ph, r, s)
+                );
+            }
+        }
+    }
+
+    /// 多尺度候选必须**取最好**的那档，不是最差的。
+    ///
+    /// 回归对象：`resolve` 的循环里曾写成 `!h.better_than(bc)`，比较反了，
+    /// 于是声明 `scales` 多档的素材静默退化成"取最差档"。单尺度（默认）不受影响，
+    /// 所以这个洞潜伏到离线画布模型台扫多尺度组合才暴露——症状只是
+    /// "明明把正确尺度写进候选，反而认不出来"，不查代码根本看不出。
+    /// 这里把两个方向都钉死：正确档放在前面 / 放在后面各测一次。
+    #[test]
+    fn multi_scale_picks_best_candidate_not_worst() {
+        let (pw, ph) = BENCH_PATCH;
+        let (src_w, src_h) = BENCH_SRC;
+        let (fw, fh) = BENCH_SRC;
+        for &scales in &[[1.4f64, 1.0], [1.0, 1.4]] {
+            let mut frame = vec![20u8; (fw * fh) as usize];
+            // m=1 且帧=素材尺寸 ⇒ 元素就是素材本身（scale=1），精确可匹配
+            let (cx, cy) =
+                draw_under_model(&mut frame, fw, fh, src_w, src_h, 1.0, (-800, BENCH_DY), pw, ph);
+            let blob = material_scales(
+                src_w, src_h, &badge(pw, ph, 0, UNIT), pw, ph, (-800, BENCH_DY), 400, &scales,
+            );
+            let set = one_target(blob);
+            let t = set.get("t_badge").unwrap();
+            let f = Frame { luma: &frame, w: fw, h: fh };
+            match resolve(t, &f, &Query::default()) {
+                Outcome::Hit(h) => {
+                    let (hx, hy) = (h.center.0 * fw as f64, h.center.1 * fh as f64);
+                    assert!(
+                        (hx - cx).abs() <= 3.0 && (hy - cy).abs() <= 3.0,
+                        "scales {scales:?}: 命中位置偏 ({} vs {cx}, {} vs {cy})",
+                        hx.round(),
+                        hy.round()
+                    );
+                    assert!(
+                        (h.scale - 1.0).abs() < 0.01,
+                        "scales {scales:?}: 采用了 {:.2} 档而非正确的 1.00 档（多尺度比较又反了？）",
+                        h.scale
+                    );
+                    assert!(h.score > 0.9, "scales {scales:?}: 分数 {:.3} 偏低", h.score);
+                }
+                Outcome::Miss(m) => panic!("scales {scales:?}: 应命中却 Miss {m:?}"),
+            }
+        }
+    }
+
+    /// 表 5：**位置漂移预算**——与尺度无关，因此不受合成图案「单元量化」的假象影响
+    /// （台子里的 badge 单元是 `round(unit×scale)`，真实美术是平滑缩放的；所以表 1~3
+    /// 的绝对覆盖率偏悲观，只有相对比较可信）。
+    ///
+    /// 应用场景是"同一元素被画到别处"：地图平移、动画中间帧、列表滚动——
+    /// 也是我们真机上真正吃过的那一类（2026-09-13：EP01 地图上 1-7 节点偏了
+    /// 215px，而 NAV 写死的坐标与搜索半径都按"就在那儿"给的）。
+    /// 问：默认 250‰ 能吸收多少漂移？要吸收 D 需要多大半径、多少钱？
+    #[test]
+    #[ignore = "离线量测台，见函数上方注释"]
+    fn drift_budget_before_miss() {
+        let (pw, ph) = BENCH_PATCH;
+        let (src_w, src_h) = BENCH_SRC;
+        let (fw, fh) = BENCH_SRC;
+        let short = fh.min(fw) as f64;
+        println!("\n表5 位置漂移预算（m=1 同比例，外观精确一致，只有位置变）");
+        println!("  半径        可吸收漂移        等价像素   单价");
+        for &r in &[250i32, 400, 700, 1100, 1600] {
+            let mut best = None;
+            for delta in (0..=1600).step_by(25) {
+                let mut buf = vec![20u8; (fw * fh) as usize];
+                // 素材声明的位置是 (-800,-100)，但元素被画到 (-800-delta) —— 模拟漂移
+                let (cx, cy) = draw_under_model(
+                    &mut buf, fw, fh, src_w, src_h, 1.0, (-800 - delta, BENCH_DY), pw, ph,
+                );
+                let blob = material_scales(
+                    src_w, src_h, &badge(pw, ph, 0, UNIT), pw, ph, (-800, BENCH_DY), r, &[1.0],
+                );
+                let set = one_target(blob);
+                let t = set.get("t_badge").unwrap();
+                let f = Frame { luma: &buf, w: fw, h: fh };
+                let hit_ok = match resolve(t, &f, &Query::default()) {
+                    Outcome::Hit(h) => {
+                        let (hx, hy) = (h.center.0 * fw as f64, h.center.1 * fh as f64);
+                        ((hx - cx).powi(2) + (hy - cy).powi(2)).sqrt() <= 3.0
+                    }
+                    Outcome::Miss(_) => false,
+                };
+                if hit_ok {
+                    best = Some(delta);
+                } else if best.is_some() {
+                    break; // 单调：第一次失手即停
+                }
+            }
+            let reps = 5;
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps {
+                let _ = probe_cell((src_w, src_h), (fw, fh), 1.0, (-800, BENCH_DY), pw, ph, r, &[1.0], &Query::default());
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+            match best {
+                Some(d) => println!(
+                    "  {r:>5}‰   {d:>5}‰ ({:>6.0}px)      {ms:>6.2}ms",
+                    d as f64 / 1000.0 * short
+                ),
+                None => println!("  {r:>5}‰   连 0 漂移都不命中"),
+            }
+        }
+        println!("  参考：真机实测 1-7 节点漂移 215px（帧短边 610px ⇒ 352‰）");
+    }
+
+    /// 常开守则：**命中必须落在目标上**（宁停不乱点）——模型假设不符时可以 Miss，
+    /// 但绝不允许报一个位置错误的 Hit。跨模型取样几个格子把这条钉死。
+    #[test]
+    fn canvas_model_hits_stay_on_target() {
+        let (pw, ph) = BENCH_PATCH;
+        let (src_w, src_h) = BENCH_SRC;
+        for &m in &[0.0f64, 0.5, 1.0] {
+            for &(aname, fw, fh) in &[("4:3", 320u32, 240u32), ("16:9", 427, 240), ("1:1", 240, 240)] {
+                let (hit, err, margin, scale) =
+                    probe_cell((src_w, src_h), (fw, fh), m, (-800, BENCH_DY), pw, ph, 250, &[1.0], &Query::default());
+                if hit {
+                    assert!(
+                        err <= 3.0,
+                        "m={m} {aname}: 报了位置错误的命中，偏 {err:.1}px（scale {scale:.2} margin {margin:.2}）"
+                    );
+                }
+            }
+        }
+    }
+
+    /// m=1（高度基准）时素材格式**精确**成立：跨比例零位移、全命中。
+    /// 这是既有 `resolves_across_size_and_aspect` 的一般化——那条只是本条的 m=1 切片。
+    #[test]
+    fn m1_model_needs_no_correction_across_aspects() {
+        let (pw, ph) = BENCH_PATCH;
+        let (src_w, src_h) = BENCH_SRC;
+        for &(aname, fw, fh) in BENCH_ASPECTS {
+            let (hit, err, _, _) =
+                probe_cell((src_w, src_h), (fw, fh), 1.0, (-800, BENCH_DY), pw, ph, 250, &[1.0], &Query::default());
+            assert!(hit, "m=1 {aname}: 高度基准下应命中（素材格式对该模型精确）");
+            assert!(err <= 3.0, "m=1 {aname}: 位移 {err:.1}px，应≈0");
         }
     }
 
