@@ -200,17 +200,16 @@ class MowerAccessibilityService : AccessibilityService() {
         }
     }
 
-    // ---------- 悬浮层：状态边框 + 悬浮球 ----------
+    // ---------- 悬浮层：状态光环 + 状态胶囊 ----------
     //
     // **两个窗口，职责分离**（不是可选拆分）：窗口级 FLAG_NOT_TOUCHABLE 会让整窗都不收
-    // 触摸，所以"全屏描边"和"可点的球"必须分开：
-    //   * 边框窗口：MATCH_PARENT + NOT_TOUCHABLE —— 只画描边，触摸穿透；
-    //   * 控件窗口：WRAP_CONTENT + 可触摸 —— 悬浮球与迷你操作条，位置用 x/y 拖拽。
+    // 触摸，所以"全屏光环"和"可点的胶囊"必须分开：
+    //   * 光环窗口：MATCH_PARENT + NOT_TOUCHABLE —— 只画一圈圆角描边，触摸穿透；
+    //   * 控件窗口：WRAP_CONTENT + 可触摸 —— 状态胶囊与操作条，位置用 x/y 拖拽。
     //
-    // 边框"盖不满全屏"的根因（真机反馈）：**无障碍覆盖层默认会被系统栏与挖孔内缩**。
-    // FLAG_LAYOUT_IN_SCREEN 只覆盖状态栏/导航栏，**挖孔与圆角要另外声明**
-    // （layoutInDisplayCutoutMode），部分机型还要 FLAG_LAYOUT_NO_LIMITS 才贴到物理边缘。
-    // 三样齐全、再叠加旋转时按新方向重挂一次，才真正贴满。
+    // 光环不再贴物理边（旧版直角描边被手机圆角切掉四角，很丑）：内缩 12dp，
+    // 圆角半径取设备真实圆角（WindowInsets.getRoundedCorner），取不到再用 28dp 兜底。
+    // 内缩还有一层好处：挖孔、状态栏、手势条全都碰不到，旋转重挂后永远完整。
 
     private fun overlayFlags(base: Int): Int {
         // 注意：表达式体（`= ...`）换行在这里会被解析成"没有函数体"，编译期报一堆
@@ -234,14 +233,14 @@ class MowerAccessibilityService : AccessibilityService() {
      * 会把球算到屏幕外（第一版就是这么写的，竖屏下默认位置直接跑到 2598px 外）。
      */
     private fun screenSize(): Pair<Int, Int> {
-        val wm = getSystemService(WindowManager::class.java)
+        val wm = getSystemService(WindowManager::class.java) ?: return 1080 to 1920
         return if (android.os.Build.VERSION.SDK_INT >= 30) {
-            val b = wm?.currentWindowMetrics?.bounds
-            (b?.width() ?: 1080) to (b?.height() ?: 1920)
+            val b = wm.currentWindowMetrics.bounds
+            b.width() to b.height()
         } else {
             val m = android.util.DisplayMetrics()
             @Suppress("DEPRECATION")
-            wm?.defaultDisplay?.getRealMetrics(m)
+            wm.defaultDisplay?.getRealMetrics(m)
             m.widthPixels to m.heightPixels
         }
     }
@@ -249,8 +248,8 @@ class MowerAccessibilityService : AccessibilityService() {
     private fun addOverlay() {
         val wm = getSystemService(WindowManager::class.java) ?: return
 
-        // 1) 边框：全屏、触摸穿透
-        borderView = View(this).apply { visibility = View.GONE }
+        // 1) 光环：全屏、触摸穿透、圆角内缩
+        borderView = HaloBorderView(this)
         val borderParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -261,7 +260,7 @@ class MowerAccessibilityService : AccessibilityService() {
         runCatching { wm.addView(borderView, borderParams) }
             .onFailure { Log.e(TAG, "border overlay failed: ${it.message}") }
 
-        // 2) 控件窗口：球 + 迷你条（初始收起）
+        // 2) 控件窗口：状态胶囊（球 + 操作条，初始收起）
         val root = buildControls()
         controlsView = root
         val (sw, sh) = screenSize()
@@ -297,13 +296,15 @@ class MowerAccessibilityService : AccessibilityService() {
     }
 
     /** 悬浮球 + 迷你操作条。球常驻（待机也在，否则游戏里无处可点），条默认收起。 */
+    /** 状态胶囊 + 操作条。胶囊常驻（待机也在，否则游戏里无处可点），操作条默认收起。 */
     private fun buildControls(): View {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
         }
         pauseButton = miniButton("暂停") { togglePause() }
@@ -323,15 +324,16 @@ class MowerAccessibilityService : AccessibilityService() {
             val size = (BALL_DP * dp).toInt()
             layoutParams = LinearLayout.LayoutParams(size, size)
             gravity = Gravity.CENTER
-            textSize = 13f
+            textSize = 15f
             setTextColor(Color.WHITE)
             background = circleDrawable(BORDER_IDLE)
             text = "待"
+            elevation = 4f * dp
             isClickable = true
             contentDescription = "除草机悬浮球：点开操作条，拖动可移动，长按暂停或继续"
             setOnClickListener { toggleMiniBar() }
             setOnLongClickListener { togglePause(); true }
-            setOnTouchListener(dragListener())
+            setOnTouchListener(ballTouchListener())
         }
         ballView = ball
         root.addView(ball)
@@ -344,8 +346,8 @@ class MowerAccessibilityService : AccessibilityService() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 h,
-            ).apply { bottomMargin = (4 * dp).toInt() }
-            minWidth = (56 * dp).toInt()
+            ).apply { leftMargin = (4 * dp).toInt() }
+            minWidth = (54 * dp).toInt()
             gravity = Gravity.CENTER
             textSize = 12f
             text = label
@@ -358,26 +360,38 @@ class MowerAccessibilityService : AccessibilityService() {
 
     private fun circleDrawable(color: Int) = GradientDrawable().apply {
         shape = GradientDrawable.OVAL
-        setColor(Color.argb(210, 20, 23, 26))
+        setColor(Color.argb(216, 18, 21, 24))
         setStroke((2.5f * dp).toInt(), color)
     }
 
     private fun pillDrawable(destructive: Boolean) = GradientDrawable().apply {
         cornerRadius = 18f * dp
-        setColor(Color.argb(220, 20, 23, 26))
+        setColor(Color.argb(222, 18, 21, 24))
         setStroke(
             (1.2f * dp).toInt(),
             if (destructive) BORDER_RED else Color.argb(160, 200, 210, 200),
         )
     }
 
-    /** 拖动：超过 touchSlop 才算移动（否则交给点击）。松手吸附到最近的左右边缘并记忆。 */
-    private fun dragListener() = object : View.OnTouchListener {
+    /**
+     * 胶囊触摸：拖动 / 单击（展开操作条）/ 长按（暂停或继续）三合一。
+     *
+     * **每个分支都必须 return true**——旧版在 MOVE 未超过 touchSlop 时返回 false，
+     * 触摸流在那里断掉：UP 收不到 → 单击不触发；moved 永远是 false → 拖动也不工作。
+     * 悬浮球"完全没法交互"的根因就是它。单击改为在 UP 里手动 [View.performClick]
+     * （触摸器吃掉了事件流，系统的点击判定不会再跑）；长按用 Handler 自实现。
+     */
+    private fun ballTouchListener() = object : View.OnTouchListener {
         private var downRawX = 0f
         private var downRawY = 0f
         private var startX = 0
         private var startY = 0
         private var moved = false
+        private var longPressFired = false
+        private val longPress = Runnable {
+            longPressFired = true
+            togglePause()
+        }
 
         override fun onTouch(v: View, e: MotionEvent): Boolean {
             val p = controlsParams ?: return false
@@ -388,13 +402,15 @@ class MowerAccessibilityService : AccessibilityService() {
                     startX = p.x
                     startY = p.y
                     moved = false
-                    return true
+                    longPressFired = false
+                    mainHandler.postDelayed(longPress, LONG_PRESS_MS)
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = e.rawX - downRawX
                     val dy = e.rawY - downRawY
                     if (!moved && (kotlin.math.abs(dx) > touchSlop || kotlin.math.abs(dy) > touchSlop)) {
                         moved = true
+                        mainHandler.removeCallbacks(longPress)
                         hideMiniBar()
                     }
                     if (moved) {
@@ -403,16 +419,17 @@ class MowerAccessibilityService : AccessibilityService() {
                         p.y = (startY + dy).toInt().coerceIn(0, (sh - v.height).coerceAtLeast(0))
                         runCatching { getSystemService(WindowManager::class.java)?.updateViewLayout(controlsView, p) }
                     }
-                    return true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    mainHandler.removeCallbacks(longPress)
                     if (moved) {
                         snapBallToEdge()
-                        return true
+                    } else if (!longPressFired && e.actionMasked == MotionEvent.ACTION_UP) {
+                        v.performClick()
                     }
                 }
             }
-            return false
+            return true
         }
     }
 
@@ -448,14 +465,42 @@ class MowerAccessibilityService : AccessibilityService() {
         val bar = miniBar ?: return
         if (bar.visibility == View.VISIBLE) {
             hideMiniBar()
+            return
+        }
+        layoutBarDirection()
+        bar.alpha = 0f
+        bar.visibility = View.VISIBLE
+        bar.animate().alpha(1f).setDuration(120L).start()
+        // 自动收起：悬浮条不该长期占屏
+        val hide = Runnable { hideMiniBar() }
+        miniBarHide = hide
+        mainHandler.postDelayed(hide, 6000L)
+    }
+
+    /**
+     * 操作条展开方向：球贴哪边就往**反方向**展开（贴右边缘往左开、贴左边缘往右开），
+     * 否则条会伸到屏幕外去。实现就是换子 View 顺序（条在球的左还是右）。
+     */
+    private fun layoutBarDirection() {
+        val root = controlsView as? LinearLayout ?: return
+        val ball = ballView ?: return
+        val bar = miniBar ?: return
+        val (sw, _) = screenSize()
+        val ballOnLeft = (controlsParams?.x ?: 0) + ball.width / 2 < sw / 2
+        root.removeAllViews()
+        val lp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            marginStart = (8 * dp).toInt()
+            marginEnd = (8 * dp).toInt()
+        }
+        if (ballOnLeft) {
+            root.addView(ball)
+            root.addView(bar, lp)
         } else {
-            bar.alpha = 0f
-            bar.visibility = View.VISIBLE
-            bar.animate().alpha(1f).setDuration(120L).start()
-            // 自动收起：悬浮条不该长期占屏
-            val hide = Runnable { hideMiniBar() }
-            miniBarHide = hide
-            mainHandler.postDelayed(hide, 6000L)
+            root.addView(bar, lp)
+            root.addView(ball)
         }
     }
 
@@ -517,14 +562,7 @@ class MowerAccessibilityService : AccessibilityService() {
 
     private fun showBorder(border: View, color: Int) {
         runCatching {
-            border.background = GradientDrawable().apply {
-                // 描边**只画一次**：无障碍覆盖层默认会被系统栏/挖孔内缩，
-                // 描边贴着窗口边缘，于是"窗口没贴满"就表现为"框比屏幕小一圈"。
-                // 参数侧已修（LAYOUT_IN_SCREEN + NO_LIMITS + 挖孔模式），
-                // 这里只需保证描边宽度不把内容挤变形（内描边，不占额外空间）。
-                setStroke((BORDER_DP * dp).toInt(), color)
-                setColor(Color.TRANSPARENT)
-            }
+            (border as? HaloBorderView)?.stateColor = color
             border.visibility = View.VISIBLE
         }.onFailure { Log.e(TAG, "showBorder failed: ${it.message}") }
     }
@@ -579,11 +617,10 @@ class MowerAccessibilityService : AccessibilityService() {
         private const val TAP_DURATION_MS = 60L
         /// 悬浮球直径（dp）：够大能拖到，够小不挡游戏操作
         private const val BALL_DP = 46f
-        /// 边框描边宽度（dp）。贴边内描边，不额外占空间。
-        private const val BORDER_DP = 3f
         private const val PREFS = "mower_overlay"
         private const val KEY_BALL_X = "ball_x"
         private const val KEY_BALL_Y = "ball_y"
+        private const val LONG_PRESS_MS = 480L
         private val BORDER_GREEN = Color.argb(255, 34, 197, 94)
         private val BORDER_AMBER = Color.argb(255, 245, 158, 11)
         private val BORDER_RED = Color.argb(255, 239, 68, 68)
@@ -597,5 +634,51 @@ class MowerAccessibilityService : AccessibilityService() {
         @Volatile
         var currentPackage: String? = null
             private set
+    }
+}
+
+/**
+ * 状态光环：一圈**内缩的圆角描边**，圆角半径取设备真实圆角。
+ *
+ * 旧版是贴物理边的直角矩形描边，被手机的屏幕圆角切掉四个角（用户反馈"显示不全"）。
+ * 内缩 12dp 后永远完整，视觉上也更像"给屏幕加了个状态光环"而不是"给屏幕镶边"；
+ * 圆角跟手（取不到就用 28dp 兜底）， FailSafe 的红色在深色游戏画面上依旧醒目。
+ */
+private class HaloBorderView(context: android.content.Context) : View(context) {
+    var stateColor: Int = Color.TRANSPARENT
+        set(value) {
+            field = value
+            invalidate()
+        }
+
+    private val density = context.resources.displayMetrics.density
+    private val insetPx = 12f * density
+    private val strokePx = 2.5f * density
+    private var cornerPx = 28f * density
+    private var cornerResolved = false
+    private val rect = android.graphics.RectF()
+    private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        style = android.graphics.Paint.Style.STROKE
+    }
+
+    override fun onDraw(canvas: android.graphics.Canvas) {
+        if (stateColor == Color.TRANSPARENT || width == 0 || height == 0) return
+        if (!cornerResolved) {
+            cornerResolved = true
+            cornerPx = runCatching {
+                if (android.os.Build.VERSION.SDK_INT >= 31) {
+                    rootWindowInsets
+                        .getRoundedCorner(android.view.RoundedCorner.POSITION_TOP_LEFT)
+                        ?.radius?.toFloat()
+                } else {
+                    null
+                }
+            }.getOrNull() ?: (28f * density)
+        }
+        val r = (cornerPx - insetPx).coerceAtLeast(10f * density)
+        paint.strokeWidth = strokePx
+        paint.color = stateColor
+        rect.set(insetPx, insetPx, width - insetPx, height - insetPx)
+        canvas.drawRoundRect(rect, r, r, paint)
     }
 }

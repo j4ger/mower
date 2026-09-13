@@ -64,6 +64,54 @@ fun SectionCard(
     }
 }
 
+/**
+ * 折叠卡片：标题行常显（带一行摘要），内容点开才出现。
+ *
+ * 主页的"杂乱"主要来自把所有信息都平铺——参数、概览、客户端选择其实都是
+ * 低频信息。收进折叠卡片后，默认一屏只有一个英雄按钮 + 一行状态 + 两行摘要。
+ */
+@Composable
+fun ExpandableCard(
+    title: String,
+    summary: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+        Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onToggle() }
+                    .padding(horizontal = Gap.l, vertical = Gap.m),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        summary,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Text(
+                    if (expanded) "收起" else "展开",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            if (expanded) {
+                Column(
+                    modifier = Modifier.padding(start = Gap.l, end = Gap.l, bottom = Gap.l),
+                    verticalArrangement = Arrangement.spacedBy(Gap.m),
+                ) { content() }
+            }
+        }
+    }
+}
+
 /** 就绪小胶囊：一句话 + 通过与否；未通过且给了 [onClick] 时可点去处理。 */
 @Composable
 fun ReadinessPill(
