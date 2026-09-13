@@ -366,10 +366,11 @@ pub static NAV_1_7: &[Transition] = &[
         from: "stage_detail", when: Cond::SanityAtLeast(6),
         act: NavAct::Tap { pos: rel("rb", -158, -108) }, to: "squad", settle_ms: 4000,
     },
-    // 编队 → 开战
+    // 编队 → 开战。橙色「开始行动 / OPERATION START」按钮用素材定位
+    // （t_squad_start，实测分离带 0.748——全库最稳的目标），落点由匹配给出。
     Transition {
         from: "squad", when: Cond::Always,
-        act: NavAct::Tap { pos: rel("rb", -467, -277) }, to: "battle", settle_ms: 4000,
+        act: NavAct::TapTpl { name: "t_squad_start", x: 2120, y: 884 }, to: "battle", settle_ms: 4000,
     },
 ];
 
@@ -1888,6 +1889,29 @@ mod ffi_tests {
     /// 这些用例关心的是决策与 FFI 契约，不是识别精度，故素材刻意做得简单。
     pub(super) fn percept_targets() -> Vec<TargetBlob> {
         let (pw, ph) = (16u32, 12u32);
+        let patch = badge_patch();
+        // t_home：居中徽章
+        let header = format!(
+            "name t_home\nanchor c\noffset 0 0\nsize 53 40\nsearch 300\nthreshold 70\nmargin 10\nsrc 400 300\npatch {pw} {ph}\n\n"
+        );
+        let mut bytes = header.into_bytes();
+        bytes.extend_from_slice(&patch);
+        // t_squad_start：编队屏的开战按钮（rb 锚，偏移取自真机实测的比例位置）。
+        // FFI 全轮测试要在编队屏上完成 TapTpl 解算，必须有一枚能被帧找到的目标。
+        let header2 = format!(
+            "name t_squad_start\nanchor rb\noffset -439 -275\nsize 53 40\nsearch 250\nthreshold 70\nmargin 10\nsrc 400 300\npatch {pw} {ph}\n\n"
+        );
+        let mut bytes2 = header2.into_bytes();
+        bytes2.extend_from_slice(&patch);
+        vec![
+            TargetBlob { source: "test".into(), bytes },
+            TargetBlob { source: "test".into(), bytes: bytes2 },
+        ]
+    }
+
+    /// 测试徽章图案（16×12，边框 + 棋盘），多处共用同一份字节。
+    fn badge_patch() -> Vec<u8> {
+        let (pw, ph) = (16u32, 12u32);
         let mut patch = vec![20u8; (pw * ph) as usize];
         for y in 0..ph {
             for x in 0..pw {
@@ -1900,16 +1924,39 @@ mod ffi_tests {
                 };
             }
         }
-        let header = format!(
-            "name t_home\nanchor c\noffset 0 0\nsize 53 40\nsearch 300\nthreshold 70\nmargin 10\nsrc 400 300\npatch {pw} {ph}\n\n"
-        );
-        let mut bytes = header.into_bytes();
-        bytes.extend_from_slice(&patch);
-        vec![TargetBlob { source: "test".into(), bytes }]
+        patch
+    }
+
+    /// 合成「编队屏」帧：400×300 **RGBA**（on_frame 的输入格式）底色 +
+    /// 按素材声明位置画好的徽章。与 percept_targets 里 t_squad_start 的
+    /// 锚点/偏移严格一致，解算才能命中。
+    pub(super) fn squad_frame() -> (Vec<u8>, u32, u32) {
+        let (fw, fh) = (400u32, 300u32);
+        let patch = badge_patch();
+        let (pw, ph) = (16u32, 12u32);
+        let cx = fw as f64 - 439.0 / 1000.0 * fh.min(fw) as f64;
+        let cy = fh as f64 - 275.0 / 1000.0 * fh.min(fw) as f64;
+        let mut frame = vec![20u8; (fw * fh) as usize * 4];
+        for i in 0..(fw * fh) as usize {
+            frame[i * 4 + 3] = 255;
+        }
+        let ox = (cx - pw as f64 / 2.0).round() as usize;
+        let oy = (cy - ph as f64 / 2.0).round() as usize;
+        for y in 0..ph as usize {
+            for x in 0..pw as usize {
+                let v = patch[y * pw as usize + x];
+                let i = ((oy + y) * fw as usize + ox + x) * 4;
+                frame[i] = v;
+                frame[i + 1] = v;
+                frame[i + 2] = v;
+                frame[i + 3] = 255;
+            }
+        }
+        (frame, fw, fh)
     }
 
     pub(super) fn percept_rules() -> String {
-        "home = all(t_home)\n".to_string()
+        "home = all(t_home)\nsquad = all(t_squad_start)\n".to_string()
     }
 
     /// FFI 门面：Kotlin 视角完整一轮（边表驱动，无 should_issue/issue_current）。
@@ -1935,10 +1982,12 @@ mod ffi_tests {
             assert_eq!(t.phase, "nav", "{s} 后应仍在导航");
             now += 5_000;
         }
-        // 编队屏 → 开战（点击）
+        // 编队屏 → 开战（点击）。边是 TapTpl，走**带感知面**的真实路径：
+        // 合成帧里画着 t_squad_start，解算出的落点就是点击落点（Kotlin 同款流程）。
         now += 10_000;
-        let t = engine.on_obs(Some("squad".into()), true, now);
-        assert!(matches!(t.action, Action::Tap { .. }), "编队屏应输出开战点击");
+        let (frame, fw, fh) = squad_frame();
+        let t = engine.on_frame(frame, fw, fh, true, now);
+        assert!(matches!(t.action, Action::Tap { .. }), "编队屏应输出开战点击（TapTpl 解算）: {:?}", t.action);
         // 下一帧看到战斗屏 → 切相位并扣理智
         now += 10_000;
         let t = engine.on_obs(Some("battle".into()), true, now);
@@ -1977,8 +2026,9 @@ mod ffi_tests {
             now += 5_000;
         }
         now += 10_000;
-        let t = engine.on_obs(Some("squad".into()), true, now);
-        assert!(matches!(t.action, Action::Tap { .. }), "编队屏应输出开战点击");
+        let (frame, fw, fh) = squad_frame();
+        let t = engine.on_frame(frame, fw, fh, true, now);
+        assert!(matches!(t.action, Action::Tap { .. }), "编队屏应输出开战点击（TapTpl 解算）: {:?}", t.action);
         now += 10_000;
         let t = engine.on_obs(Some("battle".into()), true, now);
         assert_eq!(t.phase, "wait");

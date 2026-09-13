@@ -936,6 +936,33 @@ impl Expr {
             Expr::Not(e) => e.collect_polarity(!positive, pos, neg),
         }
     }
+
+    /// 直接挂在 [Expr::Any] 下的目标名（递归找内层 Any；All/Not 只透传不过界）。
+    ///
+    /// 素材体检要用它：`any` 组内的目标**只在部分同屏帧上出现**（同屏的另一帧
+    /// 由组内兄弟目标负责命中），按「同屏每帧都该命中」评估会误报"素材混进了
+    /// 变内容"。这类目标要按组评估（eval 的每屏判定），单目标判决不适用。
+    pub fn any_members(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        Self::walk_any(self, &mut out);
+        out
+    }
+
+    fn walk_any(e: &Expr, out: &mut Vec<String>) {
+        match e {
+            Expr::Any(v) => {
+                for c in v {
+                    if let Expr::Target(n) = c {
+                        out.push(n.clone());
+                    }
+                    Self::walk_any(c, out);
+                }
+            }
+            Expr::All(v) => v.iter().for_each(|c| Self::walk_any(c, out)),
+            Expr::Not(inner) => Self::walk_any(inner, out),
+            Expr::Target(_) => (),
+        }
+    }
 }
 
 struct Parser<'a> {

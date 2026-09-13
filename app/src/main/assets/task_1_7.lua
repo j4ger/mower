@@ -98,7 +98,8 @@ function route(obs, c)
   end
 
   if s == "squad" then
-    return tap_rel("rb", -467, -277, "battle", 4000)
+    -- 橙色「开始行动」按钮素材定位（t_squad_start，分离带 0.748，全库最稳）
+    return tap_tpl("t_squad_start", 2120, 884, "battle", 4000)
   end
 
   return nil

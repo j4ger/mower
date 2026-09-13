@@ -268,11 +268,15 @@ fn sweep_thresholds(set: &TargetSet, rules: &ScreenRules, frames_dir: &str, appl
     // 分离带显示成 inf——**等于没量**（第一版就是这样）。按标注划分才对：标了别的屏的
     // 帧本来就不该命中它，而且还没写规则的屏、以及标 unknown 的干扰帧都是天然负样本。
     let mut homes: HashMap<String, Vec<String>> = HashMap::new();
+    let mut any_group: HashMap<String, ()> = HashMap::new();
     for screen in rules.screens() {
         if let Some(expr) = rules.expr_of(screen) {
             let (positive, _) = expr.split_targets();
             for n in positive {
                 homes.entry(n.to_string()).or_default().push(screen.to_string());
+            }
+            for n in expr.any_members() {
+                any_group.insert(n, ());
             }
         }
     }
@@ -335,6 +339,12 @@ fn sweep_thresholds(set: &TargetSet, rules: &ScreenRules, frames_dir: &str, appl
     let mut any_bad = false;
     for name in set.names() {
         let Some(t) = set.get(name) else { continue };
+        if any_group.contains_key(name) {
+            // any 组内的目标只在部分同屏帧上出现（其余帧由组内兄弟目标命中），
+            // 按「同屏每帧都该命中」评估必然误报——按组看 eval 的每屏判定。
+            println!("{name:22} —— any() 组成员：按组评估（见 eval 每屏判定），单目标判决不适用");
+            continue;
+        }
         let mine = homes.get(name).cloned().unwrap_or_default();
         if mine.is_empty() {
             println!("{name:22} —— 规则里没正极性用到它，无法定归属屏；跳过");
