@@ -32,10 +32,9 @@ import kotlinx.coroutines.launch
 /**
  * 无障碍服务双职责（plan §3.6 / §4.1）：
  * 1. 输入注入：单通道 dispatchGesture，动作前随机延迟模拟人类节奏；
- * 2. 悬浮层：**状态边框（触摸穿透）+ 悬浮球**，两个窗口各司其职（窗口级
- *    NOT_TOUCHABLE 会让整窗不收触摸，所以描边与可点的球必须分开）。
- *    边框是"面板外唯一的告警通道"（红=停机）；球是"面板外的唯一入口"：
- *    单击出操作条、长按暂停/继续、拖动移位。
+ * 2. 悬浮层：**一颗状态胶囊**（单窗口）。游戏画面保持 100% 干净——不再有
+ *    全屏边框（真机反馈：丑、且被手机圆角切角），状态全部收进胶囊：
+ *    环色 = 状态（绿/琥珀/红/灰），除草中环带呼吸，停机时红环闪烁。
  *
  * 注入与悬浮层都不依赖面板存活——面板只是可选的观察窗与参数入口。
  */
@@ -50,8 +49,6 @@ class MowerAccessibilityService : AccessibilityService() {
     /** 主线程 Handler：overlay View 操作统一回到主线程执行。 */
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private var borderView: View? = null
-    /// 控件窗口（球 + 迷你条）与其布局参数：拖动直接改 x/y，故要留着引用。
     private var controlsView: View? = null
     private var controlsParams: WindowManager.LayoutParams? = null
     private var ballView: TextView? = null
@@ -87,10 +84,10 @@ class MowerAccessibilityService : AccessibilityService() {
     override fun onInterrupt() {}
 
     /**
-     * 旋转后**重挂一次**覆盖层。
+     * 旋转后**重挂一次**悬浮胶囊。
      *
-     * 真机反馈"边框盖不满全屏"：挖孔/内缩是按**当前方向**算的，旋转后不重挂就会沿用旧方向的
-     * 内缩量（横屏时上下被切、竖屏时左右被切）。重挂成本很低，换来的是永远贴满。
+     * 重挂成本很低，换来的是：球的记忆位置按新方向重新夹回屏内、动画重新挂载。
+     * （旧版边框时代这条还解决"边框内缩随方向变化"的问题；边框已删，保焊点。）
      */
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
@@ -200,16 +197,13 @@ class MowerAccessibilityService : AccessibilityService() {
         }
     }
 
-    // ---------- 悬浮层：状态光环 + 状态胶囊 ----------
+    // ---------- 悬浮层：状态胶囊（单窗口） ----------
     //
-    // **两个窗口，职责分离**（不是可选拆分）：窗口级 FLAG_NOT_TOUCHABLE 会让整窗都不收
-    // 触摸，所以"全屏光环"和"可点的胶囊"必须分开：
-    //   * 光环窗口：MATCH_PARENT + NOT_TOUCHABLE —— 只画一圈圆角描边，触摸穿透；
-    //   * 控件窗口：WRAP_CONTENT + 可触摸 —— 状态胶囊与操作条，位置用 x/y 拖拽。
-    //
-    // 光环不再贴物理边（旧版直角描边被手机圆角切掉四角，很丑）：内缩 12dp，
-    // 圆角半径取设备真实圆角（WindowInsets.getRoundedCorner），取不到再用 28dp 兜底。
-    // 内缩还有一层好处：挖孔、状态栏、手势条全都碰不到，旋转重挂后永远完整。
+    // 游戏画面不再被画任何东西（旧版的全屏描边被用户否掉：丑、且被手机圆角切角）。
+    // 状态语义全部收进胶囊本身：
+    //   * 环色：绿=除草中、琥珀=暂停/绕行、红=停机、灰=待命（与面板同一套 stateColor）；
+    //   * 动画：除草中环带轻微呼吸（活着但不抢戏），停机时红环闪烁（唯一要抢
+    //     注意力的状态——它在喊"来看我"）。
 
     private fun overlayFlags(base: Int): Int {
         // 注意：表达式体（`= ...`）换行在这里会被解析成"没有函数体"，编译期报一堆
@@ -248,19 +242,7 @@ class MowerAccessibilityService : AccessibilityService() {
     private fun addOverlay() {
         val wm = getSystemService(WindowManager::class.java) ?: return
 
-        // 1) 光环：全屏、触摸穿透、圆角内缩
-        borderView = HaloBorderView(this)
-        val borderParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            overlayFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE),
-            PixelFormat.TRANSLUCENT,
-        ).also { applyCutout(it) }
-        runCatching { wm.addView(borderView, borderParams) }
-            .onFailure { Log.e(TAG, "border overlay failed: ${it.message}") }
-
-        // 2) 控件窗口：状态胶囊（球 + 操作条，初始收起）
+        // 单窗口：状态胶囊（球 + 操作条，初始收起）
         val root = buildControls()
         controlsView = root
         val (sw, sh) = screenSize()
@@ -287,9 +269,7 @@ class MowerAccessibilityService : AccessibilityService() {
         miniBarHide?.let { mainHandler.removeCallbacks(it) }
         miniBarHide = null
         val wm = getSystemService(WindowManager::class.java) ?: return
-        borderView?.let { runCatching { wm.removeView(it) } }
         controlsView?.let { runCatching { wm.removeView(it) } }
-        borderView = null
         controlsView = null
         ballView = null
         miniBar = null
@@ -560,21 +540,32 @@ class MowerAccessibilityService : AccessibilityService() {
         pauseButton?.text = if (state.interactive) "继续" else "暂停"
     }
 
-    private fun showBorder(border: View, color: Int) {
-        runCatching {
-            (border as? HaloBorderView)?.stateColor = color
-            border.visibility = View.VISIBLE
-        }.onFailure { Log.e(TAG, "showBorder failed: ${it.message}") }
-    }
-
-    private fun startBreathing() {
-        breathAnimator = ValueAnimator.ofFloat(0.3f, 1f).apply {
-            duration = 1600L
-            repeatMode = ValueAnimator.REVERSE
-            repeatCount = ValueAnimator.INFINITE
-            addUpdateListener { borderView?.alpha = it.animatedValue as Float }
-            start()
-        }
+    /**
+     * 按状态给球挂动画：除草中轻微呼吸（活着但不抢戏），停机红环闪烁（唯一要
+     * 抢注意力的状态——它在喊"来看我"），其余静止。环色本身由 [refreshBall] 按
+     * state.border 上色，这里只管 alpha。
+     */
+    private fun startStateAnimation(mode: BorderMode) {
+        breathAnimator?.cancel()
+        breathAnimator = null
+        val ball = ballView ?: return
+        ball.alpha = 1f
+        val anim = when (mode) {
+            BorderMode.MOWING -> ValueAnimator.ofFloat(0.72f, 1f).apply {
+                duration = 1600L
+                repeatMode = ValueAnimator.REVERSE
+                repeatCount = ValueAnimator.INFINITE
+            }
+            BorderMode.FAIL_SAFE -> ValueAnimator.ofFloat(1f, 0.35f).apply {
+                duration = 700L
+                repeatMode = ValueAnimator.REVERSE
+                repeatCount = ValueAnimator.INFINITE
+            }
+            else -> null
+        } ?: return
+        breathAnimator = anim
+        anim.addUpdateListener { ballView?.alpha = it.animatedValue as Float }
+        anim.start()
     }
 
     fun setBorder(mode: BorderMode) {
@@ -587,28 +578,16 @@ class MowerAccessibilityService : AccessibilityService() {
             return
         }
         // overlay View 可能因服务重连而失效（token 无效）——失效则重建，
-        // 否则 setBackground 会抛 IllegalStateException 并杀死进程（真机踩坑）。
-        val border = borderView
-        if (border == null || !border.isAttachedToWindow) {
-            if (borderView != null) {
-                Log.w(TAG, "border view detached → rebuild overlay")
+        // 否则后续 updateViewLayout 会抛 IllegalStateException 并杀死进程（真机踩坑）。
+        val ball = ballView
+        if (ball == null || !ball.isAttachedToWindow) {
+            if (controlsView != null) {
+                Log.w(TAG, "controls view detached → rebuild overlay")
                 removeOverlay()
             }
             addOverlay()
         }
-        val view = borderView ?: return
-        breathAnimator?.cancel()
-        breathAnimator = null
-        view.alpha = 1f
-        when (mode) {
-            BorderMode.IDLE -> view.visibility = View.GONE
-            BorderMode.MOWING -> {
-                showBorder(view, BORDER_GREEN)
-                startBreathing()
-            }
-            BorderMode.DETOUR -> showBorder(view, BORDER_AMBER)
-            BorderMode.FAIL_SAFE -> showBorder(view, BORDER_RED)
-        }
+        startStateAnimation(mode)
         refreshBall(RuntimeBus.state.value)
     }
 
@@ -634,51 +613,5 @@ class MowerAccessibilityService : AccessibilityService() {
         @Volatile
         var currentPackage: String? = null
             private set
-    }
-}
-
-/**
- * 状态光环：一圈**内缩的圆角描边**，圆角半径取设备真实圆角。
- *
- * 旧版是贴物理边的直角矩形描边，被手机的屏幕圆角切掉四个角（用户反馈"显示不全"）。
- * 内缩 12dp 后永远完整，视觉上也更像"给屏幕加了个状态光环"而不是"给屏幕镶边"；
- * 圆角跟手（取不到就用 28dp 兜底）， FailSafe 的红色在深色游戏画面上依旧醒目。
- */
-private class HaloBorderView(context: android.content.Context) : View(context) {
-    var stateColor: Int = Color.TRANSPARENT
-        set(value) {
-            field = value
-            invalidate()
-        }
-
-    private val density = context.resources.displayMetrics.density
-    private val insetPx = 12f * density
-    private val strokePx = 2.5f * density
-    private var cornerPx = 28f * density
-    private var cornerResolved = false
-    private val rect = android.graphics.RectF()
-    private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-        style = android.graphics.Paint.Style.STROKE
-    }
-
-    override fun onDraw(canvas: android.graphics.Canvas) {
-        if (stateColor == Color.TRANSPARENT || width == 0 || height == 0) return
-        if (!cornerResolved) {
-            cornerResolved = true
-            cornerPx = runCatching {
-                if (android.os.Build.VERSION.SDK_INT >= 31) {
-                    rootWindowInsets
-                        .getRoundedCorner(android.view.RoundedCorner.POSITION_TOP_LEFT)
-                        ?.radius?.toFloat()
-                } else {
-                    null
-                }
-            }.getOrNull() ?: (28f * density)
-        }
-        val r = (cornerPx - insetPx).coerceAtLeast(10f * density)
-        paint.strokeWidth = strokePx
-        paint.color = stateColor
-        rect.set(insetPx, insetPx, width - insetPx, height - insetPx)
-        canvas.drawRoundRect(rect, r, r, paint)
     }
 }

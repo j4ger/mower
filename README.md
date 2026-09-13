@@ -58,7 +58,8 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 - 捕获链路：MediaProjection **单应用投影**（只录游戏窗口，overlay 不进帧）→ 半分辨率
   → LOW/IDLE 两档节流（FSM 转移即下发）→ 帧帧必 close
 - 无障碍注入：dispatchGesture + 随机延迟；MIUI 游戏加速抢占由宿主机 adb 保活自愈
-- 状态边框四态 + 展开即暂停（INTERACTIVE：帧流关断 + 手势取消，恢复必重同步）
+- 悬浮状态胶囊（环色四态；除草呼吸/停机闪烁；单击操作条、长按暂停、拖动吸附）+
+  展开即暂停（INTERACTIVE：帧流关断 + 手势取消，恢复必重同步）
 - 控制面板 v2：运行/调试双页深色 UI；事件流水（机内决策视角）；展开面板自动暂停
 - 宿主机 CLI（`training/collect/mowerctl.sh`）：status/screen/events/dump/pause/resume/
   reload/**capture**（一键授权并选捕获目标）/注入 等 adb 直达命令，
