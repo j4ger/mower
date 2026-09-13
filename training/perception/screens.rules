@@ -1,0 +1,14 @@
+# 屏幕规则（ADR-0004）：前缀式，只有 all / any / not。左边屏名不可重复。
+# 素材与规则都走外部目录（mowerctl.sh sync 推送），不重装 APK。
+# 已有素材：t_stage_1_7_node / t_start_action / t_mission_results（见 docs/perception-optimal-design.md）
+
+# 关卡详情：开始行动按钮在（实测分离带 0.419，可单独当判据）
+stage_detail = all(t_start_action)
+
+# EP01 地图：1-7 节点在、而开始行动不在。
+# 必须带 not——节点在详情页上也可见（详情页是叠在地图上的面板），
+# 单目标分离带只有 0.033，当页面身份是废的。
+ep01_map = all(t_stage_1_7_node, not(t_start_action))
+
+# 结算页：行动结束标题（实测分离带 0.629，扛得住淡入）
+settlement = all(t_mission_results)
