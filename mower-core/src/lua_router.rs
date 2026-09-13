@@ -53,13 +53,24 @@ impl LuaRouter {
         if lua.globals().get::<mlua::Function>("route").is_err() {
             return Err("脚本缺少全局 route(obs, ctx) 函数".into());
         }
-        // 指令预算 hook：任何单次调用超过预算 → Err 上抛（FSM 计错 → FAIL_SAFE）
-        lua.set_hook(
-            HookTriggers { every_nth_instruction: Some(INSTRUCTION_BUDGET), ..Default::default() },
-            |_lua, _debug| Err(mlua::Error::runtime("lua: instruction budget exceeded")),
-        );
+        // 指令预算 hook：任何单次调用超过预算 → Err 上抛（FSM 计错 → FAIL_SAFE）。
+        // 挂载点见 arm_budget——**必须每次 route() 前重新挂**。
+        arm_budget(&lua);
         Ok(LuaRouter { lua: Arc::new(lua) })
     }
+}
+
+/// 指令预算 hook。
+///
+/// 为什么每次 `route()` 都要重新挂：Lua 的 count hook 计数**不随调用重置**，挂一次
+/// 就是"整个实例生命周期共享预算"——脚本稍长一点，就会在第 N 次调用上随机爆掉
+/// （真机一夜跑几千次 route 一样会爆，且位置随脚本长度漂移，极难排查）。重新挂载
+/// 会把计数清零，预算语义才是注释里写的「任何**单次**调用」。
+fn arm_budget(lua: &mlua::Lua) {
+    lua.set_hook(
+        HookTriggers { every_nth_instruction: Some(INSTRUCTION_BUDGET), ..Default::default() },
+        |_lua, _debug| Err(mlua::Error::runtime("lua: instruction budget exceeded")),
+    );
 }
 
 const HELPERS: &str = r#"
@@ -135,6 +146,9 @@ impl Router for LuaRouter {
         // 与 Rust 侧 Pos::resolve 用同一套算式（否则末位差异会破坏等价性）。
         lua.globals().set("FRAME_W", ctx.frame.0).map_err(|e| e.to_string())?;
         lua.globals().set("FRAME_H", ctx.frame.1).map_err(|e| e.to_string())?;
+
+        // 每次调用重新挂预算 hook（重挂即清零计数，见 arm_budget 的注释）
+        arm_budget(&lua);
 
         // nil → None（无可用转移）；否则必须是完整路由行
         let out: Option<mlua::Table> = route.call((obs, c)).map_err(|e| format!("lua: {e}"))?;

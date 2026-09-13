@@ -33,31 +33,39 @@ function route(obs, c)
     return tap_rel("lb", 539, -70, "maintheme", 2500)
   end
 
-  -- 主题曲轮播：点标签归位 → 模板定位 EP01 卡片。
-  -- 注意别在这里加「向右拖」：那个手势是唤出左侧章节抽屉，会把界面遮住
-  -- （真机实测 2026-09-11）；卡片位置本身由 tap_tpl 现场解算。
+  -- 主题曲轮播 → 点中间的章节卡，进**该章**的介绍页（进到哪章不重要，下面翻页回退）。
+  -- 旧「归位 + 点 EP01 卡」的前提（轮播停在最左端）实测不成立：轮播停在账号当前
+  -- 章节且不吃注入滑动（2026-09-13，docs/device/real-device-collect-2026-09-13.md）。
+  -- 卡片横向位置仍随轮播状态变，点空会 StepStuck 带帧停机——待真机复核换目标定位。
   if s == "maintheme" then
-    if c.retries < 1 then return tap_rel("lt", 352, 279, "maintheme", 2000) end
-    -- 素材未采，先用实测坐标；采到 ep01_card 素材后换回：
-    -- return tap_tpl("ep01_card", 1600, 680, "ep_intro", 3500)
-    return tap_rel("rc", -866, 57, "ep_intro", 3500)
+    return tap_rel("c", -138, 74, "ep_intro", 3500)
   end
 
+  -- 章节介绍页（非 EP01）→ 点左侧邻章回退一章（翻页器自动重新居中）。
+  -- 与静态表同理拆成重试窗口行：同一条边连续重发 > step_retry_limit 会 StepStuck，
+  -- 而这里本来就要重发到翻到 EP01 为止；行切换即换边身份、重发计数清零。
+  -- ep_intro / ep01_intro 的区分由规则（t_ep01_title 有无）判定，「翻到 EP01 为止」
+  -- 的停的条件就是屏幕识别本身。
   if s == "ep_intro" then
-    return tap_rel("rb", -229, -166, "ep00_map", 3500)
-  end
-
-  if s == "ep00_map" then
-    -- 切 EPISODE 01：落地的是 EP01 章节介绍页（EP00=序章 0-x，EP01=主线的 1-x）
-    return tap_rel("rb", -142, -125, "ep01_intro", 3500)
+    local r = c.retries
+    if r < 3 then return tap_rel("lb", 217, -119, "ep_intro", 1500) end
+    if r < 6 then return tap_rel("lb", 217, -119, "ep_intro", 1500) end
+    if r < 9 then return tap_rel("lb", 217, -119, "ep_intro", 1500) end
+    if r < 12 then return tap_rel("lb", 217, -119, "ep_intro", 1500) end
+    if r < 15 then return tap_rel("lb", 217, -119, "ep_intro", 1500) end
+    if r < 18 then return tap_rel("lb", 217, -119, "ep_intro", 1500) end
+    -- 窗口耗尽仍不在 EP01：继续点，让同边守卫触发 StepStuck FAIL_SAFE（该停了）
+    return tap_rel("lb", 217, -119, "ep_intro", 1500)
   end
 
   if s == "ep01_intro" then
-    return tap_rel("rb", -229, -166, "ep01_map", 3500)
+    -- 前往章节（2026-09-13 实测按钮中心 (2380,1040)，与旧值差 20px 内）
+    return tap_rel("rb", -226, -148, "ep01_map", 3500)
   end
 
   if s == "ep01_map" then
-    return tap(1215, 350, "stage_detail", 3000)
+    -- 素材定位：写死坐标实测漂过 215px（地图平移态）；t_stage_1_7_node 已采集
+    return tap_tpl("t_stage_1_7_node", 1430, 375, "stage_detail", 3000)
   end
 
   if s == "stage_detail" then

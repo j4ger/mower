@@ -11,8 +11,8 @@
 //!   3. `FarmFSM` —— 时序壳：节流、重试、预算，不含业务判断。
 //!
 //! 坐标（分辨率自适应管线）：`NAV_*` 表用真机实测的 2656×1220 像素记录
-//! （与 docs/device/battleflow-1-7.md 逐条对照）；发边时经 [tap_px]/[swipe_px]
-//! **归一化为 [0,1]** 输出，注入层（Kotlin）按实际屏幕尺寸放大——
+//! （与 docs/device/battleflow-1-7.md 逐条对照）；发边时经 [tap_px]（滑动边直接
+//! 用 `Pos::rel` 构造）**归一化为 [0,1]** 输出，注入层（Kotlin）按实际屏幕尺寸放大——
 //! 换分辨率整条导航链自动适配，无需重测坐标。
 
 use crate::Action;
@@ -31,16 +31,7 @@ fn tap_px(x: u32, y: u32) -> Action {
     }
 }
 
-/// 同 [tap_px]，滑动四端点同基准归一化。
-fn swipe_px(x0: u32, y0: u32, x1: u32, y1: u32, ms: u32) -> Action {
-    Action::Swipe {
-        x0: x0 as f64 / NAV_BASE_W as f64,
-        y0: y0 as f64 / NAV_BASE_H as f64,
-        x1: x1 as f64 / NAV_BASE_W as f64,
-        y1: y1 as f64 / NAV_BASE_H as f64,
-        ms,
-    }
-}
+
 
 
 /// 动作坐标的两种写法。
@@ -218,51 +209,82 @@ pub static NAV_1_7: &[Transition] = &[
         from: "home", when: Cond::Always,
         act: NavAct::Tap { pos: rel("rt", -522, 199) }, to: "terminal", settle_ms: 2500,
     },
-    // 终端 → 主线主题曲
+    // 终端 → 主线主题曲。
+    // ⚠️ 这条坐标 09-13 未复核：它落在左下广告轮播横幅附近（横幅内容随活动换），
+    // 今天实际走通的是「理智圆环 → 作战页 → MAIN THEME 卡」另一条路，见
+    // docs/device/real-device-collect-2026-09-13.md §3。真机复核时二选一钉死。
     Transition {
         from: "terminal", when: Cond::Always,
         act: NavAct::Tap { pos: rel("lb", 539, -70) }, to: "maintheme", settle_ms: 2500,
     },
-    // 主题曲轮播 → 点标签归位后定位 EP01 卡片（plan §7.2 每步验证）。
-    // 真机实测（2026-09-11）两处修正：
-    //   1. 「向右拖到最左」不是轮播滚动，而是唤出左侧章节抽屉，把界面遮住；
-    //   2. 轮播本来就停在最左端，EP01 卡片中心在 x≈0.60（早期记录的 0.34 是
-    //      另一个滚动状态下的位置），写死坐标必点空。
-    // 故去掉滑动，只保留一次归位点击 + 模板定位（定位搜索窗 ±3×模板尺寸，
-    // 本身就能吸收一两格的滚动漂移）。
-    Transition {
-        from: "maintheme", when: Cond::RetriesBelow(1),
-        act: NavAct::Tap { pos: rel("lt", 352, 279) }, to: "maintheme", settle_ms: 2000,
-    },
+    // 轮播 → 点中间的章节卡，进**该章**的介绍页。
+    // 进到哪一章不重要：下一环节（ep_intro 自环）会翻页回退到 EP01 为止。
+    // 旧写法先「归位」再按固定位置点 EP01 卡，前提是轮播停在最左端——实测
+    // （2026-09-13）轮播停在账号当前章节（当天 EP17）且不吃注入滑动，前提不成立，
+    // 归位整段删除；进哪章都行，反而让这一步不再依赖轮播状态。
+    //
+    // ⚠️ 卡片横向位置仍随轮播状态变：当天中间卡中心 ≈(1160,700)，而 09-11 的
+    // (1600,680) 在今天的布局里落在**卡缝**上（点了没反应）。点空会 StepStuck
+    // 带帧停机（安全，但断链）——这条坐标要在真机复核时换成目标定位或重测（B5）。
     Transition {
         from: "maintheme", when: Cond::Always,
-        // 素材未采（目标 ep01_card 还不存在），先用实测坐标；采到素材后换回
-        // NavAct::TapTpl { name: "ep01_card", x: 1600, y: 680 }——语义化定位一旦可用
-        // 就该用它：写死坐标会随滚动状态漂移（0.60 是当前最左端的位置）。
-        act: NavAct::Tap { pos: rel("rc", -866, 57) }, to: "ep_intro", settle_ms: 3500,
+        act: NavAct::Tap { pos: rel("c", -138, 74) }, to: "ep_intro", settle_ms: 3500,
     },
-    // 章节介绍页 → 前往章节
+    // 章节介绍页（非 EP01）→ 点左侧邻章回退一章，翻页器会自动重新居中。
+    //
+    // 为什么不再假设「轮播停在最左端」：实测（2026-09-13，docs/device/real-device-collect-2026-09-13.md）
+    // 轮播停在**账号当前章节**（当天是 EP17），且这个轮播不吃注入滑动（a11y 与
+    // `input swipe` 都无效）；而介绍页底部的翻页器只吃 tap，且每次精确回退一章。
+    //
+    // 屏幕区分交给规则（ep_intro = 有前往章节、无 EP01 标题；ep01_intro = 两者都在），
+    // 所以走到 EP01 为止的「停的条件」就是屏幕识别本身，不需要新的守卫原语。
+    //
+    // 自环要拆成多条重试窗口行：同一条边连续重发超过 `step_retry_limit`(2) 会触发
+    // StepStuck，而这里**本来就该**重发同一条边直到翻到 EP01。每行窗口 3 次
+    // （0,1,2 / 3,4,5 / …），行切换即换边身份、重发计数清零。EP17→EP01 要 16 次，
+    // 6 行共 18 次足够（出新章也够）；窗口耗尽后由最后一行 Always 兜底——它会
+    // 连续重发直到触发同边守卫 → StepStuck FAIL_SAFE（翻 18 次还没到 EP01，
+    // 说明画面不是我们以为的东西，该停了）。
+    Transition {
+        from: "ep_intro", when: Cond::RetriesBelow(3),
+        act: NavAct::Tap { pos: rel("lb", 217, -119) }, to: "ep_intro", settle_ms: 1500,
+    },
+    Transition {
+        from: "ep_intro", when: Cond::RetriesBelow(6),
+        act: NavAct::Tap { pos: rel("lb", 217, -119) }, to: "ep_intro", settle_ms: 1500,
+    },
+    Transition {
+        from: "ep_intro", when: Cond::RetriesBelow(9),
+        act: NavAct::Tap { pos: rel("lb", 217, -119) }, to: "ep_intro", settle_ms: 1500,
+    },
+    Transition {
+        from: "ep_intro", when: Cond::RetriesBelow(12),
+        act: NavAct::Tap { pos: rel("lb", 217, -119) }, to: "ep_intro", settle_ms: 1500,
+    },
+    Transition {
+        from: "ep_intro", when: Cond::RetriesBelow(15),
+        act: NavAct::Tap { pos: rel("lb", 217, -119) }, to: "ep_intro", settle_ms: 1500,
+    },
+    Transition {
+        from: "ep_intro", when: Cond::RetriesBelow(18),
+        act: NavAct::Tap { pos: rel("lb", 217, -119) }, to: "ep_intro", settle_ms: 1500,
+    },
     Transition {
         from: "ep_intro", when: Cond::Always,
-        act: NavAct::Tap { pos: rel("rb", -229, -166) }, to: "ep00_map", settle_ms: 3500,
-    },
-    // EP00 地图（序章 0-x）→ 切到 EPISODE 01。
-    // 真机实测（2026-09-11）：这一步落地的不是地图，而是**EP01 的章节介绍页**
-    // （EP00=序章 0-x，EP01=主线的 1-x；两者介绍页画面不同，是不同的屏幕类型），
-    // 需要再点一次「前往章节」才进 EP01 地图。
-    Transition {
-        from: "ep00_map", when: Cond::Always,
-        act: NavAct::Tap { pos: rel("rb", -142, -125) }, to: "ep01_intro", settle_ms: 3500,
+        act: NavAct::Tap { pos: rel("lb", 217, -119) }, to: "ep_intro", settle_ms: 1500,
     },
     // EP01 章节介绍页 → 前往章节 → EP01 地图
+    // （2026-09-13 实测按钮中心 (2380,1040)，与旧测值差 20px 内，按新值取整）
     Transition {
         from: "ep01_intro", when: Cond::Always,
-        act: NavAct::Tap { pos: rel("rb", -229, -166) }, to: "ep01_map", settle_ms: 3500,
+        act: NavAct::Tap { pos: rel("rb", -226, -148) }, to: "ep01_map", settle_ms: 3500,
     },
-    // EP01 地图 → 关卡 1-7
+    // EP01 地图 → 关卡 1-7。
+    // 改用素材定位（TapTpl）：写死坐标实测漂过 215px（地图平移态），x/y 只是
+    // 先验中心，真落点由匹配给出；素材未采集时引擎会拒绝盲点（有帧才点）。
     Transition {
         from: "ep01_map", when: Cond::Always,
-        act: NavAct::Tap { pos: px(1215, 350) }, to: "stage_detail", settle_ms: 3000,
+        act: NavAct::TapTpl { name: "t_stage_1_7_node", x: 1430, y: 375 }, to: "stage_detail", settle_ms: 3000,
     },
     // ---- 游戏内置「连续作战」的批次设置阶梯（仅 batch > 1 时参与）----
     //
@@ -1376,8 +1398,8 @@ mod tests {
     /// （批次设置阶梯、轮播归位），按行喂会在 batch=1 时重复喂同一屏、把"同一条边连发"
     /// 的守卫喂成 FAIL_SAFE——那是测试的走法问题，不是引擎问题（这个坑踩过一次）。
     pub(super) const SCREENS_TO_BATTLE: &[&str] = &[
-        "home", "terminal", "maintheme", "ep_intro", "ep00_map", "ep01_intro", "ep01_map",
-        "stage_detail", "squad",
+        "home", "terminal", "maintheme", "ep_intro", "ep01_intro", "ep01_map", "stage_detail",
+        "squad",
     ];
 
     /// 按屏序列走到编队屏。
@@ -1428,22 +1450,31 @@ mod tests {
 
             // 期望：该屏首个 when 在当前上下文成立的边
             let ctx = Ctx { screen: Some(screen), sanity: Some(999), round: 0, retries: 0, fields: &[], batch: 1, frame: (NAV_BASE_W, NAV_BASE_H) };
-            let expect = NAV_1_7
+            let first = NAV_1_7
                 .iter()
                 .find(|tr| tr.from == screen && tr.when.eval(&ctx))
-                .and_then(|tr| match tr.act.route_act((NAV_BASE_W, NAV_BASE_H)) {
-                    RouteAct::Act(a) => Some(a),
-                    // 模板定位要帧才能解算；retries=0 不该走到模板行
-                    RouteAct::TapTpl { .. } => None,
-                });
-            assert!(
-                expect.is_some(),
-                "{screen} 在 retries=0 命中了模板定位行，本用例无法比对（需补真机帧）"
-            );
-            assert_eq!(
-                Some(d.action), expect,
-                "{screen} 屏的动作不符（note: {}）", d.note
-            );
+                .map(|tr| tr.act.route_act((NAV_BASE_W, NAV_BASE_H)));
+            match first {
+                // 普通边：FSM 动作必须与表一致
+                Some(RouteAct::Act(a)) => assert_eq!(
+                    Some(d.action), Some(a),
+                    "{screen} 屏的动作不符（note: {}）", d.note
+                ),
+                // 模板定位边：没有感知面就必须**拒绝盲点**——本帧 Wait 并写明原因。
+                // 这不是用例的限制，恰恰是要钉住的契约（ADR-0003「有帧才点」）。
+                Some(RouteAct::TapTpl { name, .. }) => {
+                    assert!(
+                        matches!(d.action, Action::Wait { ms: 500 }),
+                        "{screen}: 首条边是模板定位({name})，无帧时应退化为 Wait，实际 {:?}",
+                        d.action
+                    );
+                    assert!(
+                        d.note.contains("tap_tpl"),
+                        "{screen}: 拒绝原因应写明 tap_tpl（note: {}）", d.note
+                    );
+                }
+                None => panic!("{screen}: retries=0 竟无可用边"),
+            }
         }
     }
 
@@ -1563,12 +1594,18 @@ mod tests {
         assert_eq!(f.phase, Phase::FailSafe);
     }
 
-    /// 轮播归位序列（2026-09-10 修复 retries 不递增；2026-09-11 去掉有害滑动）。
-    /// 停在 maintheme 时只做两件事：点标签归位 → 模板定位 EP01 卡片。
-    /// 最后一条边是 TapTpl：这里不提供帧，故必须退化为守卫失败——「有帧才点」
-    /// 是 ADR-0003 的核心约束，本用例顺带把它钉住。
+    /// 主题曲与「回到 EP01」翻页机制（2026-09-13 重设计，取代旧的「归位 + 点 EP01 卡」）。
+    ///
+    /// 停在 maintheme：点中间章节卡，进**该章**介绍页（进到哪章不重要）。
+    /// 停在 ep_intro（非 EP01 介绍页）：点左侧邻章回退一章。自环拆成重试窗口行，
+    /// 所以同一条边不会连发到 StepStuck；窗口耗尽后 Always 兜底行连续重发，
+    /// 由同边守卫触发 StepStuck FAIL_SAFE——翻 18 次还没到 EP01，说明画面不是
+    /// 我们以为的东西，该停了（宁停不乱点）。
+    ///
+    /// 「到了 EP01」不在这条测试里：那是 ep01_intro 屏（规则用 t_ep01_title 区分），
+    /// 屏幕一变，自环的核验分支自动清零并切换到「前往章节」边。
     #[test]
-    fn carousel_edges_advance_on_stuck_screen() {
+    fn chapter_intro_walks_back_until_ep01() {
         let mut f = FarmFSM::new(&FARM_1_7,
             FarmConfig { initial_count: Some(999), ..Default::default() },
             0,
@@ -1576,14 +1613,27 @@ mod tests {
         let mut now = 0u64;
         let _ = at(&mut f, "home", &mut now);
         let _ = at(&mut f, "terminal", &mut now);
-        let d1 = at(&mut f, "maintheme", &mut now);
-        assert!(approx_tap(&d1.action, 430, 340), "第 1 次应点标签归位: {:?}", d1.action);
-        let d2 = at(&mut f, "maintheme", &mut now);
-        assert!(
-            approx_tap(&d2.action, 1600, 680),
-            "归位后点 EP01 卡片（素材未采，用实测坐标）: {:?}",
-            d2.action
-        );
+        let d = at(&mut f, "maintheme", &mut now);
+        assert!(approx_tap(&d.action, 1160, 700), "轮播应点中间章节卡: {:?}", d.action);
+
+        // 18 次回退（重试窗口 6 行 × 3 次）：每次都点左侧邻章，且不停机
+        for i in 0..18u32 {
+            let d = at(&mut f, "ep_intro", &mut now);
+            assert!(
+                approx_tap(&d.action, 265, 1075),
+                "第 {i} 次回退应点左侧邻章: {:?}", d.action
+            );
+            assert_eq!(f.phase, Phase::Nav, "第 {i} 次回退不该触发停机");
+        }
+        // 窗口耗尽（retries ≥ 18）：Always 兜底行接着点。同边守卫在第 4 次连续重发
+        // 触发（issued_same_edge 1,2,3 → 3 > 2），所以先 3 次仍在限额内。
+        let _ = at(&mut f, "ep_intro", &mut now);
+        let _ = at(&mut f, "ep_intro", &mut now);
+        let _ = at(&mut f, "ep_intro", &mut now);
+        assert_eq!(f.phase, Phase::Nav, "兜底行前 3 次重发仍在限额内");
+        let _ = at(&mut f, "ep_intro", &mut now);
+        assert_eq!(f.phase, Phase::FailSafe);
+        assert_eq!(f.stop_reason, Some(StopReason::StepStuck));
     }
 
     /// 语义化定位（TapTpl）在 FSM 层的契约：**没有感知面时不得盲点先验**，
@@ -1766,7 +1816,7 @@ end
             // 首轮从主页一路导航；之后每轮从地图接着打（真机实测就是这样循环）
             let mut screens: Vec<&str> = Vec::new();
             if round == 0 {
-                screens.extend(["home", "terminal", "maintheme", "ep_intro", "ep00_map", "ep01_intro"]);
+                screens.extend(["home", "terminal", "maintheme", "ep_intro", "ep01_intro"]);
             }
             screens.extend(["ep01_map", "stage_detail", "squad"]);
             for s in screens {
@@ -1963,10 +2013,11 @@ mod lua_router_tests {
         screens.dedup();
         screens.push("not_in_db");
 
-        // retries 要盖到批次阶梯的最后一档（12），batch 要盖住"设 1/部分/满"三段——
-        // 阶梯的静态行与 Lua 行正是在 batch > 1 时才分叉，不覆盖就等于没测。
+        // retries 要盖到批次阶梯与「回到 EP01」翻页窗口的最后一档（18），
+        // batch 要盖住"设 1/部分/满"三段——阶梯的静态行与 Lua 行正是在
+        // batch > 1 时才分叉，不覆盖就等于没测。
         for &screen in &screens {
-            for retries in 0..=13u32 {
+            for retries in 0..=22u32 {
                 for sanity in [None, Some(3i64), Some(999)] {
                     for batch in [1u32, 2, 3, 5, 10] {
                         let ctx = Ctx { screen: Some(screen), sanity, round: 1, retries, fields: &[], batch, frame: (NAV_BASE_W, NAV_BASE_H) };
