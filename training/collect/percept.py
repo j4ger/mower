@@ -233,7 +233,10 @@ def main() -> None:
     c.add_argument("y1", type=int)
     c.add_argument("--anchor", default="c", choices=ANCHORS)
     c.add_argument("--search", type=int, default=250, help="搜索半径（短边千分比）")
-    c.add_argument("--threshold", type=int, default=70, help="NCC 阈值（百分数）")
+    c.add_argument("--threshold", type=int, default=75,
+                   help="NCC 阈值（百分数）。默认 75：真机素材实测"
+                        "「存在 ≥0.93 / 不存在 ≤0.60」，取 75 两侧留量最大"
+                        "（见 docs/perception-optimal-design.md）")
     c.add_argument("--margin", type=int, default=10, help="唯一性要求（百分数）")
     c.add_argument("--out", required=True)
     c.set_defaults(func=cmd_cut)
