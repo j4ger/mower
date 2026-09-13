@@ -89,6 +89,8 @@ fn main() {
     let mut total = 0usize;
     let mut correct = 0usize;
     let mut abstained = 0usize;
+    // 未适配的屏（规则里还没写它）：不算判错，但计数——门槛只对已适配的屏负责。
+    let mut unadapted = 0usize;
     let mut per_screen: HashMap<String, (usize, usize)> = HashMap::new(); // 屏 → (对, 总)
     let mut confusions: HashMap<(String, String), usize> = HashMap::new();
     let mut failures: Vec<String> = Vec::new();
@@ -105,6 +107,15 @@ fn main() {
             continue;
         }
         let f = Frame { luma: &luma, w, h };
+        // 还没适配的屏（规则里没有它）按 `unknown` 处理：我们尚未对它做出任何声明，
+        // 所以不拿它当"判错"；但它**也不许被误认成别的已知屏**——那才是真误报，
+        // 所以期望写成 unknown（要求识别不出任何屏），只是单独计数、不混进门槛分母。
+        let expected = if expected == "unknown" || rules.expr_of(&expected).is_some() {
+            expected
+        } else {
+            unadapted += 1;
+            "unknown".to_string()
+        };
         // 刻意用 expected=None（全局扫描的最坏情况）——上机时我们总是先判期望屏，
         // 这里按最坏情况量，得到的数字才是下限。
         let got = rules.identify(&set, &f, &HashMap::<String, Query>::new(), None);
@@ -245,9 +256,26 @@ fn why_missed(misses: &[(String, mower_core::percept::Miss)]) -> String {
 /// 一档余量——两者都只在确实可分时给出，不可分就明确说不可分（不硬凑一个数）。
 fn sweep_thresholds(set: &TargetSet, rules: &ScreenRules, frames_dir: &str, apply: bool) {
     use std::collections::HashMap;
-    let mut should_hit: HashMap<String, Vec<f64>> = HashMap::new();
-    let mut should_miss: HashMap<String, Vec<f64>> = HashMap::new();
+    // 分数连同**见证帧**一起记：体检要能回答"该出现时最低的是哪一帧、不该出现时最高的
+    // 又是哪一帧"。只知道数字不知道该看哪张图，等于没体检——真机上这条直接指向结构性
+    // 原因（实测：1-7 节点的异屏最高分来自 stage_detail，因为详情页就是叠在地图上的面板）。
+    // 第一遍收「每个目标 × 每一帧」的原始分数，正/负样本**按帧标注**划分（见下）。
+    let mut scores: HashMap<String, Vec<(String, f64, String)>> = HashMap::new();
     let mut margins: HashMap<String, Vec<f64>> = HashMap::new();
+
+    // 每个目标的「归属屏」= 规则里**正极性**用到它的那些屏；据此按帧标注分正负样本。
+    // 为什么不按规则极性取负样本：一个目标没被任何规则用 not 提及时那样会得到空集，
+    // 分离带显示成 inf——**等于没量**（第一版就是这样）。按标注划分才对：标了别的屏的
+    // 帧本来就不该命中它，而且还没写规则的屏、以及标 unknown 的干扰帧都是天然负样本。
+    let mut homes: HashMap<String, Vec<String>> = HashMap::new();
+    for screen in rules.screens() {
+        if let Some(expr) = rules.expr_of(screen) {
+            let (positive, _) = expr.split_targets();
+            for n in positive {
+                homes.entry(n.to_string()).or_default().push(screen.to_string());
+            }
+        }
+    }
 
     let mut frames: Vec<PathBuf> = std::fs::read_dir(frames_dir)
         .unwrap_or_else(|e| {
@@ -262,8 +290,12 @@ fn sweep_thresholds(set: &TargetSet, rules: &ScreenRules, frames_dir: &str, appl
     let mut used = 0usize;
     for path in &frames {
         let Some((expected, w, h)) = parse_frame_name(path) else { continue };
-        let Some(expr) = rules.expr_of(&expected) else { continue };
-        let (positive, negative) = expr.split_targets();
+        // 见证帧 = 文件名（含宽高与序号），体检报告里直接指过去看图
+        let witness = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("?")
+            .to_string();
         let luma = std::fs::read(path).unwrap();
         if luma.len() != (w * h) as usize {
             continue;
@@ -284,13 +316,12 @@ fn sweep_thresholds(set: &TargetSet, rules: &ScreenRules, frames_dir: &str, appl
                 _ => (None, None),
             };
             let Some(score) = score else { continue };
-            if positive.iter().any(|n| n == name) {
-                should_hit.entry(name.to_string()).or_default().push(score);
-                if let Some(m) = margin {
-                    margins.entry(name.to_string()).or_default().push(m);
-                }
-            } else if negative.iter().any(|n| n == name) {
-                should_miss.entry(name.to_string()).or_default().push(score);
+            scores
+                .entry(name.to_string())
+                .or_default()
+                .push((expected.clone(), score, witness.clone()));
+            if let Some(m) = margin {
+                margins.entry(name.to_string()).or_default().push(m);
             }
         }
     }
@@ -299,48 +330,119 @@ fn sweep_thresholds(set: &TargetSet, rules: &ScreenRules, frames_dir: &str, appl
         eprintln!("没有可用帧（需要 <期望屏名>__<宽>x<高>__<n>.luma，且屏名在规则里）");
         std::process::exit(1);
     }
-    println!("\n== 阈值自标定（{used} 帧）==");
-    println!("目标                     应出现最低分   不应出现最高分   建议 threshold  建议 margin");
-    let mut any_inseparable = false;
+    println!("\n== 素材体检（{used} 帧）==");
+    println!("目标                     应出现最低分   不应出现最高分    分离带   判决          建议 t/m");
+    let mut any_bad = false;
     for name in set.names() {
         let Some(t) = set.get(name) else { continue };
-        let hit = should_hit.get(name).cloned().unwrap_or_default();
-        // 过滤哨兵值：弱证据路径在"整个搜索域都没算出有效相关"时回填 -1.0/-2.0，
-        // 那是"没看到东西"，不是"看到了别的东西"。若把它当真实分数参与中点计算，
-        // 会给出 -0.03 这种荒谬阈值（第一版就是这样）。
-        let miss: Vec<f64> = should_miss
+        let mine = homes.get(name).cloned().unwrap_or_default();
+        if mine.is_empty() {
+            println!("{name:22} —— 规则里没正极性用到它，无法定归属屏；跳过");
+            continue;
+        }
+        // 正样本 = 帧标注属于该目标的归属屏；负样本 = 其余全部（含未适配的屏与 unknown 干扰帧）
+        let mut hit: Vec<(f64, String)> = Vec::new();
+        let mut miss: Vec<(f64, String)> = Vec::new();
+        for (label, score, witness) in scores.get(name).cloned().unwrap_or_default() {
+            // 过滤哨兵值：弱证据路径在"整个搜索域都没算出有效相关"时回填 -1.0/-2.0，
+            // 那是"没看到东西"，不是"看到了别的东西"。若把它当真实分数参与中点计算，
+            // 会给出 -0.03 这种荒谬阈值（第一版就是这样）。
+            if score <= -0.5 {
+                continue;
+            }
+            if mine.iter().any(|m| *m == label) {
+                hit.push((score, witness));
+            } else {
+                miss.push((score, witness));
+            }
+        }
+        let mut lo = f64::MAX;
+        let mut lo_f = String::new();
+        for (s, f) in &hit {
+            if *s < lo {
+                lo = *s;
+                lo_f = f.clone();
+            }
+        }
+        let mut hi = f64::MIN;
+        let mut hi_f = String::new();
+        for (s, f) in &miss {
+            if *s > hi {
+                hi = *s;
+                hi_f = f.clone();
+            }
+        }
+        let minmargin = margins
             .get(name)
             .cloned()
             .unwrap_or_default()
             .into_iter()
-            .filter(|s| *s > -0.5)
-            .collect();
-        let (lo, hi) = (
-            hit.iter().cloned().fold(f64::MAX, f64::min),
-            miss.iter().cloned().fold(f64::MIN, f64::max),
-        );
-        let minmargin = margins.get(name).cloned().unwrap_or_default().into_iter().fold(f64::MAX, f64::min);
+            .fold(f64::MAX, f64::min);
         let lo_s = if hit.is_empty() { "   -   ".to_string() } else { format!("{lo:.3}") };
         let hi_s = if miss.is_empty() { "   -   ".to_string() } else { format!("{hi:.3}") };
 
-        // 可分性：应出现的最低分要明显高于不应出现的最高分
-        let separable = !hit.is_empty() && (miss.is_empty() || lo > hi + 0.05);
+        // 分离带 = 该出现的最低分 − 不该出现的最高分。分档直接给动作，别只给数字：
+        // 实测标定（真机素材）：≥0.30 可单独当判据；0.15~0.30 必须靠规则组合；
+        // <0.15 单目标当页面身份是废的（1-7 节点只有 0.033）。
+        let band = if hit.is_empty() {
+            None
+        } else if miss.is_empty() {
+            Some(f64::INFINITY)
+        } else {
+            Some(lo - hi)
+        };
+        let (verdict, ok) = match band {
+            None => ("无正样本", false),
+            Some(b) if b == f64::INFINITY => ("可用(无异屏样本)", true),
+            Some(b) if b >= 0.30 => ("可用", true),
+            Some(b) if b >= 0.15 => ("需规则配合", true),
+            Some(_) => ("单目标不可用", false),
+        };
+        let mut hints: Vec<String> = Vec::new();
+        if !hit.is_empty() && lo < t.threshold {
+            hints.push(format!(
+                "同屏最低分 {lo:.3} < 阈值 {:.2}（见证 {lo_f}）→ 素材里混进了会变的内容，裁掉或加 mask",
+                t.threshold
+            ));
+        }
+        if !miss.is_empty() && hi >= t.threshold {
+            hints.push(format!(
+                "异屏最高分 {hi:.3} ≥ 阈值 {:.2}（见证 {hi_f}）→ 必须用 not/多目标组合排除，别当单目标判据",
+                t.threshold
+            ));
+        }
+        let separable = hit.is_empty() == false && (miss.is_empty() || lo > hi + 0.05);
+        if !separable {
+            any_bad = true;
+        }
         let (sug_t, sug_m) = if separable {
             let t_sug = if miss.is_empty() { (lo - 0.05).max(0.0) } else { (lo + hi) / 2.0 };
             let m_sug = if minmargin == f64::MAX { 0.0 } else { (minmargin * 0.5).max(0.02) };
             (format!("{t_sug:.2}"), format!("{m_sug:.2}"))
         } else {
-            any_inseparable = true;
             ("不可分".into(), "-".into())
         };
+        let band_s = match band {
+            Some(b) if b == f64::INFINITY => "  inf".to_string(),
+            Some(b) => format!("{b:.3}"),
+            None => "   - ".to_string(),
+        };
         println!(
-            "{name:22} {lo_s:>12} {hi_s:>16} {sug_t:>15} {sug_m:>12}   （当前 {:.2}/{:.2}）",
-            t.threshold, t.margin
+            "{name:22} {lo_s:>12} {hi_s:>16} {band_s:>8}   {verdict:<13} {sug_t}/{sug_m}   （当前 {:.2}/{:.2}）{ok}",
+            t.threshold,
+            t.margin,
+            ok = if ok { "" } else { " ✗" }
         );
+        for h in hints {
+            println!("    ↳ {h}");
+        }
     }
-    if any_inseparable {
-        println!("\n注：标『不可分』的目标说明素材选得不好（该出现的帧上分不高，或不该出现的帧上分很高）：");
-        println!("    先换素材区域/加 mask，别靠调阈值硬凑——那正是宁停不乱点要避免的。");
+    if any_bad {
+        println!("\n注：『单目标不可用』= 该素材不能单独当页面身份，**不等于素材没用**——");
+        println!("    按行尾 ↳ 提示用 not / 多目标组合排除即可（实测 1-7 节点就是这样：它在");
+        println!("    关卡详情页上也可见，因为详情页是叠在地图上的面板）。");
+        println!("    真正的素材问题看另一类提示：同屏最低分低于阈值 → 裁掉会变的内容或加 mask。");
+        println!("    两类都别靠调阈值硬凑——那正是宁停不乱点要避免的。");
     }
     if apply {
         println!("\n--apply 未实现写回：素材是本地文件、格式带二进制载荷，改写要动头部长度。");

@@ -10,7 +10,17 @@ cd mower-core && cargo test canvas_model      # 命中必须落在目标上；m=
 # 量测台（显式跑，会打印表格）
 cd mower-core && cargo test --release canvas_model -- --ignored --nocapture --test-threads=1
 cd mower-core && cargo test --release drift_budget  -- --ignored --nocapture --test-threads=1
+
+# 真实美术台 + 素材体检（需要本地采集素材，缺了自动跳过）
+cargo test --release --test real_art_bench -- --ignored --nocapture
+../target/release/percept_eval --sweep training/perception/targets \
+    training/perception/screens.rules training/perception/luma
 ```
+
+> ⚠️ **两个 target 目录，别跑错二进制**：`cargo build` 的产物在**仓库根**
+> `/home/j4ger/Documents/mower/target/`（workspace 共享），而 `build-android.sh`
+> 把 `CARGO_TARGET_DIR` 钉在 `mower-core/target/`。跑 `mower-core/target/...` 会拿到
+> build-android 留下的旧二进制，症状是"改了代码输出没变"——排查了半轮才发现。
 
 ## 为什么要有它
 
