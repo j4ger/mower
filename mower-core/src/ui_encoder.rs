@@ -309,14 +309,20 @@ pub fn letterbox_rgba_to_nchw(rgba: &[u8], w: u32, h: u32) -> Result<Vec<f32>, U
     Ok(out)
 }
 
-fn ensure_ort_env(ort_lib_path: &str) -> Result<Environment, UiEncoderError> {
+/// 进程级共享 ORT Environment（UiEncoder 与 OCR 引擎共用同一 `libonnxruntime.so`，
+/// 避免重复 `ort::init_from` 冲突）。
+pub(crate) fn shared_ort_env(ort_lib_path: &str) -> Result<Environment, String> {
     let res = ORT_ENV.get_or_init(|| {
         ort::init_from(ort_lib_path)
             .map_err(|e| format!("ort::init_from({ort_lib_path}): {e}"))?
             .build()
             .map_err(|e| format!("Environment::build: {e}"))
     });
-    res.clone().map_err(UiEncoderError::InitFailed)
+    res.clone()
+}
+
+fn ensure_ort_env(ort_lib_path: &str) -> Result<Environment, UiEncoderError> {
+    shared_ort_env(ort_lib_path).map_err(UiEncoderError::InitFailed)
 }
 
 /// 将 MowerUIEncoder 的规范状态名映射到当前静态刷图 FSM（NAV_1_7）的屏名。

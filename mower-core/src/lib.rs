@@ -10,6 +10,7 @@ use std::sync::Mutex;
 
 pub mod farm;
 pub mod lua_router;
+pub mod ocr;
 pub mod percept;
 pub mod recruit;
 pub mod recruit_data;

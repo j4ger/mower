@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "model_version": "PP-OCRv4_mobile",
+  "files": {
+    "det": {
+      "filename": "ch_PP-OCRv4_det_mobile.onnx",
+      "bytes": 4745517,
+      "sha256": "d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9",
+      "input_name": "x",
+      "output_name": "sigmoid_0.tmp_0",
+      "color": "BGR",
+      "mean": [
+        0.485,
+        0.456,
+        0.406
+      ],
+      "std": [
+        0.229,
+        0.224,
+        0.225
+      ],
+      "thresh": 0.3,
+      "box_thresh": 0.5,
+      "unclip_ratio": 1.6
+    },
+    "rec": {
+      "filename": "ch_PP-OCRv4_rec_mobile.onnx",
+      "bytes": 10857958,
+      "sha256": "48fc40f24f6d2a207a2b1091d3437eb3cc3eb6b676dc3ef9c37384005483683b",
+      "input_name": "x",
+      "output_name": "softmax_11.tmp_0",
+      "color": "BGR",
+      "input_height": 48,
+      "width_bucket_step": 32,
+      "width_bucket_min": 48,
+      "width_bucket_max": 320,
+      "mean": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "std": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "num_classes": 6625
+    },
+    "dict": {
+      "filename": "ppocr_keys_v1.txt",
+      "bytes": 26252,
+      "sha256": "c084fa990ecf0ce7fcb6bd5a3b689382645ec454e6f6af712b3d6be0addfdaf5",
+      "length": 6624,
+      "blank_index": 0,
+      "space_index": 6624,
+      "includes_trailing_space": true
+    }
+  }
+}
