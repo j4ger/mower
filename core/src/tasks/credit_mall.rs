@@ -8,10 +8,10 @@
 //!   2. 当位于 `friends`（或 `base_visit_friend`）且开启 `visit_friends` 时，执行访问好友基建领取线索信用；
 //!   3. 当从 `home` 启动时，干净返回 `TaskOutcome::Skipped` 并写明原因，不触发高危熔断也不阻断后续日常任务。
 
-use crate::core::task::{DailyTask, Expect, OcrRequest, TaskOutcome, TaskStep};
-use crate::core::world::{AccountLedger, WorldState};
-use crate::core::types::{FrameRateMode, Pos, NAV_BASE_H, NAV_BASE_W};
-use crate::ocr::OcrBox;
+use crate::engine::task::{DailyTask, Expect, OcrRequest, TaskOutcome, TaskStep};
+use crate::engine::world::{AccountLedger, WorldState};
+use crate::types::{FrameRateMode, Pos, NAV_BASE_H, NAV_BASE_W};
+use crate::perception::ocr::OcrBox;
 use crate::Action;
 
 /// 信用商店界面 OCR 逻辑键。
@@ -384,8 +384,8 @@ impl DailyTask for CreditMallTask {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::motion::MotionState;
-    use crate::core::world::{OcrResultKind, OcrSnapshot};
+    use crate::perception::motion::MotionState;
+    use crate::engine::world::{OcrResultKind, OcrSnapshot};
 
     fn settled_world(now_ms: u64, screen: &str, epoch: u64) -> WorldState {
         WorldState {

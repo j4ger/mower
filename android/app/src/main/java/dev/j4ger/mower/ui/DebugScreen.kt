@@ -75,7 +75,7 @@ private fun ManualActionsCard(state: RuntimeState) {
             OutlinedButton(
                 onClick = { CaptureService.reloadFarm() },
                 modifier = Modifier.weight(1f),
-            ) { Text("重建农场", fontSize = 13.sp) }
+            ) { Text("热更计划", fontSize = 13.sp) }
         }
         Row(
             horizontalArrangement = Arrangement.spacedBy(Gap.s),
@@ -91,20 +91,6 @@ private fun ManualActionsCard(state: RuntimeState) {
                 enabled = state.interactive,
                 modifier = Modifier.weight(1f),
             ) { Text("继续（重同步）", fontSize = 13.sp) }
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("回环心跳（M1）", fontSize = 13.sp)
-                Text(
-                    "连续静止约 2.5s 点屏幕中心；仅验证帧差与注入",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Switch(
-                checked = state.testHeartbeat,
-                onCheckedChange = { CaptureService.setHeartbeat(it) },
-            )
         }
         Text(
             "最近动作：${state.lastAction}",

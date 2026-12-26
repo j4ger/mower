@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::motion::MotionState;
-use crate::ocr::{OcrBox, OcrLine};
-use crate::ui_encoder::UiPrediction;
+use crate::perception::motion::MotionState;
+use crate::perception::ocr::{OcrBox, OcrLine};
+use crate::perception::ui_encoder::UiPrediction;
 
 /// Head B 四维正交界面状态标志（值域 `[0.0, 1.0]`）。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

@@ -23,9 +23,7 @@ import dev.j4ger.mower.BorderMode
 import dev.j4ger.mower.MainActivity
 import dev.j4ger.mower.RuntimeBus
 import dev.j4ger.mower.accessibility.MowerAccessibilityService
-import dev.j4ger.mower.core.MowerCore
 import uniffi.mower_core.Action
-import uniffi.mower_core.Mower
 
 /**
  * 捕获链路（plan §3）：全屏 MediaProjection → ImageReader（物理屏半分辨率，同比例）→
@@ -45,7 +43,6 @@ class CaptureService : Service() {
     private val captureThread = HandlerThread("mower-capture").apply { start() }
     private val captureHandler = Handler(captureThread.looper)
 
-    private var core: Mower? = null
     @Volatile
     private var pipeline: dev.j4ger.mower.core.PipelineDriver? = null
     private var attentionNotified = false
@@ -87,7 +84,6 @@ class CaptureService : Service() {
                 Log.i(TAG, "watchdog: screen off → suspend")
             } else if (interactiveNow && screenOff) {
                 screenOff = false
-                core?.reset() // 恢复一律重同步，不对暂停期间的世界做任何假设
                 pipeline?.setForeground(!targetBackgrounded)
                 pipeline?.resync()
                 RuntimeBus.update { it.copy(targetHidden = targetBackgrounded, message = "已恢复（重同步）") }
@@ -107,7 +103,6 @@ class CaptureService : Service() {
                     Log.i(TAG, "watchdog: foreground switched to $fgPkg → suspend")
                 } else if (gameInFg && targetBackgrounded) {
                     targetBackgrounded = false
-                    core?.reset()
                     pipeline?.setForeground(true)
                     pipeline?.resync()
                     RuntimeBus.update { it.copy(targetHidden = false, message = "游戏回到前台（重同步）") }
@@ -252,8 +247,6 @@ class CaptureService : Service() {
         MowerAccessibilityService.instance?.cancelPendingGestures()
         pipeline?.close()
         pipeline = null
-        core?.close()
-        core = null
         pendingResultData = null
         captureThread.quitSafely()
         activeService = null
@@ -475,11 +468,7 @@ class CaptureService : Service() {
             reader.surface, null, captureHandler,
         )
 
-        core = MowerCore.newCore()
-        // M1 回环验证开关：连续静止后点屏幕中心（面板控制，默认关）
-        if (RuntimeBus.state.value.testHeartbeat) core?.enableHeartbeatTap()
-
-        // v2 全日常引擎（ADR-0006）：单次装载 UiEncoder v1.1 + 后台异步 PP-OCRv4
+        // v2 全日常引擎（docs/architecture.md）：单次装载 UiEncoder v1.1 + 后台异步 PP-OCRv4
         if (RuntimeBus.state.value.farmMode) {
             pipeline = buildPipeline()
             if (pipeline?.available == true) {
@@ -712,42 +701,10 @@ class CaptureService : Service() {
             }
             return
         }
-
-        val core = core ?: return
-        val decision = core.processFrame(rgba, fw.toUInt(), fh.toUInt())
+        // 非日常模式下仅统计捕获帧率（纯观察不注入任何点击）
         framesProcessed++
-        val stats = decision.stats
-        val actionDesc = when (val a = decision.action) {
-            is Action.Tap -> {
-                // 归一化坐标 → 屏幕像素（注入边界换算，管线见 lib.rs Action 契约）
-                val sx = Math.round(a.x * displayWidth).toInt()
-                val sy = Math.round(a.y * displayHeight).toInt()
-                dispatchTap(sx, sy)
-                "Tap($sx,$sy)"
-            }
-            Action.Back -> {
-                MowerAccessibilityService.instance?.globalBack()
-                "Back"
-            }
-            Action.DoNothing -> "DoNothing"
-            is Action.Swipe -> "Swipe"
-            is Action.Wait -> "Wait(${a.ms}ms)"
-            Action.PauseCapture -> "PauseCapture"
-        }
-        RuntimeBus.update {
-            it.copy(
-                framesProcessed = framesProcessed,
-                stillFrames = stats.stillFrames.toLong(),
-                lastChangedRatio = stats.changedRatio,
-                lastAction = actionDesc,
-            )
-        }
-        if (framesProcessed % 20L == 0L || decision.action !is Action.DoNothing) {
-            Log.i(
-                TAG,
-                "frame #$framesProcessed ratio=${"%.4f".format(stats.changedRatio)} " +
-                    "still=${stats.stillFrames} → $actionDesc",
-            )
+        if (framesProcessed % 20L == 0L) {
+            RuntimeBus.update { it.copy(framesProcessed = framesProcessed) }
         }
     }
 
@@ -965,11 +922,6 @@ class CaptureService : Service() {
         RuntimeBus.update { it.copy(tapsDispatched = it.tapsDispatched + 1) }
     }
 
-    /** 运行中切换心跳点击（M1 回环验证开关）。 */
-    fun setHeartbeat(enabled: Boolean) {
-        if (enabled) core?.enableHeartbeatTap()
-    }
-
     /** 手动转储下一帧（调试页 / CLI dump 命令）。 */
     fun dumpNextFrame() {
         dumpRequested = true
@@ -1025,7 +977,6 @@ class CaptureService : Service() {
         if (!RuntimeBus.state.value.interactive) return
         cancelAutoResume()
         runCatching { virtualDisplay?.surface = imageReader?.surface }
-        core?.reset() // 强制重同步：丢弃冻结差分基线
         pipeline?.resync()
         RuntimeBus.update { it.copy(interactive = false, message = "已恢复（重同步）") }
         RuntimeBus.log("恢复运行：surface 挂回 + 指纹重同步")
@@ -1102,11 +1053,6 @@ class CaptureService : Service() {
             context.stopService(Intent(context, CaptureService::class.java))
         }
 
-        /** 运行中切换心跳点击（服务未运行时仅记录开关状态，下次启动生效）。 */
-        fun setHeartbeat(enabled: Boolean) {
-            activeService?.setHeartbeat(enabled)
-        }
-
         /** 手动转储下一帧（服务未运行时忽略并提示）。 */
         fun dumpNextFrame(): Boolean {
             val svc = activeService ?: return false
@@ -1114,7 +1060,7 @@ class CaptureService : Service() {
             return true
         }
 
-        /** 热换决策路由脚本（服务未运行时忽略）。 */
+        /** 热更新日常计划（服务未运行时忽略）。 */
         fun reloadFarm(): Boolean {
             val svc = activeService ?: return false
             svc.reloadFarm()

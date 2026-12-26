@@ -11,8 +11,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::core::world::{OcrResultKind, OcrSnapshot};
-use crate::ocr::{OcrEngine, OcrError};
+use crate::engine::world::{OcrResultKind, OcrSnapshot};
+use crate::perception::ocr::{OcrEngine, OcrError};
 
 /// 最多同时允许 2 个在途 OCR 任务（含正在推理的 1 个 + 排队的 1 个），控制 RGBA 内存峰值。
 pub const MAX_IN_FLIGHT: usize = 2;
@@ -346,7 +346,7 @@ mod tests {
     use std::sync::Condvar;
     use std::time::{Duration, Instant};
 
-    use crate::ocr::{OcrBox, OcrLine};
+    use crate::perception::ocr::{OcrBox, OcrLine};
 
     use super::*;
 

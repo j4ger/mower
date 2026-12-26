@@ -8,13 +8,13 @@
 //!   让 `PipelineEngine` 继续执行后续不耗理智的日常任务（领任务/公招/信用商店），绝不阻塞整条日常计划；
 //! - 结算期间严守“绝不盲点非预期屏”铁律，遇到 `dialog_confirm` 等未知弹窗立即 `Failed` 停机。
 
-use crate::core::task::{DailyTask, Expect, OcrRequest, TaskOutcome, TaskStep};
-use crate::core::world::{AccountLedger, AttentionItem, AttentionLevel, WorldState};
-use crate::core::types::{
+use crate::engine::task::{DailyTask, Expect, OcrRequest, TaskOutcome, TaskStep};
+use crate::engine::world::{AccountLedger, AttentionItem, AttentionLevel, WorldState};
+use crate::types::{
     stage_detail_cost_roi, stage_detail_sanity_roi, FrameRateMode, Pos, StopReason, NAV_BASE_H,
     NAV_BASE_W,
 };
-use crate::ocr::{parse_sanity_text, parse_stage_cost_text};
+use crate::perception::ocr::{parse_sanity_text, parse_stage_cost_text};
 use crate::tasks::stage_select::StageSelectTask;
 use crate::Action;
 
@@ -582,9 +582,9 @@ impl DailyTask for FarmSanityTask {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::motion::MotionState;
-    use crate::core::world::{OcrResultKind, OcrSnapshot};
-    use crate::ocr::OcrLine;
+    use crate::perception::motion::MotionState;
+    use crate::engine::world::{OcrResultKind, OcrSnapshot};
+    use crate::perception::ocr::OcrLine;
 
     fn world_at(now_ms: u64, screen: &str, epoch: u64) -> WorldState {
         WorldState {

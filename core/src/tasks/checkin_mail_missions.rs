@@ -5,9 +5,9 @@
 //! - 随后按配置依次经由 `ScreenGraph` 导航至 `mail` 与 `missions`，点击固定锚定的一键领取按钮并收起 `reward_popup`，
 //!   全链路零 OCR 依赖且坐标按 Unity `CanvasScaler` 跨宽高比稳定。
 
-use crate::core::task::{DailyTask, Expect, TaskOutcome, TaskStep};
-use crate::core::world::{AccountLedger, WorldState};
-use crate::core::types::{FrameRateMode, Pos, NAV_BASE_H, NAV_BASE_W};
+use crate::engine::task::{DailyTask, Expect, TaskOutcome, TaskStep};
+use crate::engine::world::{AccountLedger, WorldState};
+use crate::types::{FrameRateMode, Pos, NAV_BASE_H, NAV_BASE_W};
 use crate::Action;
 
 const NAV_TIMEOUT_MS: u64 = 20_000;
@@ -313,7 +313,7 @@ impl DailyTask for CheckinMailMissionsTask {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::motion::MotionState;
+    use crate::perception::motion::MotionState;
 
     fn settled_world(now_ms: u64, screen: &str, epoch: u64) -> WorldState {
         WorldState {

@@ -157,6 +157,9 @@ class PipelineDriver(
     companion object {
         private const val TAG = "Mower"
 
+        /** Rust 核心版本号（由 UniFFI 顶层函数导出，供面板顶栏展示）。 */
+        val coreVersion: String by lazy { uniffi.mower_core.coreVersion() }
+
         /** 根据当前 [RuntimeState] 组装供 Rust `DailyPlan` 反序列化的 JSON。 */
         fun buildPlanJson(s: RuntimeState): String {
             val tasks = JSONArray()

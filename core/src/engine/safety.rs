@@ -8,8 +8,8 @@
 //!   拒绝 NaN/越界坐标、将边缘坐标夹紧到 `[0.01, 0.99]`、硬拦截主页高危热区（设置齿轮与顶部货币条）、
 //!   并强制 `Action::Back` 全局冷却与受限屏禁发，把“宁停不乱点”做成结构性保证。
 
-use crate::core::world::WorldState;
-use crate::core::types::StopReason;
+use crate::engine::world::WorldState;
+use crate::types::StopReason;
 use crate::Action;
 
 /// 过渡加载态（Head B `loading_trans >= 0.5`）最长容忍时长（45s），超时触发独立 `LoadingTimeout`。
@@ -375,7 +375,7 @@ fn home_forbidden_zone(x: f64, y: f64) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::world::UiFlags;
+    use crate::engine::world::UiFlags;
 
     fn base_world(now_ms: u64, screen: Option<&str>) -> WorldState {
         WorldState {

@@ -10,18 +10,18 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::core::motion::FrameDiff;
-use crate::core::nav::ScreenGraph;
-use crate::core::ocr_worker::OcrWorker;
-use crate::core::pipeline::PipelineEngine;
-use crate::core::safety::{ActionGuard, SafetyPreGate};
-use crate::core::smoother::TemporalSmoother;
-use crate::core::task::{DailyPlan, TaskReport};
-use crate::core::world::{AccountLedger, AttentionItem, UiFlags, WorldState};
-use crate::core::types::{FrameRateMode, StopReason};
-use crate::ocr::OcrEngine;
+use crate::perception::motion::FrameDiff;
+use crate::engine::nav::ScreenGraph;
+use crate::perception::ocr_worker::OcrWorker;
+use crate::engine::pipeline::PipelineEngine;
+use crate::engine::safety::{ActionGuard, SafetyPreGate};
+use crate::perception::smoother::TemporalSmoother;
+use crate::engine::task::{DailyPlan, TaskReport};
+use crate::engine::world::{AccountLedger, AttentionItem, UiFlags, WorldState};
+use crate::types::{FrameRateMode, StopReason};
+use crate::perception::ocr::OcrEngine;
 use crate::tasks::build_tasks;
-use crate::ui_encoder::UiEncoder;
+use crate::perception::ui_encoder::UiEncoder;
 use crate::Action;
 
 #[derive(uniffi::Error, Debug)]
@@ -80,7 +80,7 @@ impl EngineInner {
         let mut ledger = AccountLedger::default();
         // 若用户在刷理智配置中手动填了初始理智，先写入账本作为 OCR 校准前的初值
         for cfg in &plan.tasks {
-            if let crate::core::task::TaskConfig::FarmSanity {
+            if let crate::engine::task::TaskConfig::FarmSanity {
                 enabled: true,
                 initial_sanity: Some(s),
                 cost_per_round,

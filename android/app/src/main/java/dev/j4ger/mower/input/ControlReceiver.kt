@@ -57,12 +57,6 @@ class ControlReceiver : BroadcastReceiver() {
                 val v = intent.getIntExtra("value", 10)
                 RuntimeBus.update { it.copy(maxRounds = v.coerceIn(1, 99)) }
             }
-            "batch" -> {
-                // 连续作战批次次数：1 = 逐轮（默认，行为与改造前一致）；2..10 走游戏内置批量。
-                // 需要游戏里已开启「代理指挥」，否则批量不会生效。
-                val v = intent.getIntExtra("value", 1)
-                RuntimeBus.update { it.copy(batchSize = v.coerceIn(1, 10)) }
-            }
             "plan" -> {
                 val hasCheckin = intent.hasExtra("checkin")
                 val hasRecruit = intent.hasExtra("recruit")
@@ -113,8 +107,8 @@ class ControlReceiver : BroadcastReceiver() {
                 if (!CaptureService.dumpNextFrame()) Log.w(TAG, "dump: capture service not running")
             }
             "reload" -> {
-                // 热换路由脚本（实验分支）：adb push 外部 task_1_7.lua 后无需重装
-                if (!CaptureService.reloadFarm()) Log.w(TAG, "reload: farm not running")
+                // 热更新日常计划（不重加载 ONNX Session）
+                if (!CaptureService.reloadFarm()) Log.w(TAG, "reload: pipeline not running")
             }
             "tap" -> {
                 val x = intent.getIntExtra("x", -1)

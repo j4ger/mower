@@ -32,13 +32,9 @@ data class RuntimeState(
     val accessibilityReady: Boolean = false,
     val frameSize: String = "",
     val framesProcessed: Long = 0,
-    val stillFrames: Long = 0,
-    val lastChangedRatio: Float = -1f,
     val lastAction: String = "—",
     val tapsDispatched: Long = 0,
     val message: String = "待命",
-    /** M1 回环验证开关：开启后连续静止约 2.5s 点击屏幕中心（默认关）。 */
-    val testHeartbeat: Boolean = false,
     val border: BorderMode = BorderMode.IDLE,
     /** INTERACTIVE：面板展开，帧流关断 + 手势取消（plan §4.2）。 */
     val interactive: Boolean = false,
@@ -79,9 +75,7 @@ data class RuntimeState(
     val stopReason: String? = null,
     /// 停机原因对应的面向人提示（文案在 Rust 侧，Kotlin 不维护映射表）
     val stopHint: String? = null,
-    /// 游戏内置「连续作战」批次次数（1 = 逐轮；下次启动生效）
-    val batchSize: Int = 1,
-    /** 感知模型/素材是否可用（APK 已内置 MowerUIEncoder v1.1，默认就绪；启动加载失败时由 CaptureService 置 false）。 */
+    /** 感知模型是否可用（APK 已内置 MowerUIEncoder v1.1，默认就绪；启动加载失败时置 false）。 */
     val farmAvailable: Boolean = true,
     /** 物理屏逻辑尺寸（横屏），手动动作 / 坐标换算用；0 = 未知。 */
     val screenW: Int = 0,

@@ -6,11 +6,14 @@
 //!   同时也不应把整条日常流水线直接停死——正确做法是写入一条 `AttentionLevel::Highlight` 关注项、
 //!   发出 `Action::Back` 保留该槽位，继续处理其余槽位与后续日常任务！
 
-use crate::core::task::{DailyTask, Expect, OcrRequest, TaskOutcome, TaskStep};
-use crate::core::world::{AccountLedger, AttentionItem, AttentionLevel, WorldState};
-use crate::core::types::{FrameRateMode, Pos, NAV_BASE_H, NAV_BASE_W};
-use crate::ocr::OcrBox;
-use crate::recruit::{decide_recruit, normalize_tag, RecruitDecision, RecruitDuration};
+pub mod data;
+pub mod solver;
+
+use crate::engine::task::{DailyTask, Expect, OcrRequest, TaskOutcome, TaskStep};
+use crate::engine::world::{AccountLedger, AttentionItem, AttentionLevel, WorldState};
+use crate::types::{FrameRateMode, Pos, NAV_BASE_H, NAV_BASE_W};
+use crate::perception::ocr::OcrBox;
+use crate::tasks::recruit::solver::{decide_recruit, normalize_tag, RecruitDecision, RecruitDuration};
 use crate::Action;
 
 /// 公招大厅 4 槽位扫描 OCR 键。
@@ -783,8 +786,8 @@ impl DailyTask for RecruitTask {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::motion::MotionState;
-    use crate::core::world::{OcrResultKind, OcrSnapshot};
+    use crate::perception::motion::MotionState;
+    use crate::engine::world::{OcrResultKind, OcrSnapshot};
 
     fn settled_world(now_ms: u64, screen: &str, epoch: u64) -> WorldState {
         WorldState {

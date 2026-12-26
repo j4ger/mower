@@ -919,7 +919,7 @@ impl OcrEngine {
 impl OcrEngine {
     #[uniffi::constructor]
     pub fn new(ort_lib_path: String, model_dir: String) -> Result<Self, OcrError> {
-        let env = crate::ui_encoder::shared_ort_env(&ort_lib_path).map_err(OcrError::InitFailed)?;
+        let env = crate::perception::ui_encoder::shared_ort_env(&ort_lib_path).map_err(OcrError::InitFailed)?;
         let dir = Path::new(&model_dir);
         let meta_path = dir.join("ocr_meta.json");
         let meta_txt = std::fs::read_to_string(&meta_path)

@@ -15,7 +15,7 @@
 //! 5. **非阻塞高价值保留（ADR-0006）**：出现高资/资深或任意保底 ≥5★ 组合时，
 //!    返回 `RecruitDecision::PreserveAttention` 原样保留槽位，不中断整条日常流水线。
 
-use crate::recruit_data::{RECRUIT_OPS, RECRUIT_TAGS};
+use crate::tasks::recruit::data::{RECRUIT_OPS, RECRUIT_TAGS};
 
 /// 8 个基础职业标签（游戏内界面按钮会附加 `"干员"` 后缀，如 `"近卫干员"`）。
 const PROFESSION_TAGS: &[&str] = &[

@@ -18,7 +18,7 @@ pub use farm_sanity::FarmSanityTask;
 pub use recruit::RecruitTask;
 pub use stage_select::StageSelectTask;
 
-use crate::core::task::{DailyPlan, DailyTask, TaskConfig};
+use crate::engine::task::{DailyPlan, DailyTask, TaskConfig};
 
 /// 按 `plan.tasks` 顺序构建所有已启用的强类型日常任务实例。
 pub fn build_tasks(plan: &DailyPlan) -> Vec<Box<dyn DailyTask>> {

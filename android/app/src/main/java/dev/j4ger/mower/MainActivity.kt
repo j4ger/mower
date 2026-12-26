@@ -30,7 +30,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.j4ger.mower.capture.CaptureService
-import dev.j4ger.mower.core.MowerCore
+import dev.j4ger.mower.core.PipelineDriver
 import dev.j4ger.mower.ui.DebugScreen
 import dev.j4ger.mower.ui.MowerTheme
 import dev.j4ger.mower.ui.RunScreen
@@ -150,7 +150,7 @@ private fun PanelRoot() {
                         Column(modifier = Modifier.padding(start = 12.dp)) {
                             Text(statusTitle, fontWeight = FontWeight.Bold, fontSize = 18.sp)
                             Text(
-                                "mower-core v" + MowerCore.version + " · " + statusSub,
+                                "mower-core v" + PipelineDriver.coreVersion + " · " + statusSub,
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,

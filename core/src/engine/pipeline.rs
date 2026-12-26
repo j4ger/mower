@@ -8,13 +8,13 @@
 //! - 所有帧必经 `SafetyPreGate`（决策前熔断）与 `ActionGuard`（出口消毒），
 //!   让每个 `DailyTask` 专注业务状态机本身而无需重复实现安全逻辑。
 
-use crate::core::nav::ScreenGraph;
-use crate::core::safety::{ActionGuard, SafetyPreGate, SafetyVerdict};
-use crate::core::task::{
+use crate::engine::nav::ScreenGraph;
+use crate::engine::safety::{ActionGuard, SafetyPreGate, SafetyVerdict};
+use crate::engine::task::{
     DailyTask, Expect, OcrRequest, TaskOutcome, TaskReport, TaskStatus, TaskStep,
 };
-use crate::core::world::{AccountLedger, AttentionItem, WorldState};
-use crate::core::types::{FrameRateMode, StopReason};
+use crate::engine::world::{AccountLedger, AttentionItem, WorldState};
+use crate::types::{FrameRateMode, StopReason};
 use crate::Action;
 
 /// 导航期间同一条边连续发出后仍无进展的最大容忍次数，达到即升级 `StopReason::StepStuck`。
@@ -765,7 +765,7 @@ impl PipelineEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::world::{AttentionLevel, UiFlags};
+    use crate::engine::world::{AttentionLevel, UiFlags};
 
     fn world_at(now_ms: u64, screen: Option<&str>) -> WorldState {
         WorldState {

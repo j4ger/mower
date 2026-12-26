@@ -6,10 +6,10 @@
 //! - 横向滑动严格限制次数（先左滑至多 3 次、再右滑至多 5 次），找遍仍未命中则写一条 `Warning` 关注项并干净跳过，
 //!   遵守“宁停不乱点”且绝不陷入无限翻页死循环。
 
-use crate::core::task::{DailyTask, Expect, OcrRequest, TaskOutcome, TaskStep};
-use crate::core::world::{AccountLedger, AttentionItem, AttentionLevel, WorldState};
-use crate::core::types::{FrameRateMode, Pos, NAV_BASE_H, NAV_BASE_W};
-use crate::ocr::select_best_text_match;
+use crate::engine::task::{DailyTask, Expect, OcrRequest, TaskOutcome, TaskStep};
+use crate::engine::world::{AccountLedger, AttentionItem, AttentionLevel, WorldState};
+use crate::types::{FrameRateMode, Pos, NAV_BASE_H, NAV_BASE_W};
+use crate::perception::ocr::select_best_text_match;
 use crate::Action;
 
 /// 关卡地图寻字 OCR 的逻辑键名。
@@ -394,9 +394,9 @@ impl DailyTask for StageSelectTask {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::motion::MotionState;
-    use crate::core::world::{OcrResultKind, OcrSnapshot};
-    use crate::ocr::OcrBox;
+    use crate::perception::motion::MotionState;
+    use crate::engine::world::{OcrResultKind, OcrSnapshot};
+    use crate::perception::ocr::OcrBox;
 
     fn settled_world(now_ms: u64, screen: &str, epoch: u64) -> WorldState {
         WorldState {
