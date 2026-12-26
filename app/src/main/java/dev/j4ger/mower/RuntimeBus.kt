@@ -30,6 +30,8 @@ data class RuntimeState(
     val targetHidden: Boolean = false,
     /** 农场模式（M3 刷理智）：开启后帧流走 T1 识别 + FSM 决策。默认开（M3 主用途）。 */
     val farmMode: Boolean = true,
+    /** 视觉模型影子调试模式：开启后仅跑 MowerUIEncoder 识别与高危检测并写日志，绝不注入点击。 */
+    val uiShadowMode: Boolean = false,
     /** 入场理智初值（手动填；OCR 校准接线后自动）。 */
     val sanityInput: Int = 30,
     /** 最大轮数（FarmConfig.maxRounds，UI / CLI rounds 可调）。 */

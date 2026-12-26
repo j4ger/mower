@@ -41,6 +41,14 @@ class ControlReceiver : BroadcastReceiver() {
         when (cmd) {
             "farm_on" -> RuntimeBus.update { it.copy(farmMode = true, message = "刷理智模式已开启") }
             "farm_off" -> RuntimeBus.update { it.copy(farmMode = false, message = "刷理智模式已关闭") }
+            "shadow_on" -> {
+                RuntimeBus.update { it.copy(uiShadowMode = true, message = "影子模式已开启（只识别不点屏）") }
+                CaptureService.reloadFarm()
+            }
+            "shadow_off" -> {
+                RuntimeBus.update { it.copy(uiShadowMode = false, message = "影子模式已关闭（恢复自动执行）") }
+                CaptureService.reloadFarm()
+            }
             "sanity" -> {
                 val v = intent.getIntExtra("value", 30)
                 RuntimeBus.update { it.copy(sanityInput = v.coerceIn(0, 999)) }

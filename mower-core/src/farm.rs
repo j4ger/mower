@@ -747,6 +747,32 @@ impl FarmFSM {
         view: Option<&crate::percept::PerceptView>,
         fields: &[String],
     ) -> Decision {
+        self.on_obs_checked(obs, now_ms, false, view, fields)
+    }
+
+    /// 带正交高危信号的观测入口（ADR-0005：任一阶段命中 danger_* 或 Head B 高危即无条件停机）。
+    pub fn on_obs_checked(
+        &mut self,
+        obs: Obs,
+        now_ms: u64,
+        is_danger: bool,
+        view: Option<&crate::percept::PerceptView>,
+        fields: &[String],
+    ) -> Decision {
+        if self.phase != Phase::Done
+            && self.phase != Phase::FailSafe
+            && (is_danger || obs.screen.is_some_and(|s| s.starts_with("danger_")))
+        {
+            self.stop_reason = Some(StopReason::DangerScreen);
+            self.phase = Phase::FailSafe;
+            return Decision {
+                action: Action::PauseCapture,
+                note: format!(
+                    "高危拦截({}) → FAIL_SAFE（宁停不乱点）",
+                    obs.screen.unwrap_or("danger_flag")
+                ),
+            };
+        }
         match self.phase {
             Phase::Done => Decision {
                 action: Action::DoNothing,
@@ -812,29 +838,26 @@ impl FarmFSM {
             if elapsed < 8_000 {
                 return Decision { action: Action::Wait { ms: 500 }, note: "未知屏观察中".into() };
             }
-            if elapsed > 45_000 {
-            self.stop_reason = Some(StopReason::UnknownScreen);
+            if elapsed > 24_000 {
+                self.stop_reason = Some(StopReason::UnknownScreen);
                 self.phase = Phase::FailSafe;
-                return Decision { action: Action::PauseCapture, note: "未知屏超 45s → FAIL_SAFE".into() };
+                return Decision { action: Action::PauseCapture, note: "未知屏超 24s → FAIL_SAFE（宁停不乱点）".into() };
             }
-            // 降级阶梯：取消位 → 屏幕中央 → 返回键，每档**只发一次**，档间留
-            // 观察窗。真机踩坑（2026-09-11）：原先每帧都重发当前档位动作，
-            // 8 秒内打了 30+ 次点击，还把游戏正在加载的转场用返回键打断——
-            // 「宁停不乱点」在这里退化成了反面。
-            const LADDER_STEP_MS: u64 = 4_000;
-            let rung = ((elapsed - 8_000) / LADDER_STEP_MS).min(2) as u32;
+            // 安全降级阶梯：严禁对未知画面盲点固定坐标（付费/注销弹窗风险）；
+            // 仅在 8s / 16s 各试探一次系统返回键，仍未恢复则超 24s 停机。
+            const LADDER_STEP_MS: u64 = 8_000;
+            let rung = ((elapsed - 8_000) / LADDER_STEP_MS).min(1) as u32;
             if self.ladder_issued > rung {
                 return Decision {
                     action: Action::Wait { ms: 500 },
-                    note: "降级档已用尽，等待人工介入".into(),
+                    note: "未知屏返回试探观察中".into(),
                 };
             }
             self.ladder_issued += 1;
             self.last_issued_ms = now_ms;
-            return match rung {
-                0 => Decision { action: tap_px(882, 862), note: "未知屏 → 弹窗取消位".into() },
-                1 => Decision { action: tap_px(1328, 610), note: "未知屏 → 屏幕中央".into() },
-                _ => Decision { action: Action::Back, note: "未知屏 → 返回键".into() },
+            return Decision {
+                action: Action::Back,
+                note: format!("未知屏 → 返回键试探 ({}/2)", self.ladder_issued),
             };
         };
 
@@ -1129,6 +1152,8 @@ pub enum StopReason {
     DismissTimeout,
     /// 路由层连续故障（脚本或边表有问题）
     RouterError,
+    /// 命中高危/付费/账户红线界面（ADR-0005 双头正交硬拦截）
+    DangerScreen,
 }
 
 impl StopReason {
@@ -1142,6 +1167,7 @@ impl StopReason {
             StopReason::BattleTimeout => "战斗长时间未结束：确认代理指挥能通关，或队伍配置有变",
             StopReason::DismissTimeout => "结算页长时间退不出去：可能有多页摘要或点击位置不对",
             StopReason::RouterError => "决策路由连续报错：检查 task_1_7.lua 或边表本身",
+            StopReason::DangerScreen => "检测到高危/付费/账户敏感界面，已立即停机保护账号",
         }
     }
 
@@ -1198,16 +1224,24 @@ pub struct TargetBlob {
     pub bytes: Vec<u8>,
 }
 
+enum PerceptionBackend {
+    Targets {
+        targets: crate::percept::TargetSet,
+        rules: crate::percept::ScreenRules,
+    },
+    UiModel {
+        encoder: crate::ui_encoder::UiEncoder,
+        shadow_mode: bool,
+    },
+}
+
 /// FarmFSM 的 FFI 门面：内部 Mutex 承载可变状态（UniFFI 导出对象不可 &mut self）。
 #[derive(uniffi::Object)]
 pub struct FarmEngine {
     inner: Mutex<FarmFSM>,
-    /// 路由后端标识（"static" / "lua"），供 Kotlin 侧诊断显示
+    /// 路由后端标识（"static" / "lua" / "ui_encoder" / "ui_encoder_shadow"），供 Kotlin 侧诊断显示
     backend: &'static str,
-    /// 感知目标集（识别与定位的唯一依据；ADR-0004）
-    targets: crate::percept::TargetSet,
-    /// 屏幕规则：屏幕 = 目标上的布尔规则
-    rules: crate::percept::ScreenRules,
+    perception: PerceptionBackend,
 }
 
 #[uniffi::export]
@@ -1247,8 +1281,30 @@ impl FarmEngine {
         Ok(FarmEngine {
             inner: Mutex::new(FarmFSM::with_router(def, config, now_ms, router)),
             backend,
-            targets: set,
-            rules,
+            perception: PerceptionBackend::Targets { targets: set, rules },
+        })
+    }
+
+    /// 新主线构造：直接以 MowerUIEncoder v1.1 ONNX 作为视觉感知层（零模板、零 Lua 依赖）。
+    /// `shadow_mode = true` 时每帧仅运行识别与高危检测并输出诊断日志，绝不注入点击。
+    #[uniffi::constructor]
+    pub fn new_with_ui_encoder(
+        task: String,
+        config: FarmConfig,
+        now_ms: u64,
+        ort_lib_path: String,
+        model_dir: String,
+        shadow_mode: bool,
+    ) -> Result<Self, FarmError> {
+        let def = task_def(&task).ok_or(FarmError::UnknownTask)?;
+        let encoder = crate::ui_encoder::UiEncoder::new(ort_lib_path, model_dir)
+            .map_err(|e| FarmError::BadPercept(e.to_string()))?;
+        let router: Box<dyn Router> = Box::new(StaticRouter::new(def));
+        let backend = if shadow_mode { "ui_encoder_shadow" } else { "ui_encoder" };
+        Ok(FarmEngine {
+            inner: Mutex::new(FarmFSM::with_router(def, config, now_ms, router)),
+            backend,
+            perception: PerceptionBackend::UiModel { encoder, shadow_mode },
         })
     }
 
@@ -1259,13 +1315,24 @@ impl FarmEngine {
 
     /// 已加载的目标数与屏幕数（Kotlin 侧面板显示，便于确认素材是否到位）。
     pub fn asset_counts(&self) -> String {
-        format!("{} 目标 / {} 屏", self.targets.len(), self.rules.screens().len())
+        match &self.perception {
+            PerceptionBackend::Targets { targets, rules } => {
+                format!("{} 目标 / {} 屏", targets.len(), rules.screens().len())
+            }
+            PerceptionBackend::UiModel { encoder, shadow_mode } => {
+                format!(
+                    "{}{}",
+                    encoder.summary(),
+                    if *shadow_mode { " [SHADOW]" } else { "" }
+                )
+            }
+        }
     }
 
     /// 每帧喂观测。`screen` 为 None 表示未识别（未知屏）。纯逻辑测试与
     /// "识别在别处完成"的场景用；真机路径走 [Self::on_frame]。
     pub fn on_obs(&self, screen: Option<String>, changed: bool, now_ms: u64) -> FarmTick {
-        self.on_obs_impl(screen, changed, now_ms, None, Vec::new())
+        self.on_obs_impl(screen, changed, now_ms, false, None, Vec::new())
     }
 
     /// 带「感知内容字段」的观测：内容依赖型任务（招募选标签、基建排班等）走这里。
@@ -1277,10 +1344,10 @@ impl FarmEngine {
         now_ms: u64,
         fields: Vec<String>,
     ) -> FarmTick {
-        self.on_obs_impl(screen, changed, now_ms, None, fields)
+        self.on_obs_impl(screen, changed, now_ms, false, None, fields)
     }
 
-    /// 每帧喂完整帧：**识别与定位都在 Rust 内完成**（ADR-0004）。
+    /// 每帧喂完整帧：**识别与定位都在 Rust 内完成**（ADR-0004 / ADR-0005）。
     /// Kotlin 只递字节，不参与任何感知判断——层职责因此更干净，也少一次跨 FFI 往返。
     pub fn on_frame(
         &self,
@@ -1292,19 +1359,75 @@ impl FarmEngine {
     ) -> FarmTick {
         if frame.len() != width as usize * height as usize * 4 {
             // 尺寸不符 = 本帧无感知面（不做任何识别，也不中止决策）
-            return self.on_obs_impl(None, changed, now_ms, None, Vec::new());
+            return self.on_obs_impl(None, changed, now_ms, false, None, Vec::new());
         }
-        // 期望屏优先：FSM 知道上一步要去哪，先判它既省算力也缩小误判面
         {
             // 记录当帧尺寸：[Pos::Rel] 的锚点解算要用（见 Pos 的说明）
             self.inner.lock().unwrap().set_frame_dims(width, height);
         }
-        let expected = self.inner.lock().unwrap().expected_screen().map(|s| s.to_string());
-        let luma = crate::percept::rgba_to_luma(&frame);
-        let f = crate::percept::Frame { luma: &luma, w: width, h: height };
-        let got = self.rules.identify(&self.targets, &f, &std::collections::HashMap::new(), expected.as_deref());
-        let view = crate::percept::PerceptView { frame: f, set: &self.targets };
-        self.on_obs_impl(got.screen, changed, now_ms, Some(view), Vec::new())
+        match &self.perception {
+            PerceptionBackend::Targets { targets, rules } => {
+                let expected = self.inner.lock().unwrap().expected_screen().map(|s| s.to_string());
+                let luma = crate::percept::rgba_to_luma(&frame);
+                let f = crate::percept::Frame { luma: &luma, w: width, h: height };
+                let got = rules.identify(targets, &f, &std::collections::HashMap::new(), expected.as_deref());
+                let view = crate::percept::PerceptView { frame: f, set: targets };
+                self.on_obs_impl(got.screen, changed, now_ms, false, Some(view), Vec::new())
+            }
+            PerceptionBackend::UiModel { encoder, shadow_mode } => {
+                let pred = match encoder.classify_rgba_slice(&frame, width, height) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return self.on_obs_impl(
+                            None,
+                            changed,
+                            now_ms,
+                            false,
+                            None,
+                            vec![format!("ui_err:{e}")],
+                        );
+                    }
+                };
+                if *shadow_mode {
+                    let fsm = self.inner.lock().unwrap();
+                    let tag = if pred.is_danger { " [DANGER_VETO]" } else { "" };
+                    let note = format!(
+                        "shadow: {} (raw={} sim={:.3} 2nd={}@{:.3} dng={:.2} load={:.2} {:.1}ms){tag}",
+                        pred.screen.as_deref().unwrap_or("UNKNOWN"),
+                        pred.raw_state,
+                        pred.similarity,
+                        pred.second_state,
+                        pred.second_similarity,
+                        pred.is_danger_or_pay,
+                        pred.is_loading_trans,
+                        pred.infer_ms,
+                    );
+                    let d = Decision { action: Action::DoNothing, note };
+                    return tick_of(&fsm, d, pred.screen.as_deref());
+                }
+                // 过渡加载态直接等待，不推进未知屏超时计时（利用 Head B 100% F1）
+                if !pred.is_danger && pred.is_loading_trans >= 0.5 {
+                    let fsm = self.inner.lock().unwrap();
+                    let note = format!(
+                        "过渡加载中 ({} sim={:.2} load={:.2} {:.1}ms)",
+                        pred.raw_state, pred.similarity, pred.is_loading_trans, pred.infer_ms
+                    );
+                    return tick_of(&fsm, Decision { action: Action::Wait { ms: 500 }, note }, pred.screen.as_deref());
+                }
+                let mapped = pred
+                    .screen
+                    .as_deref()
+                    .map(|s| crate::ui_encoder::map_encoder_state_to_nav(s).to_string());
+                let mut tick = self.on_obs_impl(mapped, changed, now_ms, pred.is_danger, None, Vec::new());
+                // 面板与日志保留规范状态名 + 置信度，便于实机排错
+                tick.screen = pred.screen;
+                tick.note = format!(
+                    "{} [sim={:.2} dng={:.2} {:.1}ms]",
+                    tick.note, pred.similarity, pred.is_danger_or_pay, pred.infer_ms
+                );
+                tick
+            }
+        }
     }
 
     pub fn phase(&self) -> String {
@@ -1342,13 +1465,15 @@ impl FarmEngine {
         screen: Option<String>,
         changed: bool,
         now_ms: u64,
+        is_danger: bool,
         view: Option<crate::percept::PerceptView>,
         fields: Vec<String>,
     ) -> FarmTick {
         let mut fsm = self.inner.lock().unwrap();
-        let d = fsm.on_obs_view_fields(
+        let d = fsm.on_obs_checked(
             Obs { screen: screen.as_deref(), changed, now_ms },
             now_ms,
+            is_danger,
             view.as_ref(),
             &fields,
         );
@@ -1579,20 +1704,50 @@ mod tests {
         assert_eq!(f.count_estimate(), Some(2));
     }
 
-    /// 未知屏升级路径（2026-09-09 修正：先点弹窗取消位，再中央，最后返回键）。
+    /// 未知屏安全升级路径：严禁盲点固定坐标，仅试探返回键后停机。
     #[test]
     fn unknown_screen_escalates_then_failsafe() {
         let mut f = FarmFSM::new(&FARM_1_7, FarmConfig::default(), 0);
         let mut now = 0u64;
         now += 3_000;
-        f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now); // 未知 3s → 观察
+        let d0 = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now); // 未知 3s → 观察
+        assert!(matches!(d0.action, Action::Wait { .. }));
         now += 9_000;
         let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
-        assert_eq!(d.action, tap_px(882, 862));
-        now += 40_000;
+        assert_eq!(d.action, Action::Back, "未知屏不得盲点坐标，只能试探返回键");
+        now += 20_000;
         let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
         assert_eq!(d.action, Action::PauseCapture);
         assert_eq!(f.phase, Phase::FailSafe);
+    }
+
+    /// 高危/付费界面在任何阶段都必须无条件立即熔断停机（宁停不乱点）。
+    #[test]
+    fn danger_screen_immediately_failsafes_across_phases() {
+        let mut f = FarmFSM::new(&FARM_1_7, FarmConfig { allow_refill: true, ..Default::default() }, 0);
+        let d = f.on_obs_checked(
+            Obs { screen: Some("danger_mall_packs"), changed: true, now_ms: 1_000 },
+            1_000,
+            false,
+            None,
+            &[],
+        );
+        assert_eq!(d.action, Action::PauseCapture);
+        assert_eq!(f.phase, Phase::FailSafe);
+        assert_eq!(f.stop_reason, Some(StopReason::DangerScreen));
+
+        // 即使 Head A 未命高危屏名，只要 Head B is_danger=true 也必须立刻熔断
+        let mut f2 = FarmFSM::new(&FARM_1_7, FarmConfig::default(), 0);
+        let d2 = f2.on_obs_checked(
+            Obs { screen: Some("home"), changed: true, now_ms: 1_000 },
+            1_000,
+            true,
+            None,
+            &[],
+        );
+        assert_eq!(d2.action, Action::PauseCapture);
+        assert_eq!(f2.phase, Phase::FailSafe);
+        assert_eq!(f2.stop_reason, Some(StopReason::DangerScreen));
     }
 
     /// 主题曲与「回到 EP01」翻页机制（2026-09-13 重设计，取代旧的「归位 + 点 EP01 卡」）。
@@ -2283,11 +2438,7 @@ mod frame_rate_tests {
 mod popup_strategy_tests {
     use super::*;
 
-    /// 未知屏降级阶梯：取消位 → 中央 → 返回键，**每档只发一次**。
-    ///
-    /// 真机踩坑（2026-09-11）：原先按 `((elapsed-8s)/8s) % 3` 每帧重算档位，
-    /// 同一档位窗口内每帧都返回同一个动作 → 8 秒打了 30+ 次点击，且返回键把
-    /// 游戏正在加载的转场打断，整条导航就此卡死。故这里把「不重复」钉成断言。
+    /// 未知屏安全降级阶梯：仅在 8s 与 16s 各试探一次返回键（零盲点坐标），超 24s 停机。
     #[test]
     fn unknown_screen_escalation_fires_each_rung_once() {
         let mut f = FarmFSM::new(&FARM_1_7, FarmConfig::default(), 0);
@@ -2302,30 +2453,23 @@ mod popup_strategy_tests {
         // 8s 内只观察
         assert!(matches!(step(&mut f, &mut now, 5_000), Action::Wait { .. }));
 
-        // 8-12s：第 1 档（取消位），只发一次
-        assert_eq!(step(&mut f, &mut now, 4_000), tap_px(882, 862));
+        // 8-16s：第 1 次返回键试探，绝不盲点坐标
+        assert_eq!(step(&mut f, &mut now, 4_000), Action::Back);
         assert!(
             matches!(step(&mut f, &mut now, 1_000), Action::Wait { .. }),
-            "同一档位不得重发动作（连点器回归）"
+            "同一档位不得重发动作"
         );
 
-        // 12-16s：第 2 档（屏幕中央）
-        assert_eq!(step(&mut f, &mut now, 3_000), tap_px(1328, 610));
-        assert!(matches!(step(&mut f, &mut now, 1_000), Action::Wait { .. }));
+        // 16-24s：第 2 次返回键试探
+        assert_eq!(step(&mut f, &mut now, 7_000), Action::Back);
+        assert!(matches!(step(&mut f, &mut now, 2_000), Action::Wait { .. }));
 
-        // 16s 起：第 3 档（返回键）
-        assert_eq!(step(&mut f, &mut now, 3_000), Action::Back);
-        // 三档用尽 → 静默等待人工介入，不再自我升级为连点
-        let d = step(&mut f, &mut now, 6_000);
-        assert!(matches!(d, Action::Wait { .. }), "阶梯用尽后应静默等待: {d:?}");
-
-        // 超 45s 仍未恢复：FAIL_SAFE
-        assert_eq!(step(&mut f, &mut now, 40_000), Action::PauseCapture);
+        // 超 24s 仍未恢复：FAIL_SAFE
+        assert_eq!(step(&mut f, &mut now, 10_000), Action::PauseCapture);
         assert_eq!(f.phase, Phase::FailSafe);
     }
 
-    /// 未知屏事件内一旦重新识别成功，降级档位必须归零（否则下次未知屏
-    /// 会直接跳到「已用尽」而不做任何自愈尝试）。
+    /// 未知屏事件内一旦重新识别成功，降级档位必须归零。
     #[test]
     fn unknown_screen_ladder_resets_after_recovery() {
         let mut f = FarmFSM::new(&FARM_1_7, FarmConfig::default(), 0);
@@ -2335,14 +2479,14 @@ mod popup_strategy_tests {
         now += 9_000;
         assert_eq!(
             f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now).action,
-            tap_px(882, 862)
+            Action::Back
         );
 
         // 恢复识别 → 档位归零
         now += 1_000;
         let _ = f.on_obs(Obs { screen: Some("home"), changed: true, now_ms: now }, now);
 
-        // 再次未知：应重新从观察窗开始，再走到第 1 档
+        // 再次未知：应重新从观察窗开始，再走到第 1 档 Back
         now += 2_000;
         assert!(matches!(
             f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now).action,
@@ -2351,7 +2495,7 @@ mod popup_strategy_tests {
         now += 9_000;
         assert_eq!(
             f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now).action,
-            tap_px(882, 862)
+            Action::Back
         );
     }
 }

@@ -52,7 +52,8 @@
 
         rustToolchain = pkgs.rust-bin.stable.latest.default.override {
           extensions = [ "rust-src" "rust-analyzer" "clippy" "rustfmt" ];
-          targets = [ androidTargetTriple ];
+          # aarch64-linux-android 为真机目标；x86_64-linux-android 仅用于宿主机 Waydroid 本地联调（绕过 libndk JNA 崩溃）
+          targets = [ androidTargetTriple "x86_64-linux-android" ];
         };
       in
       {

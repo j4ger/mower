@@ -17,59 +17,56 @@ import uniffi.mower_core.TargetBlob
  *
  * 实验分支：[routeScript] 非空时决策路由走 Lua 脚本（可热换），null = 静态边表。
  */
-class FarmDriver(
-    /** 任务 id（任务注册表选取；未注册任务构造抛 FarmException → 农场不可用） */
-    task: String,
-    /** 感知目标素材（.tgt 字节 + 来源标签，按优先级排列；识别与定位的唯一依据） */
-    targets: List<TargetBlob>,
-    /** 屏幕规则文本（屏幕 = 目标上的布尔规则） */
-    rules: String,
-    config: FarmConfig,
-    /** 决策路由脚本；null = 静态边表（默认） */
-    routeScript: String?,
+class FarmDriver private constructor(
+    private val engineFactory: () -> FarmEngine?,
     /** 动作执行回调：Tap/Swipe 已换算为屏幕坐标；返回是否成功。 */
     private val dispatch: (Action) -> Unit,
     private val onProgress: (FarmTick) -> Unit,
 ) {
-    private val taskCopy: String = task
-    private val configCopy: FarmConfig = config
-    private val targetsCopy: List<TargetBlob> = targets
-    private val rulesCopy: String = rules
+    /** 兼容旧版模板/规则路径的构造。 */
+    constructor(
+        task: String,
+        targets: List<TargetBlob>,
+        rules: String,
+        config: FarmConfig,
+        routeScript: String?,
+        dispatch: (Action) -> Unit,
+        onProgress: (FarmTick) -> Unit,
+    ) : this(
+        engineFactory = {
+            try {
+                FarmEngine(task, config, System.currentTimeMillis().toULong(), routeScript, targets, rules)
+            } catch (e: uniffi.mower_core.FarmException) {
+                Log.e(TAG, "农场不可用（任务未注册或感知素材缺失）: ${e.message}")
+                null
+            }
+        },
+        dispatch = dispatch,
+        onProgress = onProgress,
+    )
+
     @Volatile
-    private var engine: FarmEngine? = try {
-        FarmEngine(task, config, nowMs(), routeScript, targets, rules)
-    } catch (e: uniffi.mower_core.FarmException) {
-        Log.e(TAG, "农场不可用（任务未注册或感知素材缺失）: ${e.message}")
-        null
-    }
+    private var engine: FarmEngine? = engineFactory()
     private var lastTick: FarmTick? = null
     private var paused = false
 
     init {
         Log.i(
             TAG,
-            "FarmDriver init: ${engine?.assetCounts() ?: "无素材"}, route=${engine?.routeBackend()}"
+            "FarmDriver init: ${engine?.assetCounts() ?: "无素材"}, route=${engine?.routeBackend()}",
         )
     }
 
     val available: Boolean get() = engine != null
 
-    /** 路由后端标识（static / lua），调试面板与日志用。 */
+    /** 路由后端标识（ui_encoder / ui_encoder_shadow / static / lua），调试面板与日志用。 */
     fun routeBackend(): String = engine?.routeBackend() ?: "none"
 
-    /**
-     * 热换路由脚本（实验语义）：重建引擎，阶段/轮数/计数归零，从导航重新开始。
-     * 不重启捕获、不重新授权——这是 Lua 路由的免重编译迭代收益。
-     */
-    fun reload(routeScript: String?) {
-        engine = try {
-            FarmEngine(taskCopy, configCopy, nowMs(), routeScript, targetsCopy, rulesCopy)
-        } catch (e: uniffi.mower_core.FarmException) {
-            Log.e(TAG, "热换失败（任务未注册）: ${e.message}")
-            null
-        }
+    /** 重建引擎（阶段/轮数/计数归零）。 */
+    fun reload() {
+        engine = engineFactory()
         lastTick = null
-        RuntimeBus.log("农场路由热换 → ${engine?.routeBackend()}")
+        RuntimeBus.log("农场引擎重建 → ${engine?.routeBackend()}")
     }
 
     /** 入场 OCR 校准计数（当前版本由调用方提供初值；OCR 接线后自动填入）。 */
@@ -149,5 +146,37 @@ class FarmDriver(
 
     companion object {
         private const val TAG = "Mower"
+
+        /**
+         * 新主线构造（ADR-0005）：直接使用 MowerUIEncoder v1.1 ONNX 作为感知层，
+         * 无需手工 `.tgt` 模板或 Lua 脚本；[shadowMode] 为 true 时仅识别不点屏。
+         */
+        fun fromUiEncoder(
+            task: String,
+            config: FarmConfig,
+            ortLibPath: String,
+            modelDir: String,
+            shadowMode: Boolean,
+            dispatch: (Action) -> Unit,
+            onProgress: (FarmTick) -> Unit,
+        ): FarmDriver = FarmDriver(
+            engineFactory = {
+                try {
+                    FarmEngine.newWithUiEncoder(
+                        task = task,
+                        config = config,
+                        nowMs = System.currentTimeMillis().toULong(),
+                        ortLibPath = ortLibPath,
+                        modelDir = modelDir,
+                        shadowMode = shadowMode,
+                    )
+                } catch (e: uniffi.mower_core.FarmException) {
+                    Log.e(TAG, "UiEncoder 农场初始化失败: ${e.message}")
+                    null
+                }
+            },
+            dispatch = dispatch,
+            onProgress = onProgress,
+        )
     }
 }

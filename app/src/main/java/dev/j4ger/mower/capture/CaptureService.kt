@@ -302,8 +302,17 @@ class CaptureService : Service() {
         @Suppress("DEPRECATION")
         display?.getRealMetrics(metrics)
         val rot = display?.rotation ?: android.view.Surface.ROTATION_0
-        val landscape = rot == android.view.Surface.ROTATION_90 ||
+        // 原生横屏设备（平板 / Waydroid）在 ROTATION_0 时物理宽 > 高；
+        // 结合 physicalWidth/Height 与旋转角计算真实逻辑朝向，同时兼容竖屏手机与横屏平板。
+        val naturalLandscape = if (android.os.Build.VERSION.SDK_INT >= 23) {
+            val mode = display?.mode
+            mode != null && mode.physicalWidth > mode.physicalHeight
+        } else {
+            metrics.widthPixels > metrics.heightPixels && rot == android.view.Surface.ROTATION_0
+        }
+        val rotated90 = rot == android.view.Surface.ROTATION_90 ||
             rot == android.view.Surface.ROTATION_270
+        val landscape = if (naturalLandscape) !rotated90 else rotated90
         val longSide = maxOf(metrics.widthPixels, metrics.heightPixels)
         val shortSide = minOf(metrics.widthPixels, metrics.heightPixels)
         val w = if (landscape) longSide else shortSide
@@ -427,61 +436,108 @@ class CaptureService : Service() {
     }
 
     /**
-     * 构建农场驱动。三份输入（感知目标 / 屏幕规则 / 路由脚本）都走「外部目录优先」，
-     * 于是采集迭代可以在机上 push 文件 + `reload` 完成，不必重装 APK（ADR-0004）。
-     *
-     * 缺素材就不建驱动：没有目标就无法识别，硬跑只会一路未知屏升到 FAIL_SAFE，
-     * 不如当面说清"农场不可用：缺感知素材"。
+     * 构建农场驱动：优先使用 APK 内置（或外部覆盖）的 MowerUIEncoder v1.1 ONNX 模型（ADR-0005），
+     * 开箱即用且不依赖手工 `.tgt` 模板；仅当模型不可用时回退旧版感知目标路径。
      */
     private fun buildFarm(): dev.j4ger.mower.core.FarmDriver? {
+        val config = uniffi.mower_core.FarmConfig(
+            costPerRound = FARM_SANITY_COST,
+            maxRounds = RuntimeBus.state.value.maxRounds.toUInt(),
+            waitTimeoutMs = FARM_BATTLE_TIMEOUT_MS,
+            allowRefill = false,
+            initialCount = RuntimeBus.state.value.sanityInput.toUInt(),
+            stepRetryLimit = 2u,
+            batchSize = RuntimeBus.state.value.batchSize.coerceAtLeast(1).toUInt(),
+        )
+        val onProgress: (uniffi.mower_core.FarmTick) -> Unit = { tick ->
+            RuntimeBus.update {
+                it.copy(
+                    farmPhase = tick.phase,
+                    farmRound = tick.roundsDone.toLong(),
+                    farmSanity = tick.count,
+                    message = tick.note,
+                    lastScreen = tick.screen ?: it.lastScreen,
+                    stopReason = tick.stop?.name,
+                    stopHint = tick.stopHint,
+                )
+            }
+            if (tick.stop != null) dumpFailureContext(tick)
+            if (tick.phase == "failsafe" && RuntimeBus.state.value.border != BorderMode.FAIL_SAFE) {
+                RuntimeBus.update { it.copy(border = BorderMode.FAIL_SAFE) }
+                runCatching { MowerAccessibilityService.instance?.setBorder(BorderMode.FAIL_SAFE) }
+                    .onFailure { Log.w(TAG, "failsafe border failed: ${it.message}") }
+            }
+            applyFrameRate(tick.frameRate)
+            updateNotification()
+        }
+
+        val modelDir = ensureUiModelDir()
+        if (modelDir != null) {
+            // Android 15 / AGP 默认 extractNativeLibs=false，libonnxruntime.so 未解压在 lib/ 目录而是留在 base.apk；
+            // 先通过 System.loadLibrary 挂入进程 linker 命名空间，再传裸 soname 给 Rust ort::init_from 即可复用。
+            runCatching { System.loadLibrary("onnxruntime") }
+                .onFailure { Log.w(TAG, "System.loadLibrary(onnxruntime) failed: ${it.message}") }
+            val ortLib = "libonnxruntime.so"
+            val shadow = RuntimeBus.state.value.uiShadowMode
+            val driver = dev.j4ger.mower.core.FarmDriver.fromUiEncoder(
+                task = TASK_FARM_1_7,
+                config = config,
+                ortLibPath = ortLib,
+                modelDir = modelDir.absolutePath,
+                shadowMode = shadow,
+                dispatch = ::dispatchFarmAction,
+                onProgress = onProgress,
+            )
+            if (driver.available) {
+                Log.i(TAG, "使用 MowerUIEncoder 感知模型: dir=${modelDir.absolutePath} shadow=$shadow")
+                return driver
+            }
+            Log.w(TAG, "MowerUIEncoder 初始化失败，尝试回退旧版目标素材路径")
+        }
+
         val targets = readTargets()
         val rules = readRules()
         if (targets.isEmpty() || rules.isNullOrBlank()) {
-            Log.e(TAG, "感知素材缺失（目标 ${targets.size} 个，规则 ${if (rules.isNullOrBlank()) "无" else "有"}）→ 农场不可用")
-            RuntimeBus.log("农场不可用：缺感知素材（用 percept.py 采目标 + sync 推送）")
+            Log.e(TAG, "感知模型与旧版素材均不可用（目标 ${targets.size} 个）→ 农场不可用")
+            RuntimeBus.log("农场不可用：感知模型初始化失败且无旧版素材")
             return null
         }
         return dev.j4ger.mower.core.FarmDriver(
             task = TASK_FARM_1_7,
             targets = targets,
             rules = rules,
-            config = uniffi.mower_core.FarmConfig(
-                costPerRound = FARM_SANITY_COST,
-                maxRounds = RuntimeBus.state.value.maxRounds.toUInt(),
-                waitTimeoutMs = FARM_BATTLE_TIMEOUT_MS,
-                allowRefill = false,
-                initialCount = RuntimeBus.state.value.sanityInput.toUInt(),
-                stepRetryLimit = 2u,
-                batchSize = RuntimeBus.state.value.batchSize.coerceAtLeast(1).toUInt(),
-            ),
+            config = config,
             routeScript = readRouteScript(),
             dispatch = ::dispatchFarmAction,
-            onProgress = { tick ->
-                RuntimeBus.update {
-                    it.copy(
-                        farmPhase = tick.phase,
-                        farmRound = tick.roundsDone.toLong(),
-                        farmSanity = tick.count,
-                        message = tick.note,
-                        lastScreen = tick.screen ?: it.lastScreen,
-                        stopReason = tick.stop?.name,
-                        stopHint = tick.stopHint,
-                    )
-                }
-                // 停机（含正常收工）时把失败现场落盘：前两次真机联调都靠"复现 + 手工 dump"，
-                // 而失败瞬间过了就回不来。只落一次，由 failDumped 把关。
-                if (tick.stop != null) dumpFailureContext(tick)
-                // FAIL_SAFE 必须落到边框（红·常亮）：面板外唯一的告警通道
-                if (tick.phase == "failsafe" && RuntimeBus.state.value.border != BorderMode.FAIL_SAFE) {
-                    RuntimeBus.update { it.copy(border = BorderMode.FAIL_SAFE) }
-                    runCatching { MowerAccessibilityService.instance?.setBorder(BorderMode.FAIL_SAFE) }
-                        .onFailure { Log.w(TAG, "failsafe border failed: ${it.message}") }
-                }
-                // 阶段转移即下发帧率档位（plan §7.4：转移即下发帧率模式）
-                applyFrameRate(tick.frameRate)
-                updateNotification()
-            },
+            onProgress = onProgress,
         )
+    }
+
+    /** 将 APK `assets/models/ui_encoder/` 解压缓存到私有目录，供 Rust `ort` 直接按文件路径 mmap/加载。 */
+    private fun ensureUiModelDir(): java.io.File? {
+        val required = listOf("model_meta.json", "prototypes.bin", "mower_ui_encoder_fp32.onnx")
+        // 允许外部目录热替换（adb push 到 files/models/ui_encoder/）
+        val extDir = getExternalFilesDir(null)?.resolve("models/ui_encoder")
+        if (extDir != null && required.all { extDir.resolve(it).isFile }) {
+            return extDir
+        }
+        val dstDir = java.io.File(filesDir, "models/ui_encoder")
+        return runCatching {
+            dstDir.mkdirs()
+            for (name in required) {
+                val assetPath = "models/ui_encoder/$name"
+                val dst = java.io.File(dstDir, name)
+                val assetSize = runCatching { assets.openFd(assetPath).use { it.length } }.getOrDefault(-1L)
+                if (!dst.isFile || dst.length() == 0L || (assetSize > 0L && dst.length() != assetSize)) {
+                    assets.open(assetPath).use { input ->
+                        java.io.FileOutputStream(dst).use { output -> input.copyTo(output) }
+                    }
+                }
+            }
+            dstDir
+        }.onFailure {
+            Log.e(TAG, "解压 UI 模型资源失败: ${it.message}")
+        }.getOrNull()
     }
 
     private fun processImage(image: android.media.Image) {

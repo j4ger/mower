@@ -13,6 +13,7 @@ pub mod lua_router;
 pub mod percept;
 pub mod recruit;
 pub mod recruit_data;
+pub mod ui_encoder;
 
 /// 感知/决策核心输出的动作。计划 §2「动作输出」契约。
 ///

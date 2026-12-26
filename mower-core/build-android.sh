@@ -14,5 +14,8 @@ cargo run --bin uniffi-bindgen -- generate \
   --out-dir ../app/src/main/java
 
 cargo ndk -t arm64-v8a -o ../app/src/main/jniLibs build --release
+if [[ "${MOWER_BUILD_X86_64:-0}" == "1" ]]; then
+  cargo ndk -t x86_64 -o ../app/src/main/jniLibs build --release
+fi
 
 echo "[build-android] 完成：jniLibs 与 Kotlin 绑定已就位，可在 app/ 下执行 ./gradlew assembleDebug"
