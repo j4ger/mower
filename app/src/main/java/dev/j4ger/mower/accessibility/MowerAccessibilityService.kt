@@ -13,6 +13,8 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.view.animation.AccelerateDecelerateInterpolator
+import android.widget.FrameLayout
 import dev.j4ger.mower.BorderMode
 import dev.j4ger.mower.MainActivity
 import dev.j4ger.mower.RuntimeBus
@@ -31,7 +33,8 @@ class MowerAccessibilityService : AccessibilityService() {
     private val injectHandler = Handler(injectThread.looper)
 
     private var borderView: View? = null
-    private var handleView: View? = null
+    private var handleView: FrameLayout? = null
+    private var handlePillView: View? = null
     private var breathAnimator: ValueAnimator? = null
 
     private val dp get() = resources.displayMetrics.density
@@ -153,23 +156,38 @@ class MowerAccessibilityService : AccessibilityService() {
         runCatching { wm.addView(borderView, borderParams) }
             .onFailure { Log.e(TAG, "border overlay failed: ${it.message}") }
 
-        // 把手：底边中央 48×24dp，边框唯一可交互元素
-        handleView = View(this).apply {
+        // 把手：底边中央精致磨砂胶囊把手，边框唯一可交互元素
+        val pill = View(this).apply {
             background = GradientDrawable().apply {
-                setColor(Color.argb(140, 255, 255, 255))
+                setColor(BORDER_GREEN)
+                cornerRadius = 99f * dp
+            }
+        }
+        handlePillView = pill
+        handleView = FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.argb(212, 20, 26, 22))
                 cornerRadii = floatArrayOf(
-                    12f * dp, 12f * dp, 12f * dp, 12f * dp,
+                    13f * dp, 13f * dp, 13f * dp, 13f * dp,
                     0f, 0f, 0f, 0f,
                 )
-                setStroke((1.5f * dp).toInt(), Color.argb(180, 120, 120, 120))
+                setStroke((1f * dp).toInt().coerceAtLeast(1), Color.argb(72, 255, 255, 255))
             }
+            addView(
+                pill,
+                FrameLayout.LayoutParams(
+                    (24 * dp).toInt(),
+                    (3.5f * dp).toInt().coerceAtLeast(2),
+                    Gravity.CENTER,
+                ),
+            )
             visibility = View.GONE
             setOnClickListener { onHandleTapped() }
             contentDescription = "除草机把手：展开面板或继续工作"
         }
         val handleParams = WindowManager.LayoutParams(
-            (48 * dp).toInt(),
-            (24 * dp).toInt(),
+            (56 * dp).toInt(),
+            (22 * dp).toInt(),
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                 or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
@@ -189,6 +207,7 @@ class MowerAccessibilityService : AccessibilityService() {
         handleView?.let { runCatching { wm.removeView(it) } }
         borderView = null
         handleView = null
+        handlePillView = null
     }
 
     fun setBorder(mode: BorderMode) {
@@ -225,17 +244,23 @@ class MowerAccessibilityService : AccessibilityService() {
     private fun showBorder(border: View, color: Int) {
         runCatching {
             border.background = GradientDrawable().apply {
-                setStroke((5 * dp).toInt(), color)
+                setStroke((3.5f * dp).toInt().coerceAtLeast(2), color)
+                cornerRadius = 18f * dp
                 setColor(Color.TRANSPARENT)
             }
             border.visibility = View.VISIBLE
+            handlePillView?.background = GradientDrawable().apply {
+                setColor(color)
+                cornerRadius = 99f * dp
+            }
         }.onFailure { Log.e(TAG, "showBorder failed: ${it.message}") }
         handleView?.visibility = View.VISIBLE
     }
 
     private fun startBreathing() {
-        breathAnimator = ValueAnimator.ofFloat(0.3f, 1f).apply {
-            duration = 1600L
+        breathAnimator = ValueAnimator.ofFloat(0.28f, 0.88f).apply {
+            duration = 1800L
+            interpolator = AccelerateDecelerateInterpolator()
             repeatMode = ValueAnimator.REVERSE
             repeatCount = ValueAnimator.INFINITE
             addUpdateListener { borderView?.alpha = it.animatedValue as Float }
@@ -263,9 +288,9 @@ class MowerAccessibilityService : AccessibilityService() {
     companion object {
         private const val TAG = "Mower"
         private const val TAP_DURATION_MS = 60L
-        private val BORDER_GREEN = Color.argb(255, 34, 197, 94)
-        private val BORDER_AMBER = Color.argb(255, 245, 158, 11)
-        private val BORDER_RED = Color.argb(255, 239, 68, 68)
+        private val BORDER_GREEN = Color.argb(255, 52, 211, 139)
+        private val BORDER_AMBER = Color.argb(255, 245, 176, 65)
+        private val BORDER_RED = Color.argb(255, 248, 113, 113)
 
         @Volatile
         var instance: MowerAccessibilityService? = null
