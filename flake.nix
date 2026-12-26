@@ -57,7 +57,7 @@
         };
       in
       {
-        # Rust 核心：mower-core 本地开发/单测 + cargo-ndk 交叉构建 + adb
+        # Rust 核心：core/ 本地开发/单测 + cargo-ndk 交叉构建 + adb
         default = pkgs.mkShell {
             name = "mower-core-dev";
             packages = [
@@ -70,11 +70,11 @@
               export ANDROID_HOME=${androidHome}
               export ANDROID_NDK_HOME=${androidNdkHome}
               export PATH="$ANDROID_HOME/platform-tools:$PATH"
-              echo "[mower] dev shell: rust $(rustc --version) / cargo-ndk $(cargo ndk --version 2>/dev/null | cut -d' ' -f1) / SDK ${androidSdkVersion} + NDK ${androidNdkVersion}"
+              echo "[mower] core shell: rust $(rustc --version) / cargo-ndk $(cargo ndk --version 2>/dev/null | cut -d' ' -f1) / SDK ${androidSdkVersion} + NDK ${androidNdkVersion}"
             '';
           };
 
-          # Android 壳：JDK17 + SDK + adb，构建走 ./gradlew 原生流程
+          # Android 壳：JDK17 + SDK + adb，构建在 android/ 下走 ./gradlew 原生流程
           android = pkgs.mkShell {
             name = "mower-android";
             packages = [
@@ -89,7 +89,7 @@
             '';
           };
 
-          # 训练：Python + uv + ffmpeg；PyTorch/CUDA 走 uv venv，不进 Nix。
+          # 训练：Python + uv + ffmpeg；PyTorch/CUDA 走 ml/training/.venv，不进 Nix。
           # NixOS 上需 LD_LIBRARY_PATH 让 pip 装的二进制（CUDA/OpenCV 等）找到系统共享库。
           training = pkgs.mkShell {
             name = "mower-training";
@@ -104,7 +104,7 @@
                 stdenv.cc.cc zlib libxcb libx11 libxau libxdmcp
                 libGL glib
               ])}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-              echo "[mower] training shell: python ${pkgs.python312.version} / uv $(uv --version | awk '{print $2}')（PyTorch 请在 training/ 内 uv venv 安装）"
+              echo "[mower] training shell: python ${pkgs.python312.version} / uv $(uv --version | awk '{print $2}')（PyTorch 在 ml/training/ 内 uv venv 安装）"
             '';
         };
 

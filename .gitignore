@@ -1,4 +1,4 @@
-# 本地设计文档（不入库，唯一权威规划源）
+# 本地总体规划（不入库）
 /plan.md
 
 # nix
@@ -6,37 +6,37 @@
 /result-*
 /.direnv
 
-# rust
-/target/
+# rust（独立 core/ 包的唯一编译目录）
+/core/target/
 **/target/
 
-# uniffi 生成的 Kotlin 绑定（由 mower-core/build-android.sh 生成，勿手改）
-app/src/main/java/uniffi/
+# uniffi 生成的 Kotlin 绑定与交叉编译动态库（由 scripts/build-core.sh 生成，勿手改、勿入库）
+android/app/src/main/java/uniffi/
+android/app/src/main/jniLibs/
 
 # android / gradle
-.gradle/
-build/
-app/build/
-app/src/main/jniLibs/
-local.properties
-.cxx/
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+android/.cxx/
 captures/
 
-# python / training / collector
+# python / ml
 .venv/
 __pycache__/
 *.pyc
-runs/
+.pytest_cache/
+
+# 离线采集数据集、原始解包数据与训练输出（大文件或外部数据源，不入库）
+ml/data/
+ml/runs/
 
 # ide
 .idea/
 *.iml
 .DS_Store
-
-# 采集数据集与原始游戏解包数据（大文件或外部数据源，不入库）
-training/data/
-training/gamedata/
-weights/
 
 # 真机转储帧与排查截图（不入库）
 frame_*.png

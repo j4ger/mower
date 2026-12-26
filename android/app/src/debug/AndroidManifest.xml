@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application>
+        <!-- 仅 Debug 构建开放宿主机 CLI（scripts/mowerctl.sh）广播控制入口 -->
+        <receiver
+            android:name=".input.ControlReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="dev.j4ger.mower.CTRL" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

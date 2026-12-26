@@ -1,6 +1,0 @@
-[project]
-name = "mower-training"
-version = "0.1.0"
-description = "除草机训练管线（YOLO/OCR）——PyTorch/CUDA 走 uv venv，不进 Nix（flake 锁定的交付物是 onnx/模板/指纹库）"
-requires-python = ">=3.12"
-dependencies = []

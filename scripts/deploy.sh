@@ -3,10 +3,11 @@
 #
 # 用法: scripts/deploy.sh [serial]
 # 前置: 已进入 android devShell（或本机 PATH 已有 JDK17 + ANDROID_HOME + adb），
-#       且已跑过 mower-core/build-android.sh 生成 jniLibs 与 UniFFI 绑定。
-# 流程: ./gradlew assembleDebug → adb install → 拉起 App → 恢复无障碍声明
+#       且已跑过 scripts/build-core.sh 生成 jniLibs 与 UniFFI 绑定。
+# 流程: (cd android && ./gradlew assembleDebug) → adb install → 拉起 App → 恢复无障碍声明
 set -euo pipefail
-cd "$(dirname "$0")/.."
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
 
 ADB_BIN="${ADB_BIN:-$(command -v adb || true)}"
 [ -n "$ADB_BIN" ] || ADB_BIN="${ANDROID_HOME:-}/platform-tools/adb"
@@ -19,11 +20,11 @@ fi
 [ -n "$DEV" ] || { echo "无在线设备（adb devices 为空），可传参或设置 DEV=serial" >&2; exit 1; }
 
 SELF="dev.j4ger.mower/dev.j4ger.mower.accessibility.MowerAccessibilityService"
-APK="app/build/outputs/apk/debug/app-debug.apk"
+APK="$ROOT/android/app/build/outputs/apk/debug/app-debug.apk"
 
 echo "[1/4] 构建 APK (dev=$DEV)"
 build_log=$(mktemp)
-if ! ./gradlew assembleDebug --console=plain >"$build_log" 2>&1; then
+if ! (cd "$ROOT/android" && ./gradlew assembleDebug --console=plain) >"$build_log" 2>&1; then
   grep -E "^e: |error:|FAILURE" "$build_log" | head -20
   echo "构建失败（完整日志见 $build_log）" >&2
   exit 1
@@ -33,12 +34,12 @@ rm -f "$build_log"
 [ -f "$APK" ] || { echo "构建产物缺失：$APK" >&2; exit 1; }
 
 # 防「构建失败但仍装了旧包」：APK 必须比所有源码/资产新（排除生成物目录）。
-newest_src=$(find app/src mower-core/src -type f -newer "$APK" \
-  -not -path 'app/src/main/java/uniffi/*' \
-  -not -path 'app/src/main/jniLibs/*' \
+newest_src=$(find android/app/src core/src -type f -newer "$APK" \
+  -not -path 'android/app/src/main/java/uniffi/*' \
+  -not -path 'android/app/src/main/jniLibs/*' \
   -print -quit 2>/dev/null || true)
 [ -z "$newest_src" ] || {
-  echo "APK 早于源文件（$newest_src），请确认已重跑 build-android.sh 与 gradlew" >&2
+  echo "APK 早于源文件（$newest_src），请确认已重跑 scripts/build-core.sh 与 gradlew" >&2
   exit 1
 }
 

@@ -1,6 +1,6 @@
-# plan §9.2：CI 与本地一字不差——同一 devshell 跑 Rust 单测。
-# Android 构建（assembleDebug）需要完整 SDK 下载，加入前先配 cachix 缓存；
-# 运行时行为验收落在真机/Waydroid 联调清单，不进 CI。
+# CI 与本地一字不差：通过同一 devShell 跑 Rust 核心离线单测。
+# Android 构建（assembleDebug）需完整 SDK，接入前先配 cachix；
+# 实机/Waydroid 交互行为验收按 docs/dev-guide.md 执行。
 name: ci
 on:
   push:
@@ -13,5 +13,5 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: DeterminateSystems/nix-installer-action@v16
-      - name: Rust 核心单测（v2 编排引擎 / 国服公招池 / 5 项日常任务 / 安全门控）
-        run: nix develop -c cargo test -p mower-core
+      - name: Rust 核心单测（感知 / 编排 / 安全门控 / 公招求解 / 5 项日常任务）
+        run: nix develop -c cargo test --manifest-path core/Cargo.toml
