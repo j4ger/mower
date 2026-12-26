@@ -1,17 +1,17 @@
-//! 除草机（Mower）Rust 核心。
+//! 除草机（Mower）Rust 核心（v2）。
 //!
-//! M1 阶段空核：只承载帧回环验证所需的最小感知/决策接口——
-//! T0 帧差分（静止检测）+ 可选的静止心跳点击策略（默认关闭）。
-//! 感知阶梯（T1/T1.5/T2/T3）、状态机、降级链在 M2+ 逐步落地。
+//! 分层架构（ADR-0005 / ADR-0006）：
+//! - 感知层：`ui_encoder`（MowerUIEncoder v1.1 离线双头模型）+ `ocr`（PP-OCRv4_mobile 离线 OCR）；
+//! - 引擎基础设施：`core`（帧差分静止检测、时序滞回、异步 OCR 工人、安全门控、ScreenGraph 与 PipelineEngine）；
+//! - 强类型日常任务：`tasks`（签到/邮件/任务、公开招募、刷理智、寻字选关、信用商店）与 `recruit` 求解器；
+//! - 跨 FFI 门面：`core::engine::MowerEngine`（日常流水线）+ `Mower`（M1 最小帧回环验证壳）。
 
 uniffi::setup_scaffolding!("mower_core");
 
 use std::sync::Mutex;
 
 pub mod core;
-pub mod farm;
 pub mod ocr;
-pub mod percept;
 pub mod recruit;
 pub mod recruit_data;
 pub mod tasks;
@@ -205,20 +205,20 @@ mod tests {
 
     #[test]
     fn rejects_size_mismatch() {
-        let mut m = Mower::new();
+        let m = Mower::new();
         let err = m.process_frame(vec![0; 10], 2, 2).unwrap_err();
         assert!(matches!(err, FrameError::SizeMismatch { expected: 16, got: 10 }));
     }
 
     #[test]
     fn rejects_zero_dimension() {
-        let mut m = Mower::new();
+        let m = Mower::new();
         assert!(matches!(m.process_frame(vec![], 0, 0), Err(FrameError::ZeroDimension)));
     }
 
     #[test]
     fn still_frames_accumulate_and_reset() {
-        let mut m = Mower::new();
+        let m = Mower::new();
         let f = solid_frame(4, 4, [10, 20, 30, 255]);
 
         let d1 = m.process_frame(f.clone(), 4, 4).unwrap();
@@ -239,7 +239,7 @@ mod tests {
 
     #[test]
     fn size_change_resets_baseline() {
-        let mut m = Mower::new();
+        let m = Mower::new();
         m.process_frame(solid_frame(4, 4, [10, 20, 30, 255]), 4, 4).unwrap();
         let d = m.process_frame(solid_frame(2, 2, [10, 20, 30, 255]), 2, 2).unwrap();
         assert!(d.stats.changed_ratio > 0.5);
@@ -248,7 +248,7 @@ mod tests {
 
     #[test]
     fn heartbeat_disabled_by_default() {
-        let mut m = Mower::new();
+        let m = Mower::new();
         let f = solid_frame(4, 4, [10, 20, 30, 255]);
         for _ in 0..HEARTBEAT_TAP_AFTER + 2 {
             let d = m.process_frame(f.clone(), 4, 4).unwrap();
@@ -258,7 +258,7 @@ mod tests {
 
     #[test]
     fn heartbeat_taps_center_then_resets() {
-        let mut m = Mower::new();
+        let m = Mower::new();
         m.enable_heartbeat_tap();
         let f = solid_frame(8, 6, [10, 20, 30, 255]);
         for i in 0..HEARTBEAT_TAP_AFTER {

@@ -11,4 +11,5 @@ pub mod pipeline;
 pub mod safety;
 pub mod smoother;
 pub mod task;
+pub mod types;
 pub mod world;

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::ocr_worker::OcrJobKind;
 use crate::core::world::{AccountLedger, WorldState};
-use crate::farm::{FrameRateMode, StopReason};
+use crate::core::types::{FrameRateMode, StopReason};
 use crate::Action;
 
 /// 日常任务向异步 OCR 工人发出的读字请求。

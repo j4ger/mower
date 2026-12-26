@@ -10,7 +10,7 @@
 use std::collections::{HashSet, VecDeque};
 
 use crate::core::world::UiFlags;
-use crate::farm::{Pos, NAV_BASE_H, NAV_BASE_W};
+use crate::core::types::{Pos, NAV_BASE_H, NAV_BASE_W};
 use crate::Action;
 
 /// 允许通过系统返回键退回父页所需的 Head B `has_back_bar` 最低置信度。

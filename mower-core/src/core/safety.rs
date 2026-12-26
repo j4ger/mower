@@ -9,7 +9,7 @@
 //!   并强制 `Action::Back` 全局冷却与受限屏禁发，把“宁停不乱点”做成结构性保证。
 
 use crate::core::world::WorldState;
-use crate::farm::StopReason;
+use crate::core::types::StopReason;
 use crate::Action;
 
 /// 过渡加载态（Head B `loading_trans >= 0.5`）最长容忍时长（45s），超时触发独立 `LoadingTimeout`。

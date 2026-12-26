@@ -14,7 +14,7 @@ use crate::core::task::{
     DailyTask, Expect, OcrRequest, TaskOutcome, TaskReport, TaskStatus, TaskStep,
 };
 use crate::core::world::{AccountLedger, AttentionItem, WorldState};
-use crate::farm::{FrameRateMode, StopReason};
+use crate::core::types::{FrameRateMode, StopReason};
 use crate::Action;
 
 /// 导航期间同一条边连续发出后仍无进展的最大容忍次数，达到即升级 `StopReason::StepStuck`。

@@ -18,7 +18,7 @@ use crate::core::safety::{ActionGuard, SafetyPreGate};
 use crate::core::smoother::TemporalSmoother;
 use crate::core::task::{DailyPlan, TaskReport};
 use crate::core::world::{AccountLedger, AttentionItem, UiFlags, WorldState};
-use crate::farm::{FrameRateMode, StopReason};
+use crate::core::types::{FrameRateMode, StopReason};
 use crate::ocr::OcrEngine;
 use crate::tasks::build_tasks;
 use crate::ui_encoder::UiEncoder;

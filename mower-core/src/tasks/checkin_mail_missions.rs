@@ -7,7 +7,7 @@
 
 use crate::core::task::{DailyTask, Expect, TaskOutcome, TaskStep};
 use crate::core::world::{AccountLedger, WorldState};
-use crate::farm::{FrameRateMode, Pos, NAV_BASE_H, NAV_BASE_W};
+use crate::core::types::{FrameRateMode, Pos, NAV_BASE_H, NAV_BASE_W};
 use crate::Action;
 
 const NAV_TIMEOUT_MS: u64 = 20_000;

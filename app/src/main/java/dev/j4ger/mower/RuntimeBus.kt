@@ -58,7 +58,7 @@ data class RuntimeState(
     val targetStage: String = "",
     /** 入场理智初值（手动填；stage_detail 稳定帧自动由 PP-OCRv4 校准）。 */
     val sanityInput: Int = 30,
-    /** 最大轮数（FarmConfig.maxRounds，UI / CLI rounds 可调）。 */
+    /** 最大轮数（UI / CLI rounds 可调，用于日常计划的刷理智任务）。 */
     val maxRounds: Int = 10,
     val farmPhase: String = "",
     val farmRound: Long = 0,

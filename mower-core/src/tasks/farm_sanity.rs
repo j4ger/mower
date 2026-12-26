@@ -10,7 +10,7 @@
 
 use crate::core::task::{DailyTask, Expect, OcrRequest, TaskOutcome, TaskStep};
 use crate::core::world::{AccountLedger, AttentionItem, AttentionLevel, WorldState};
-use crate::farm::{
+use crate::core::types::{
     stage_detail_cost_roi, stage_detail_sanity_roi, FrameRateMode, Pos, StopReason, NAV_BASE_H,
     NAV_BASE_W,
 };

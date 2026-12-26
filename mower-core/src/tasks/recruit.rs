@@ -8,7 +8,7 @@
 
 use crate::core::task::{DailyTask, Expect, OcrRequest, TaskOutcome, TaskStep};
 use crate::core::world::{AccountLedger, AttentionItem, AttentionLevel, WorldState};
-use crate::farm::{FrameRateMode, Pos, NAV_BASE_H, NAV_BASE_W};
+use crate::core::types::{FrameRateMode, Pos, NAV_BASE_H, NAV_BASE_W};
 use crate::ocr::OcrBox;
 use crate::recruit::{decide_recruit, normalize_tag, RecruitDecision, RecruitDuration};
 use crate::Action;
