@@ -8,8 +8,8 @@ uniffi::setup_scaffolding!("mower_core");
 
 use std::sync::Mutex;
 
+pub mod core;
 pub mod farm;
-pub mod lua_router;
 pub mod ocr;
 pub mod percept;
 pub mod recruit;

@@ -23,19 +23,18 @@ class FarmDriver private constructor(
     private val dispatch: (Action) -> Unit,
     private val onProgress: (FarmTick) -> Unit,
 ) {
-    /** 兼容旧版模板/规则路径的构造。 */
+    /** 兼容旧版模板/规则路径的构造（保留供离线/回退路径使用）。 */
     constructor(
         task: String,
         targets: List<TargetBlob>,
         rules: String,
         config: FarmConfig,
-        routeScript: String?,
         dispatch: (Action) -> Unit,
         onProgress: (FarmTick) -> Unit,
     ) : this(
         engineFactory = {
             try {
-                FarmEngine(task, config, System.currentTimeMillis().toULong(), routeScript, targets, rules)
+                FarmEngine(task, config, System.currentTimeMillis().toULong(), targets, rules)
             } catch (e: uniffi.mower_core.FarmException) {
                 Log.e(TAG, "农场不可用（任务未注册或感知素材缺失）: ${e.message}")
                 null
@@ -48,6 +47,7 @@ class FarmDriver private constructor(
     @Volatile
     private var engine: FarmEngine? = engineFactory()
     private var lastTick: FarmTick? = null
+    @Volatile
     private var paused = false
 
     init {
@@ -88,6 +88,15 @@ class FarmDriver private constructor(
 
     fun phase(): String = engine?.phase() ?: "none"
 
+    /** 是否已进入终态（failsafe/done）：看门狗重连时绝不可把已停机的引擎拉回运行。 */
+    fun isTerminal(): Boolean = phase() in setOf("failsafe", "done")
+
+    fun close() {
+        paused = true
+        runCatching { engine?.close() }
+        engine = null
+    }
+
     fun roundsDone(): UInt = engine?.roundsDone() ?: 0u
 
     fun sanity(): Long = engine?.countEstimate() ?: -1L
@@ -119,6 +128,11 @@ class FarmDriver private constructor(
             RuntimeBus.log("[${tick.phase}] ${tick.note} → ${describe(tick.action)}")
         }
         onProgress(tick)
+        // P0 安全防线：任何高危/熔断信号必须立即取消无障碍队列中的在途延迟手势，
+        // 防止上一帧排队点击在 80-300ms 后落入刚弹出的高危/付费确认框。
+        if (tick.cancelPending || tick.action == Action.PauseCapture || tick.phase == "failsafe") {
+            dev.j4ger.mower.accessibility.MowerAccessibilityService.instance?.cancelPendingGestures()
+        }
         when (tick.action) {
             is Action.Tap, is Action.Swipe, Action.Back -> dispatch(tick.action)
             is Action.Wait -> { /* 等待由帧节流天然实现，无需阻塞 */ }

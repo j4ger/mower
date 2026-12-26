@@ -77,10 +77,26 @@ struct ModelMetaJson {
     states: Vec<String>,
 }
 
+fn default_domain_shift_min_sim() -> f32 {
+    0.63
+}
+fn default_domain_shift_min_margin() -> f32 {
+    0.18
+}
+fn default_domain_shift_max_danger_prob() -> f32 {
+    0.25
+}
+
 #[derive(Deserialize)]
 struct ThresholdsJson {
     min_sim_accept: f32,
     danger_prob_veto: f32,
+    #[serde(default = "default_domain_shift_min_sim")]
+    domain_shift_min_sim: f32,
+    #[serde(default = "default_domain_shift_min_margin")]
+    domain_shift_min_margin: f32,
+    #[serde(default = "default_domain_shift_max_danger_prob")]
+    domain_shift_max_danger_prob: f32,
 }
 
 #[derive(Deserialize)]
@@ -105,6 +121,9 @@ pub struct PrototypeBank {
     pub proto_vecs: Vec<f32>,
     pub min_sim_accept: f32,
     pub danger_prob_veto: f32,
+    pub domain_shift_min_sim: f32,
+    pub domain_shift_min_margin: f32,
+    pub domain_shift_max_danger_prob: f32,
 }
 
 impl PrototypeBank {
@@ -171,6 +190,9 @@ impl PrototypeBank {
                 proto_vecs,
                 min_sim_accept: meta.thresholds.min_sim_accept,
                 danger_prob_veto: meta.thresholds.danger_prob_veto,
+                domain_shift_min_sim: meta.thresholds.domain_shift_min_sim,
+                domain_shift_min_margin: meta.thresholds.domain_shift_min_margin,
+                domain_shift_max_danger_prob: meta.thresholds.domain_shift_max_danger_prob,
             },
             onnx_filename,
         ))
@@ -339,17 +361,13 @@ pub fn map_encoder_state_to_nav(state: &str) -> &str {
     }
 }
 
-/// 域偏移高间隔放行门槛：新进度账号/未见主题/4:3 等场景下绝对余弦可能从 ~0.90 降至 ~0.65，
-/// 但 Top-1 与 Top-2 间隔（margin）仍远高于混淆边界（验证集误判最大 margin=0.014，
-/// 实时未知弹窗/过渡帧 margin<=0.13）；同时要求高危概率 < 0.25，严守“宁停不乱点”。
-const DOMAIN_SHIFT_MIN_SIM: f32 = 0.63;
-const DOMAIN_SHIFT_MIN_MARGIN: f32 = 0.18;
-const DOMAIN_SHIFT_MAX_DANGER_PROB: f32 = 0.25;
-
-pub(crate) fn should_accept_prediction(
+pub(crate) fn should_accept_prediction_with_thresholds(
     similarity: f32,
     second_similarity: f32,
     min_sim_accept: f32,
+    domain_shift_min_sim: f32,
+    domain_shift_min_margin: f32,
+    domain_shift_max_danger_prob: f32,
     is_danger: bool,
     is_danger_or_pay: f32,
 ) -> bool {
@@ -357,9 +375,29 @@ pub(crate) fn should_accept_prediction(
         return true;
     }
     let margin = similarity - second_similarity;
-    similarity >= DOMAIN_SHIFT_MIN_SIM
-        && margin >= DOMAIN_SHIFT_MIN_MARGIN
-        && is_danger_or_pay < DOMAIN_SHIFT_MAX_DANGER_PROB
+    similarity >= domain_shift_min_sim
+        && margin >= domain_shift_min_margin
+        && is_danger_or_pay < domain_shift_max_danger_prob
+}
+
+#[cfg(test)]
+pub(crate) fn should_accept_prediction(
+    similarity: f32,
+    second_similarity: f32,
+    min_sim_accept: f32,
+    is_danger: bool,
+    is_danger_or_pay: f32,
+) -> bool {
+    should_accept_prediction_with_thresholds(
+        similarity,
+        second_similarity,
+        min_sim_accept,
+        default_domain_shift_min_sim(),
+        default_domain_shift_min_margin(),
+        default_domain_shift_max_danger_prob(),
+        is_danger,
+        is_danger_or_pay,
+    )
 }
 
 /// UniFFI 导出的独立视觉编码器（既可单独供 Kotlin 影子/诊断模式调用，也可内嵌进 FarmEngine）。
@@ -414,15 +452,23 @@ impl UiEncoder {
         let is_danger_or_pay = flg_slice[2];
         let has_back_bar = flg_slice[3];
 
-        // 双头正交高危熔断（ADR-0005）：任一头报警即熔断
-        let danger_by_a = raw_state.starts_with("danger_") && similarity >= self.bank.min_sim_accept;
+        // 双头正交高危熔断（ADR-0005）：任一头报警即熔断；
+        // Head A 高危与域偏移放行共用同一匹配口径，防止 4:3/新主题高危页漏打 is_danger。
+        let margin = similarity - second_similarity;
+        let danger_by_a = raw_state.starts_with("danger_")
+            && (similarity >= self.bank.min_sim_accept
+                || (similarity >= self.bank.domain_shift_min_sim
+                    && margin >= self.bank.domain_shift_min_margin));
         let danger_by_b = is_danger_or_pay >= self.bank.danger_prob_veto;
         let is_danger = danger_by_a || danger_by_b;
 
-        let screen = if should_accept_prediction(
+        let screen = if should_accept_prediction_with_thresholds(
             similarity,
             second_similarity,
             self.bank.min_sim_accept,
+            self.bank.domain_shift_min_sim,
+            self.bank.domain_shift_min_margin,
+            self.bank.domain_shift_max_danger_prob,
             is_danger,
             is_danger_or_pay,
         ) {

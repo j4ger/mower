@@ -601,6 +601,39 @@ pub fn parse_sanity_text(text: &str) -> Option<(u32, u32)> {
     }
 }
 
+/// 严格解析关卡详情页右下角的理智消耗（例如 `"-6"`、`"-18"`、`"-21"`、`"-36"`）。
+///
+/// 为什么做严域过滤：拒绝含斜杠（理智余额 `156/157`）、多段数字或超范围数值，
+/// 仅接受单一 `1..=60` 整数（明日方舟常规/活动/芯片/龙门币/剿灭单关理智消耗区间）。
+pub fn parse_stage_cost_text(text: &str) -> Option<u32> {
+    if text.contains('/') || text.contains('／') || text.contains('.') {
+        return None;
+    }
+    let cleaned = text.replace('－', "-").replace('—', "-");
+    let trimmed = cleaned.trim();
+    let mut digit_runs = Vec::new();
+    let mut cur = String::new();
+    for ch in trimmed.chars() {
+        if ch.is_ascii_digit() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            digit_runs.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        digit_runs.push(cur);
+    }
+    if digit_runs.len() != 1 {
+        return None;
+    }
+    let val = digit_runs[0].parse::<u32>().ok()?;
+    if (1..=60).contains(&val) {
+        Some(val)
+    } else {
+        None
+    }
+}
+
 /// 归一化查询串与候选文本：去除全部空白并转小写，消除关卡号空格/大小写差异（如 `"ap - 5"` vs `"AP-5"`）。
 pub fn normalize_ocr_query(s: &str) -> String {
     s.chars()
@@ -785,6 +818,62 @@ impl OcrEngine {
         }
 
         Ok(results)
+    }
+
+    /// 指定归一化 ROI `[x0, y0, x1, y1]` 的 `det + rec`：仅在子图内运行 DBNet 与识别，
+    /// 再将文本框坐标映射回整帧 `[0.0, 1.0]`，显著降低关卡地图/公招标签/弹窗等场景耗时。
+    pub fn detect_and_rec_roi_rgba(
+        &self,
+        rgba: &[u8],
+        w: u32,
+        h: u32,
+        roi: [f32; 4],
+        max_side: u32,
+    ) -> Result<Vec<OcrBox>, OcrError> {
+        let (sw, sh) = validate_rgba(rgba, w, h)?;
+        let [x0, y0, x1, y1] = roi;
+        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+            return Err(OcrError::InvalidRoi("ROI 包含非有限浮点数".into()));
+        }
+        let cx0 = x0.clamp(0.0, 1.0);
+        let cy0 = y0.clamp(0.0, 1.0);
+        let cx1 = x1.clamp(0.0, 1.0);
+        let cy1 = y1.clamp(0.0, 1.0);
+        if cx1 <= cx0 || cy1 <= cy0 {
+            return Err(OcrError::InvalidRoi(format!(
+                "ROI 退化或反向: [{x0}, {y0}, {x1}, {y1}]"
+            )));
+        }
+
+        let px0 = ((cx0 * sw as f32).floor() as usize).min(sw - 1);
+        let py0 = ((cy0 * sh as f32).floor() as usize).min(sh - 1);
+        let px1 = ((cx1 * sw as f32).ceil() as usize).clamp(px0 + 1, sw);
+        let py1 = ((cy1 * sh as f32).ceil() as usize).clamp(py0 + 1, sh);
+        let crop_w = px1 - px0;
+        let crop_h = py1 - py0;
+
+        let mut cropped = vec![0u8; crop_w * crop_h * 4];
+        for row in 0..crop_h {
+            let src_off = ((py0 + row) * sw + px0) * 4;
+            let dst_off = row * crop_w * 4;
+            cropped[dst_off..dst_off + crop_w * 4]
+                .copy_from_slice(&rgba[src_off..src_off + crop_w * 4]);
+        }
+
+        let mut boxes = self.detect_and_rec_rgba(&cropped, crop_w as u32, crop_h as u32, max_side)?;
+        let rx0 = px0 as f32 / sw as f32;
+        let ry0 = py0 as f32 / sh as f32;
+        let rw = crop_w as f32 / sw as f32;
+        let rh = crop_h as f32 / sh as f32;
+        for b in &mut boxes {
+            b.x0 = (rx0 + b.x0 * rw).clamp(0.0, 1.0);
+            b.y0 = (ry0 + b.y0 * rh).clamp(0.0, 1.0);
+            b.x1 = (rx0 + b.x1 * rw).clamp(0.0, 1.0);
+            b.y1 = (ry0 + b.y1 * rh).clamp(0.0, 1.0);
+            b.cx = (b.x0 + b.x1) * 0.5;
+            b.cy = (b.y0 + b.y1) * 0.5;
+        }
+        Ok(boxes)
     }
 
     /// 零拷贝切片版文本查找（默认 `max_side = 960`），忽略大小写与空白。

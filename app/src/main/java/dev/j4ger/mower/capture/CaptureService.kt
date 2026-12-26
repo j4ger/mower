@@ -46,6 +46,7 @@ class CaptureService : Service() {
     private val captureHandler = Handler(captureThread.looper)
 
     private var core: Mower? = null
+    @Volatile
     private var farm: dev.j4ger.mower.core.FarmDriver? = null
     private var frameWidth = 0
     private var frameHeight = 0
@@ -53,6 +54,9 @@ class CaptureService : Service() {
     private var displayHeight = 0
     private var framesProcessed = 0L
     private var screenOff = false
+    private var targetBackgrounded = false
+    private var targetGamePackage: String? = null
+    private var lastNotifKey = ""
     private var autoResumeRunnable: Runnable? = null
     /** 手动转储请求（调试页 / CLI dump）：下一帧无条件落盘。 */
     @Volatile
@@ -70,10 +74,12 @@ class CaptureService : Service() {
         override fun run() {
             val reader = imageReader
             if (reader == null || projection == null) return
-            // 可见性看门狗（plan §3.3，M1 简化版：锁屏即 TARGET_HIDDEN）：挂起不空转
+            // 可见性看门狗（plan §3.3）：锁屏或目标游戏切后台均立即挂起 + 取消在途手势，
+            // 严禁在用户切到其他 App（如微信/桌面）时继续识别或误发 Back。
             val interactiveNow = powerManager.isInteractive
             if (!interactiveNow && !screenOff) {
                 screenOff = true
+                MowerAccessibilityService.instance?.cancelPendingGestures()
                 RuntimeBus.update { it.copy(targetHidden = true, message = "屏幕熄灭——挂起中") }
                 RuntimeBus.log("看门狗：屏幕熄灭 → 挂起（TARGET_HIDDEN）")
                 Log.i(TAG, "watchdog: screen off → suspend")
@@ -81,11 +87,30 @@ class CaptureService : Service() {
                 screenOff = false
                 core?.reset() // 恢复一律重同步，不对暂停期间的世界做任何假设
                 farm?.resync()
-                RuntimeBus.update { it.copy(targetHidden = false, message = "已恢复（重同步）") }
+                RuntimeBus.update { it.copy(targetHidden = targetBackgrounded, message = "已恢复（重同步）") }
                 RuntimeBus.log("看门狗：亮屏 → 重同步恢复")
                 Log.i(TAG, "watchdog: screen on → resync")
             }
             if (!screenOff) {
+                val fgPkg = MowerAccessibilityService.instance?.probeForegroundPackage()
+                    ?: MowerAccessibilityService.currentPackage
+                val gameInFg = isAllowedForegroundPackage(fgPkg)
+                if (!gameInFg && !targetBackgrounded) {
+                    targetBackgrounded = true
+                    MowerAccessibilityService.instance?.cancelPendingGestures()
+                    RuntimeBus.update { it.copy(targetHidden = true, message = "游戏已切后台——挂起中") }
+                    RuntimeBus.log("看门狗：前台切至 $fgPkg → 挂起（TARGET_HIDDEN）")
+                    Log.i(TAG, "watchdog: foreground switched to $fgPkg → suspend")
+                } else if (gameInFg && targetBackgrounded) {
+                    targetBackgrounded = false
+                    core?.reset()
+                    farm?.resync()
+                    RuntimeBus.update { it.copy(targetHidden = false, message = "游戏回到前台（重同步）") }
+                    RuntimeBus.log("看门狗：游戏回到前台 → 重同步恢复")
+                    Log.i(TAG, "watchdog: game returned to foreground → resync")
+                }
+            }
+            if (!screenOff && !targetBackgrounded) {
                 try {
                     val image = reader.acquireLatestImage()
                     if (image != null) {
@@ -125,10 +150,16 @@ class CaptureService : Service() {
                 }
             } else if (connected && a11yWasDown) {
                 a11yWasDown = false
-                Log.i(TAG, "a11y 已恢复 → 续跑")
-                RuntimeBus.update { it.copy(message = "无障碍已恢复，继续除草") }
-                RuntimeBus.log("无障碍已恢复 → 续跑")
-                farm?.resume()
+                // 终态（failsafe/done）绝不可被无障碍重绑强行复活；恢复运行必须先 resync
+                if (farm?.isTerminal() == true) {
+                    Log.i(TAG, "a11y 已恢复，但农场处于终态(${farm?.phase()})，保持停机")
+                } else {
+                    Log.i(TAG, "a11y 已恢复 → 重同步续跑")
+                    RuntimeBus.update { it.copy(message = "无障碍已恢复，继续除草") }
+                    RuntimeBus.log("无障碍已恢复 → 重同步续跑")
+                    farm?.resync()
+                    farm?.resume()
+                }
                 MowerAccessibilityService.instance?.setBorder(RuntimeBus.state.value.border)
             }
             captureHandler.postDelayed(this, 2_000)
@@ -179,6 +210,7 @@ class CaptureService : Service() {
         // 先拉起游戏：投影会话建立时必须让**游戏**作为捕获源，
         // 否则会连同除草机自身窗口一起捕获（真机 dump 帧实测 2026-09-10）。
         val gamePkg = intent?.getStringExtra(EXTRA_GAME_PACKAGE)
+        targetGamePackage = gamePkg
         if (gamePkg != null) {
             pendingResultCode = resultCode
             pendingResultData = resultData
@@ -212,8 +244,13 @@ class CaptureService : Service() {
         runCatching { virtualDisplay?.release() }
         // setSurface(null) 是暂停路径；此处为整条链路下线，直接 stop
         runCatching { projection?.stop() }
+        MowerAccessibilityService.instance?.cancelPendingGestures()
+        farm?.close()
+        farm = null
         core?.close()
         core = null
+        pendingResultData = null
+        captureThread.quitSafely()
         activeService = null
         MowerAccessibilityService.instance?.setBorder(BorderMode.IDLE)
         RuntimeBus.update {
@@ -263,12 +300,28 @@ class CaptureService : Service() {
             .build()
     }
 
-    /** 刷新常驻通知（农场进度变化时调用）。 */
+    /** 刷新常驻通知（仅状态实质变化时触发，避免 4fps 轰炸系统通知栏）。 */
     private fun updateNotification() {
+        val state = RuntimeBus.state.value
+        val key = "${state.farmMode}|${state.farmPhase}|${state.farmRound}/${state.maxRounds}|${state.farmSanity}|${state.stopReason}"
+        if (key == lastNotifKey) return
+        lastNotifKey = key
         runCatching {
             getSystemService(NotificationManager::class.java)
                 .notify(NOTIFICATION_ID, buildNotification())
         }.onFailure { Log.w(TAG, "notification update failed: ${it.message}") }
+    }
+
+    /** 判断当前前台包名是否属于允许捕获的目标（无法探测时保守返回 true，不误挂起）。 */
+    private fun isAllowedForegroundPackage(pkg: String?): Boolean {
+        if (pkg.isNullOrBlank()) return true
+        if (pkg == targetGamePackage) return true
+        if (dev.j4ger.mower.GameLauncher.KNOWN_CLIENTS.any { it.packageName == pkg }) return true
+        // 系统输入/权限弹窗或本应用自身过渡期间不误判切后台
+        if (pkg == packageName || pkg == "com.android.systemui" || pkg == "com.android.permissioncontroller") {
+            return true
+        }
+        return false
     }
 
     /** 统一异常兜底：回调路径抛异常时不会静默丢失。 */
@@ -461,6 +514,9 @@ class CaptureService : Service() {
                     stopHint = tick.stopHint,
                 )
             }
+            if (tick.cancelPending || tick.phase == "failsafe") {
+                MowerAccessibilityService.instance?.cancelPendingGestures()
+            }
             if (tick.stop != null) dumpFailureContext(tick)
             if (tick.phase == "failsafe" && RuntimeBus.state.value.border != BorderMode.FAIL_SAFE) {
                 RuntimeBus.update { it.copy(border = BorderMode.FAIL_SAFE) }
@@ -513,7 +569,6 @@ class CaptureService : Service() {
             targets = targets,
             rules = rules,
             config = config,
-            routeScript = readRouteScript(),
             dispatch = ::dispatchFarmAction,
             onProgress = onProgress,
         )
@@ -522,12 +577,14 @@ class CaptureService : Service() {
     /** 将 APK `assets/models/ui_encoder/` 解压缓存到私有目录，供 Rust `ort` 直接按文件路径 mmap/加载。 */
     private fun ensureUiModelDir(): java.io.File? = ensureModelAssetsDir(
         subDir = "models/ui_encoder",
+        metaFile = "model_meta.json",
         required = listOf("model_meta.json", "prototypes.bin", "mower_ui_encoder_fp32.onnx"),
     )
 
     /** 将 APK `assets/models/ocr/`（PP-OCRv4_mobile）解压缓存到私有目录。 */
     private fun ensureOcrModelDir(): java.io.File? = ensureModelAssetsDir(
         subDir = "models/ocr",
+        metaFile = "ocr_meta.json",
         required = listOf(
             "ocr_meta.json",
             "ppocr_keys_v1.txt",
@@ -536,7 +593,11 @@ class CaptureService : Service() {
         ),
     )
 
-    private fun ensureModelAssetsDir(subDir: String, required: List<String>): java.io.File? {
+    private fun ensureModelAssetsDir(
+        subDir: String,
+        metaFile: String,
+        required: List<String>,
+    ): java.io.File? {
         // 允许外部目录热替换（adb push 到 files/<subDir>/）
         val extDir = getExternalFilesDir(null)?.resolve(subDir)
         if (extDir != null && required.all { extDir.resolve(it).isFile }) {
@@ -545,11 +606,15 @@ class CaptureService : Service() {
         val dstDir = java.io.File(filesDir, subDir)
         return runCatching {
             dstDir.mkdirs()
+            // 为什么对比 meta 字节而非 assets.openFd().length：APK 压缩后的 asset 调用 openFd() 会抛异常，
+            // 导致旧版升级后永远不覆盖缓存；meta 文件仅 1-4KB，按内容逐字节比对（内含模型 SHA256）绝对可靠。
+            val bundledMeta = assets.open("$subDir/$metaFile").use { it.readBytes() }
+            val cachedMeta = java.io.File(dstDir, metaFile)
+            val metaChanged = !cachedMeta.isFile || !cachedMeta.readBytes().contentEquals(bundledMeta)
             for (name in required) {
                 val assetPath = "$subDir/$name"
                 val dst = java.io.File(dstDir, name)
-                val assetSize = runCatching { assets.openFd(assetPath).use { it.length } }.getOrDefault(-1L)
-                if (!dst.isFile || dst.length() == 0L || (assetSize > 0L && dst.length() != assetSize)) {
+                if (metaChanged || !dst.isFile || dst.length() == 0L) {
                     assets.open(assetPath).use { input ->
                         java.io.FileOutputStream(dst).use { output -> input.copyTo(output) }
                     }
@@ -576,9 +641,8 @@ class CaptureService : Service() {
         // 农场模式优先：T1 识别 + FSM 决策（plan §7.2）
         farm?.let { driver ->
             framesProcessed++
-            // 诊断：每 200 帧落一帧到磁盘，供宿主机用回放工具比对
-            if (framesProcessed % 200L == 1L) dumpFrame(rgba, fw, fh, framesProcessed)
-            // 失败现场：保留最近几帧，停机时一次性落盘（零额外拷贝，见 rememberFrame）
+            // 失败现场：保留最近几帧，停机时一次性落盘（零额外拷贝，见 rememberFrame）；
+            // 不再每 200 帧无上限写盘，避免长跑占满存储与阻塞捕获线程。
             rememberFrame(rgba)
             val screen = driver.onFrame(rgba, fw, fh)
             if (screen != lastReportedScreen) {
@@ -873,24 +937,15 @@ class CaptureService : Service() {
      */
     fun reloadFarm() {
         if (farm == null) return RuntimeBus.log("热换失败：农场驱动未运行")
-        // 重建即新一轮：清掉上一次的失败现场标记与留存帧，免得新的一轮停机时
-        // 落出来的却是上一轮的旧帧（那种现场比没有更误导）
+        // 重建即新一轮：清掉上一次的失败现场标记与留存帧，并先释放旧 ORT Session 避免内存翻倍
         failDumped = false
         failRing.clear()
+        val oldFarm = farm
+        farm = null
+        oldFarm?.close()
         farm = buildFarm()
         Log.i(TAG, "farm reloaded → route=${farm?.routeBackend()} available=${farm?.available}")
-        RuntimeBus.log("农场已重建（指纹库/模板/路由脚本重新加载，route=${farm?.routeBackend()}）")
-    }
-
-    /**
-     * 读路由脚本：外部 files 目录优先（`adb push task_1_7.lua` 即生效，免重装），
-     * 无外部文件则用 APK 内置 asset。两者皆无 → null（静态边表）。
-     */
-    private fun readRouteScript(): String? {
-        val ext = getExternalFilesDir(null)?.resolve("task_1_7.lua")
-        if (ext != null && ext.isFile) return runCatching { ext.readText() }.getOrNull()
-        return runCatching { assets.open("task_1_7.lua").bufferedReader().use { it.readText() } }
-            .getOrNull()
+        RuntimeBus.log("农场已重建（模型/配置重新加载，route=${farm?.routeBackend()}）")
     }
 
     /**

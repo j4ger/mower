@@ -636,6 +636,10 @@ pub struct Obs<'a> {
 const DISMISS_TAP_INTERVAL_MS: u64 = 1_500;
 /// 结算退出超时：从**进入结算**起算（多页摘要 + 升级弹窗的裕量）
 const DISMISS_TIMEOUT_MS: u64 = 90_000;
+/// 战斗等待期异常屏返回键最小间隔（严禁以帧率狂发 Back）
+const WAIT_BACK_INTERVAL_MS: u64 = 4_000;
+/// 过渡加载态（Head B `is_loading_trans >= 0.5`）最大等待上限，防止断线转圈无限死等
+const LOADING_TIMEOUT_MS: u64 = 45_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Decision {
@@ -664,6 +668,7 @@ pub struct FarmFSM {
     wait_since_ms: u64,
     dismiss_since_ms: u64,
     unknown_since_ms: Option<u64>,
+    loading_since_ms: Option<u64>,
     /// 本次未知屏事件里已用掉的降级档数（0..=3）。每档**只发一次**动作，
     /// 否则每帧重发会让阶梯退化成连点器（真机实测 8s 打了 30+ 次）。
     ladder_issued: u32,
@@ -719,6 +724,7 @@ impl FarmFSM {
             wait_since_ms: now_ms,
             dismiss_since_ms: now_ms,
             unknown_since_ms: None,
+            loading_since_ms: None,
             ladder_issued: 0,
             last_edge: None,
             retries: 0,
@@ -874,7 +880,7 @@ impl FarmFSM {
                 Some("battle_proxy_mistake_dialog" | "battle_result_fail")
             )
         {
-            self.stop_reason = Some(StopReason::BattleTimeout);
+            self.stop_reason = Some(StopReason::BattleFailed);
             self.phase = Phase::FailSafe;
             return Decision {
                 action: Action::PauseCapture,
@@ -945,7 +951,7 @@ impl FarmFSM {
 
         let Some(screen) = obs.screen else {
             let since = *self.unknown_since_ms.get_or_insert(now_ms);
-            let elapsed = now_ms - since;
+            let elapsed = now_ms.saturating_sub(since);
             if elapsed < 8_000 {
                 return Decision { action: Action::Wait { ms: 500 }, note: "未知屏观察中".into() };
             }
@@ -1120,17 +1126,24 @@ impl FarmFSM {
             Some(s) if self.def.wait_screens.contains(&s) => {}
             None => {}
             Some(other) => {
-                // 等待阶段出现的其他已知屏：弹窗或意外跳转
+                // 等待阶段出现的其他已知屏：弹窗或意外跳转；按 4s 节流发返回键，超 20s 停机
                 if !self.config.allow_refill {
-                    self.unknown_since_ms.get_or_insert(now_ms);
-                    if now_ms - self.unknown_since_ms.unwrap() > 20_000 {
-            self.stop_reason = Some(StopReason::UnknownScreen);
+                    let since = *self.unknown_since_ms.get_or_insert(now_ms);
+                    if now_ms.saturating_sub(since) > 20_000 {
+                        self.stop_reason = Some(StopReason::UnknownScreen);
                         self.phase = Phase::FailSafe;
                         return Decision {
                             action: Action::PauseCapture,
                             note: format!("战斗中异常屏 {} 超 20s → FAIL_SAFE", other),
                         };
                     }
+                    if now_ms.saturating_sub(self.last_issued_ms) < WAIT_BACK_INTERVAL_MS {
+                        return Decision {
+                            action: Action::Wait { ms: 500 },
+                            note: format!("战斗中异常屏 {} 返回节流中", other),
+                        };
+                    }
+                    self.last_issued_ms = now_ms;
                     return Decision { action: Action::Back, note: "战斗中弹窗 → 返回键".into() };
                 }
             }
@@ -1180,11 +1193,11 @@ impl FarmFSM {
                     note: format!("第 {} 轮完成，重新导航", self.round),
                 };
             }
-            Some(_) | None => {
-                // 掉落摘要多页/未知：低频继续点；超时基准是**进入退出的时刻**
+            Some("reward_popup") | None => {
+                // 掉落奖励弹窗或多页结算之间的短暂黑屏：低频继续点；超时基准是**进入退出的时刻**
                 // （用等待开始时刻会把整场等待耗时算进退出窗口）
                 if now_ms.saturating_sub(self.dismiss_since_ms) > DISMISS_TIMEOUT_MS {
-            self.stop_reason = Some(StopReason::DismissTimeout);
+                    self.stop_reason = Some(StopReason::DismissTimeout);
                     self.phase = Phase::FailSafe;
                     return Decision { action: Action::PauseCapture, note: "结算退出超时 → FAIL_SAFE".into() };
                 }
@@ -1193,6 +1206,16 @@ impl FarmFSM {
                 }
                 self.last_issued_ms = now_ms;
                 Decision { action: self.dismiss_action(), note: "继续点击离开结算".into() }
+            }
+            Some(unexpected) => {
+                // P0 宁停不乱点：结算期间若切入非预期已知屏（如 dialog_confirm / mall_credit_buy_popup），
+                // 绝不盲点 dismiss_tap，立即 FAIL_SAFE 停机。
+                self.stop_reason = Some(StopReason::UnknownScreen);
+                self.phase = Phase::FailSafe;
+                Decision {
+                    action: Action::PauseCapture,
+                    note: format!("结算期出现非预期屏({unexpected}) → FAIL_SAFE（禁止盲点）"),
+                }
             }
         }
     }
@@ -1204,7 +1227,7 @@ impl FarmFSM {
     fn spend_round(&mut self) {
         let n = self.batch() as i64;
         if let Some(s) = self.count.as_mut() {
-            *s -= self.config.cost_per_round as i64 * n;
+            *s = (*s - self.config.cost_per_round as i64 * n).max(0);
         }
     }
 
@@ -1224,12 +1247,47 @@ impl FarmFSM {
         self.count = Some(value as i64);
     }
 
+    /// OCR 校准单关理智消耗（在 `stage_detail` 实读 `-6/-18/-21/-36`，不再写死 6）。
+    pub fn calibrate_cost(&mut self, cost: u32) {
+        if (1..=60).contains(&cost) {
+            self.config.cost_per_round = cost;
+        }
+    }
+
+    /// 处理 Head B 过渡加载态（`is_loading_trans >= 0.5`），带 45s 硬超时上限防止断线死等。
+    pub fn on_loading_frame(&mut self, now_ms: u64, raw_state: &str, sim: f32, load_prob: f32, infer_ms: f32) -> Decision {
+        if self.phase == Phase::Done {
+            return Decision { action: Action::DoNothing, note: format!("done: {} rounds", self.round) };
+        }
+        if self.phase == Phase::FailSafe {
+            return Decision { action: Action::PauseCapture, note: "failsafe: 需要人工介入".into() };
+        }
+        let since = *self.loading_since_ms.get_or_insert(now_ms);
+        if now_ms.saturating_sub(since) > LOADING_TIMEOUT_MS {
+            self.stop_reason = Some(StopReason::LoadingTimeout);
+            self.phase = Phase::FailSafe;
+            return Decision {
+                action: Action::PauseCapture,
+                note: format!("过渡加载持续超 {}s → FAIL_SAFE（疑似断线/卡死）", LOADING_TIMEOUT_MS / 1000),
+            };
+        }
+        Decision {
+            action: Action::Wait { ms: 500 },
+            note: format!("过渡加载中 ({raw_state} sim={sim:.2} load={load_prob:.2} {infer_ms:.1}ms)"),
+        }
+    }
+
+    pub fn clear_loading(&mut self) {
+        self.loading_since_ms = None;
+    }
+
     /// 恢复一律重同步（plan 铁律：不对暂停期间的世界做任何假设）。
     /// INTERACTIVE / TARGET_HIDDEN 恢复后调用：时间基线整体平移到 now
     /// （否则暂停前的 wait/dismiss/unknown 计时会让恢复首帧即误判超时）；
     /// 阶段/轮数/计数保留——它们是已完成的事实，不是对世界的假设。
     pub fn resync(&mut self, now_ms: u64) {
         self.unknown_since_ms = None;
+        self.loading_since_ms = None;
         self.wait_since_ms = now_ms;
         self.dismiss_since_ms = now_ms;
         self.last_issued_ms = now_ms;
@@ -1265,6 +1323,10 @@ pub enum StopReason {
     RouterError,
     /// 命中高危/付费/账户红线界面（ADR-0005 双头正交硬拦截）
     DangerScreen,
+    /// 代理指挥失误或战斗失败（需人工检查队伍/重新录制代理）
+    BattleFailed,
+    /// 过渡加载持续超时（疑似断线、热更或界面卡死）
+    LoadingTimeout,
 }
 
 impl StopReason {
@@ -1277,8 +1339,10 @@ impl StopReason {
             StopReason::StepStuck => "动作发出后画面没变化：检查该步的点击目标是否已过时",
             StopReason::BattleTimeout => "战斗长时间未结束：确认代理指挥能通关，或队伍配置有变",
             StopReason::DismissTimeout => "结算页长时间退不出去：可能有多页摘要或点击位置不对",
-            StopReason::RouterError => "决策路由连续报错：检查 task_1_7.lua 或边表本身",
+            StopReason::RouterError => "决策路由连续报错：检查导航边表或任务状态机配置",
             StopReason::DangerScreen => "检测到高危/付费/账户敏感界面，已立即停机保护账号",
+            StopReason::BattleFailed => "代理指挥失误或作战失败：请人工检查阵容并重新录制代理",
+            StopReason::LoadingTimeout => "过渡加载超时：请检查网络连接或游戏是否卡死在加载页",
         }
     }
 
@@ -1308,6 +1372,8 @@ pub struct FarmTick {
     /// 停机原因对应的面向人提示（None = 还在跑）。放在 tick 里是为了让 Kotlin
     /// 不必自己维护一份"原因 → 该做什么"的映射表（单一真相源留在 Rust）。
     pub stop_hint: Option<String>,
+    /// P0 安全信号：要求 Kotlin 立即取消无障碍队列中所有在途延迟手势（高危/熔断瞬间零竞态）。
+    pub cancel_pending: bool,
 }
 
 /// 任务 id 未注册或感知素材不可用（宁停不乱点：拒绝启动，不猜测、不带病运行）。
@@ -1351,6 +1417,43 @@ pub fn stage_detail_sanity_roi(fw: u32, fh: u32) -> [f32; 4] {
     [x0, y0, x1, y1]
 }
 
+/// `stage_detail` 右下角「开始行动」按钮内单关理智消耗 ROI（例如 `-6` / `-18` / `-36`）。
+pub fn stage_detail_cost_roi(fw: u32, fh: u32) -> [f32; 4] {
+    let w = fw.max(1) as f32;
+    let h = fh.max(1) as f32;
+    let u = h.min(w * 9.0 / 16.0);
+    let x0 = ((w - 0.145 * u) / w).clamp(0.0, 1.0);
+    let x1 = ((w - 0.035 * u) / w).clamp(0.0, 1.0);
+    let y0 = ((h - 0.072 * u) / h).clamp(0.0, 1.0);
+    let y1 = ((h - 0.024 * u) / h).clamp(0.0, 1.0);
+    [x0, y0, x1, y1]
+}
+
+struct UiPerceptionState {
+    motion: crate::core::motion::FrameDiff,
+    smoother: crate::core::smoother::TemporalSmoother,
+    ocr_calibrated_epoch: Option<u64>,
+    last_ocr_note: String,
+}
+
+impl UiPerceptionState {
+    fn new() -> Self {
+        Self {
+            motion: crate::core::motion::FrameDiff::new(),
+            smoother: crate::core::smoother::TemporalSmoother::new(),
+            ocr_calibrated_epoch: None,
+            last_ocr_note: String::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.motion.reset();
+        self.smoother.reset();
+        self.ocr_calibrated_epoch = None;
+        self.last_ocr_note.clear();
+    }
+}
+
 enum PerceptionBackend {
     Targets {
         targets: crate::percept::TargetSet,
@@ -1359,6 +1462,7 @@ enum PerceptionBackend {
     UiModel {
         encoder: crate::ui_encoder::UiEncoder,
         ocr: Option<crate::ocr::OcrEngine>,
+        state: Mutex<UiPerceptionState>,
         shadow_mode: bool,
     },
 }
@@ -1379,22 +1483,12 @@ impl FarmEngine {
         task: String,
         config: FarmConfig,
         now_ms: u64,
-        route_script: Option<String>,
         targets: Vec<TargetBlob>,
         rules: String,
     ) -> Result<Self, FarmError> {
         let def = task_def(&task).ok_or(FarmError::UnknownTask)?;
-        let (router, backend): (Box<dyn Router>, &'static str) = match route_script.as_deref() {
-            None => (Box::new(StaticRouter::new(def)), "static"),
-            Some(script) => match crate::lua_router::LuaRouter::new(script) {
-                Ok(l) => (Box::new(l), "lua"),
-                // 脚本坏 → 降级静态表（宁停不乱点：不用半残脚本决策）
-                Err(e) => {
-                    eprintln!("mower-core: Lua 路由加载失败，降级静态表: {e}");
-                    (Box::new(StaticRouter::new(def)), "static")
-                }
-            },
-        };
+        let router: Box<dyn Router> = Box::new(StaticRouter::new(def));
+        let backend: &'static str = "static";
         let set = crate::percept::TargetSet::from_blobs(
             targets.into_iter().map(|t| (t.source, t.bytes)).collect(),
         )
@@ -1444,7 +1538,12 @@ impl FarmEngine {
         Ok(FarmEngine {
             inner: Mutex::new(FarmFSM::with_router(def, config, now_ms, router)),
             backend,
-            perception: PerceptionBackend::UiModel { encoder, ocr, shadow_mode },
+            perception: PerceptionBackend::UiModel {
+                encoder,
+                ocr,
+                state: Mutex::new(UiPerceptionState::new()),
+                shadow_mode,
+            },
         })
     }
 
@@ -1459,7 +1558,7 @@ impl FarmEngine {
             PerceptionBackend::Targets { targets, rules } => {
                 format!("{} 目标 / {} 屏", targets.len(), rules.screens().len())
             }
-            PerceptionBackend::UiModel { encoder, ocr, shadow_mode } => {
+            PerceptionBackend::UiModel { encoder, ocr, shadow_mode, .. } => {
                 format!(
                     "{}{}{}",
                     encoder.summary(),
@@ -1515,7 +1614,7 @@ impl FarmEngine {
                 let view = crate::percept::PerceptView { frame: f, set: targets };
                 self.on_obs_impl(got.screen, changed, now_ms, false, Some(view), Vec::new())
             }
-            PerceptionBackend::UiModel { encoder, ocr, shadow_mode } => {
+            PerceptionBackend::UiModel { encoder, ocr, state, shadow_mode } => {
                 let pred = match encoder.classify_rgba_slice(&frame, width, height) {
                     Ok(p) => p,
                     Err(e) => {
@@ -1529,28 +1628,61 @@ impl FarmEngine {
                         );
                     }
                 };
-                // 仅在安全且位于 `stage_detail` 时跑一次轻量 rec-only OCR 自动校准理智，
-                // 让预算闸在点「开始行动」之前拿到游戏画面里的真实理智值。
-                let mut ocr_note = String::new();
-                if !pred.is_danger && pred.screen.as_deref() == Some("stage_detail") {
+                // 1) 64×36 极轻量帧差分 + 2-of-3 时序滞回（高危 1 帧零延迟直通，ADR-0006）
+                let (motion_state, smooth, need_stage_ocr, cached_ocr_note) = {
+                    let mut st = state.lock().unwrap();
+                    let m = st.motion.update(&frame, width, height, now_ms);
+                    let sm = st.smoother.update(pred.screen.as_deref(), pred.is_danger, now_ms);
+                    if sm.epoch_changed {
+                        st.last_ocr_note.clear();
+                    }
+                    let should_ocr = !sm.danger_now
+                        && sm.stable_screen.as_deref() == Some("stage_detail")
+                        && m.is_settled
+                        && st.ocr_calibrated_epoch != Some(sm.screen_epoch);
+                    (m, sm, should_ocr, st.last_ocr_note.clone())
+                };
+                // 2) 仅在 `stage_detail` 画面稳定落定后，每个 screen_epoch 跑一次轻量 rec-only OCR，
+                // 同时校准当前理智（cur/max）与本关真实消耗（-6/-18/-36），避免 4fps 重复推理与硬编码消耗。
+                let mut ocr_note = cached_ocr_note;
+                if need_stage_ocr {
                     if let Some(ocr_engine) = ocr {
-                        let roi = stage_detail_sanity_roi(width, height);
-                        if let Ok(line) = ocr_engine.rec_roi_rgba(&frame, width, height, roi) {
+                        let sanity_roi = stage_detail_sanity_roi(width, height);
+                        let mut calibrated_sanity = false;
+                        let mut parts = Vec::new();
+                        if let Ok(line) = ocr_engine.rec_roi_rgba(&frame, width, height, sanity_roi) {
                             if line.score >= 0.85 {
                                 if let Some((cur, max)) = crate::ocr::parse_sanity_text(&line.text) {
                                     self.inner.lock().unwrap().calibrate_sanity(cur);
-                                    ocr_note = format!(" ocr={cur}/{max}({:.1}ms)", line.infer_ms);
+                                    calibrated_sanity = true;
+                                    parts.push(format!("ocr={cur}/{max}({:.1}ms)", line.infer_ms));
                                 }
                             }
+                        }
+                        let cost_roi = stage_detail_cost_roi(width, height);
+                        if let Ok(line) = ocr_engine.rec_roi_rgba(&frame, width, height, cost_roi) {
+                            if line.score >= 0.80 {
+                                if let Some(cost) = crate::ocr::parse_stage_cost_text(&line.text) {
+                                    self.inner.lock().unwrap().calibrate_cost(cost);
+                                    parts.push(format!("cost=-{cost}"));
+                                }
+                            }
+                        }
+                        if calibrated_sanity {
+                            let summary = format!(" {}", parts.join(" "));
+                            let mut st = state.lock().unwrap();
+                            st.ocr_calibrated_epoch = Some(smooth.screen_epoch);
+                            st.last_ocr_note = summary.clone();
+                            ocr_note = summary;
                         }
                     }
                 }
                 if *shadow_mode {
                     let fsm = self.inner.lock().unwrap();
-                    let tag = if pred.is_danger { " [DANGER_VETO]" } else { "" };
+                    let tag = if smooth.danger_now { " [DANGER_VETO]" } else { "" };
                     let note = format!(
-                        "shadow: {} (raw={} sim={:.3} 2nd={}@{:.3} dng={:.2} load={:.2} {:.1}ms){ocr_note}{tag}",
-                        pred.screen.as_deref().unwrap_or("UNKNOWN"),
+                        "shadow: {} (raw={} sim={:.3} 2nd={}@{:.3} dng={:.2} load={:.2} {:.1}ms ep={}){ocr_note}{tag}",
+                        smooth.stable_screen.as_deref().unwrap_or("UNKNOWN"),
                         pred.raw_state,
                         pred.similarity,
                         pred.second_state,
@@ -1558,32 +1690,40 @@ impl FarmEngine {
                         pred.is_danger_or_pay,
                         pred.is_loading_trans,
                         pred.infer_ms,
+                        smooth.screen_epoch,
                     );
                     let d = Decision { action: Action::DoNothing, note };
-                    return tick_of(&fsm, d, pred.screen.as_deref());
+                    return tick_of(&fsm, d, smooth.stable_screen.as_deref(), smooth.danger_now);
                 }
-                // 过渡加载态直接等待，不推进未知屏超时计时（利用 Head B 100% F1）
-                if !pred.is_danger && pred.is_loading_trans >= 0.5 {
-                    let fsm = self.inner.lock().unwrap();
-                    let note = format!(
-                        "过渡加载中 ({} sim={:.2} load={:.2} {:.1}ms)",
-                        pred.raw_state, pred.similarity, pred.is_loading_trans, pred.infer_ms
+                // 过渡加载态直接等待，但受 45s 硬超时保护防止断线转圈无限死等（ADR-0006）
+                if !smooth.danger_now && pred.is_loading_trans >= 0.5 {
+                    let mut fsm = self.inner.lock().unwrap();
+                    let d = fsm.on_loading_frame(
+                        now_ms,
+                        &pred.raw_state,
+                        pred.similarity,
+                        pred.is_loading_trans,
+                        pred.infer_ms,
                     );
-                    return tick_of(&fsm, Decision { action: Action::Wait { ms: 500 }, note }, pred.screen.as_deref());
+                    return tick_of(&fsm, d, smooth.stable_screen.as_deref(), false);
+                }
+                {
+                    self.inner.lock().unwrap().clear_loading();
                 }
                 // 旧版 farm_1_7 使用历史屏名（maintheme/squad/battle/settlement）；
                 // 新主线任务（如 farm_last_stage）直接消费 MowerUIEncoder 规范状态名。
                 let legacy_nav = self.inner.lock().unwrap().def.name == "farm_1_7";
-                let mapped = pred.screen.as_deref().map(|s| {
+                let mapped = smooth.stable_screen.as_deref().map(|s| {
                     if legacy_nav {
                         crate::ui_encoder::map_encoder_state_to_nav(s).to_string()
                     } else {
                         s.to_string()
                     }
                 });
-                let mut tick = self.on_obs_impl(mapped, changed, now_ms, pred.is_danger, None, Vec::new());
+                let real_changed = motion_state.changed_ratio >= crate::core::motion::STILL_RATIO_THRESH;
+                let mut tick = self.on_obs_impl(mapped, real_changed, now_ms, smooth.danger_now, None, Vec::new());
                 // 面板与日志保留规范状态名 + 置信度，便于实机排错
-                tick.screen = pred.screen;
+                tick.screen = smooth.stable_screen;
                 tick.note = format!(
                     "{} [sim={:.2} dng={:.2} {:.1}ms{ocr_note}]",
                     tick.note, pred.similarity, pred.is_danger_or_pay, pred.infer_ms
@@ -1618,6 +1758,9 @@ impl FarmEngine {
     /// 恢复一律重同步（INTERACTIVE / TARGET_HIDDEN 恢复后由 Kotlin 调用）。
     pub fn resync(&self, now_ms: u64) {
         self.inner.lock().unwrap().resync(now_ms);
+        if let PerceptionBackend::UiModel { state, .. } = &self.perception {
+            state.lock().unwrap().reset();
+        }
     }
 }
 
@@ -1640,13 +1783,15 @@ impl FarmEngine {
             view.as_ref(),
             &fields,
         );
-        let tick = tick_of(&fsm, d, screen.as_deref());
+        let tick = tick_of(&fsm, d, screen.as_deref(), is_danger);
         drop(fsm);
         tick
     }
 }
 
-fn tick_of(fsm: &FarmFSM, d: Decision, screen: Option<&str>) -> FarmTick {
+fn tick_of(fsm: &FarmFSM, d: Decision, screen: Option<&str>, is_danger: bool) -> FarmTick {
+    let cancel_pending =
+        is_danger || matches!(d.action, Action::PauseCapture) || fsm.phase == Phase::FailSafe;
     FarmTick {
         action: d.action,
         note: d.note,
@@ -1657,6 +1802,7 @@ fn tick_of(fsm: &FarmFSM, d: Decision, screen: Option<&str>) -> FarmTick {
         screen: screen.map(|s| s.to_string()),
         stop: fsm.stop_reason(),
         stop_hint: fsm.stop_reason().map(|r| r.hint().to_string()),
+        cancel_pending,
     }
 }
 
@@ -1956,20 +2102,29 @@ mod tests {
     }
 
     /// 语义化定位（TapTpl）在 FSM 层的契约：**没有感知面时不得盲点先验**，
-    /// 而是本帧不动作并说明原因。素材到位后路线会切回 TapTpl，这条契约必须一直在。
+    /// 而是本帧不动作并说明原因。
     #[test]
     fn tap_tpl_without_percept_declines_instead_of_guessing() {
-        const SCRIPT: &str = r#"
-function route(o)
-  if o.screen == "home" then return tap_tpl("t_whatever", 1000, 500, "terminal", 2500) end
-  return nil
-end
-"#;
+        struct MockTapTplRouter;
+        impl Router for MockTapTplRouter {
+            fn route(&mut self, screen: Option<&str>, _: &Ctx) -> Result<Option<RouteOut>, String> {
+                if screen == Some("home") {
+                    Ok(Some(RouteOut {
+                        act: RouteAct::TapTpl { name: "t_whatever".into(), prior: (0.5, 0.5) },
+                        to: "terminal".into(),
+                        settle_ms: 2500,
+                        edge: Some(0),
+                    }))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
         let mut f = FarmFSM::with_router(
             &FARM_1_7,
             FarmConfig::default(),
             0,
-            Box::new(crate::lua_router::LuaRouter::new(SCRIPT).unwrap()),
+            Box::new(MockTapTplRouter),
         );
         let d = f.on_obs_view(
             Obs { screen: Some("home"), changed: true, now_ms: 1_000 },
@@ -2284,7 +2439,6 @@ mod ffi_tests {
             "farm_1_7".into(),
             FarmConfig { max_rounds: 1, initial_count: Some(30), ..Default::default() },
             0,
-            None,
             percept_targets(),
             percept_rules(),
         ).unwrap();
@@ -2321,98 +2475,13 @@ mod ffi_tests {
         assert_eq!(t.phase, "done");
         assert_eq!(engine.rounds_done(), 1);
     }
-
-    /// 实验分支：同一轮全程用 Lua 路由驱动，结果必须与静态表逐项一致。
-    /// 脚本 = APK 实际打包的 task_1_7.lua（编译期读入，不依赖运行时路径）。
-    #[test]
-    fn lua_engine_drives_the_same_full_round() {
-        const SCRIPT: &str = include_str!("../../app/src/main/assets/task_1_7.lua");
-        let engine = FarmEngine::new(
-            "farm_1_7".into(),
-            FarmConfig { max_rounds: 1, initial_count: Some(30), ..Default::default() },
-            0,
-            Some(SCRIPT.to_string()),
-            percept_targets(),
-            percept_rules(),
-        ).unwrap();
-        assert_eq!(engine.route_backend(), "lua", "脚本应成功加载");
-
-        let mut now = 0u64;
-        for s in SCREENS_TO_BATTLE {
-            now += 5_000;
-            engine.on_obs(Some(s.to_string()), true, now);
-            now += 5_000;
-        }
-        now += 10_000;
-        let (frame, fw, fh) = squad_frame();
-        let t = engine.on_frame(frame, fw, fh, true, now);
-        assert!(matches!(t.action, Action::Tap { .. }), "编队屏应输出开战点击（TapTpl 解算）: {:?}", t.action);
-        now += 10_000;
-        let t = engine.on_obs(Some("battle".into()), true, now);
-        assert_eq!(t.phase, "wait");
-        assert_eq!(t.count, 24);
-        now += 60_000;
-        let t = engine.on_obs(Some("settlement".into()), true, now);
-        assert_eq!(t.phase, "dismiss");
-        assert!(matches!(t.action, Action::Tap { .. }));
-        now += 4_000;
-        let t = engine.on_obs(Some("ep01_map".into()), true, now);
-        assert_eq!(t.rounds_done, 1);
-        assert_eq!(t.phase, "done");
-    }
 }
 
 #[cfg(test)]
-mod lua_router_tests {
+mod router_safety_tests {
     use super::*;
-    use super::tests::project;
-    use crate::farm::{Router, RouteOut};
 
-    /// 等价矩阵：静态表 vs Lua 脚本，对全部 from 屏 × 重试序 × 理智档
-    /// 输出逐项一致（本实验的核心证据：A' 形态下脚本可以无损替换表格）。
-    #[test]
-    fn lua_routes_match_static_routes() {
-        const SCRIPT: &str = include_str!("../../app/src/main/assets/task_1_7.lua");
-        let mut lua = crate::lua_router::LuaRouter::new(SCRIPT).unwrap();
-        let mut stat = StaticRouter::new(&FARM_1_7);
-
-        // NAV 表出现过的屏 + 一个未收录屏
-        let mut screens: Vec<&str> = NAV_1_7.iter().map(|t| t.from).collect();
-        screens.dedup();
-        screens.push("not_in_db");
-
-        // retries 要盖到批次阶梯与「回到 EP01」翻页窗口的最后一档（18），
-        // batch 要盖住"设 1/部分/满"三段——阶梯的静态行与 Lua 行正是在
-        // batch > 1 时才分叉，不覆盖就等于没测。
-        for &screen in &screens {
-            for retries in 0..=22u32 {
-                for sanity in [None, Some(3i64), Some(999)] {
-                    for batch in [1u32, 2, 3, 5, 10] {
-                        let ctx = Ctx { screen: Some(screen), sanity, round: 1, retries, fields: &[], batch, frame: (NAV_BASE_W, NAV_BASE_H) };
-                        assert_eq!(
-                            project(stat.route(Some(screen), &ctx)),
-                            project(lua.route(Some(screen), &ctx)),
-                            "screen={screen} retries={retries} sanity={sanity:?} batch={batch} 路由不一致"
-                        );
-                    }
-                }
-            }
-        }
-        // 未识别屏：双方都应返回 None
-        let ctx = Ctx { screen: None, sanity: Some(99), round: 0, retries: 0, fields: &[], batch: 1, frame: (NAV_BASE_W, NAV_BASE_H) };
-        assert_eq!(stat.route(None, &ctx), lua.route(None, &ctx));
-        assert_eq!(stat.route(None, &ctx), Ok(None));
-    }
-
-
-    /// 坏脚本 → 降级静态表（宁停不乱点：不用半残脚本决策）
-    #[test]
-    fn broken_script_degrades_to_static() {
-        let engine = FarmEngine::new("farm_1_7".into(), FarmConfig::default(), 0, Some("function rou).unwrap_err".into()), super::ffi_tests::percept_targets(), super::ffi_tests::percept_rules()).unwrap();
-        assert_eq!(engine.route_backend(), "static");
-    }
-
-    /// 路由层连续故障 → FAIL_SAFE（宁停不乱点在脚本层的落点）
+    /// 路由层连续故障 → FAIL_SAFE（宁停不乱点）
     #[test]
     fn router_errors_escalate_to_failsafe() {
         struct BrokenRouter;
@@ -2432,100 +2501,6 @@ mod lua_router_tests {
         let d = f.on_obs(Obs { screen: Some("home"), changed: true, now_ms: now }, now);
         assert_eq!(d.action, Action::PauseCapture);
         assert_eq!(f.phase, Phase::FailSafe);
-    }
-
-    /// 定位器端到端（ADR-0004）：Lua 路由行 tap_tpl → 安全壳用感知目标现场解算。
-    /// 命中：点**解算出的位置**（不是先验坐标）；未命中：本帧不动作（守卫失败），
-    /// 绝不盲点先验。
-    #[test]
-    fn tap_tpl_resolves_on_frame_or_declines() {
-        // 先验 (928/2656, 671/1220) ≈ 帧内 (0.35, 0.55)，**故意给偏**：
-        // 目标真实位置在 (0.60, 0.55)，验证点的是解算结果而非先验
-        const SCRIPT: &str = r#"
-function route(o)
-  if o.screen == "home" then return tap_tpl("btn_x", 928, 671, "terminal", 2500) end
-  return nil
-end
-"#;
-        let (fw, fh) = (400u32, 300u32);
-        let (pw, ph) = (40u32, 30u32);
-        let (cx, cy) = (240.0f64, 165.0f64); // ≈ (0.60, 0.55)
-        let patch = {
-            let mut v = vec![20u8; (pw * ph) as usize];
-            for y in 0..ph {
-                for x in 0..pw {
-                    let edge = x < 3 || y < 3 || x + 3 >= pw || y + 3 >= ph;
-                    v[(y * pw + x) as usize] = if edge {
-                        235
-                    } else if ((x / 3 + y / 3) % 2) == 0 {
-                        190
-                    } else {
-                        40
-                    };
-                }
-            }
-            v
-        };
-        let mut frame = vec![20u8; (fw * fh) as usize];
-        let (ox, oy) = ((cx - pw as f64 / 2.0) as usize, (cy - ph as f64 / 2.0) as usize);
-        for y in 0..ph as usize {
-            for x in 0..pw as usize {
-                frame[(oy + y) * fw as usize + ox + x] = patch[y * pw as usize + x];
-            }
-        }
-
-        let material = {
-            let header = format!(
-                "name btn_x\nanchor c\noffset 0 0\nsize 133 100\nsearch 400\nthreshold 70\nmargin 10\nsrc {fw} {fh}\npatch {pw} {ph}\n\n"
-            );
-            let mut out = header.into_bytes();
-            out.extend_from_slice(&patch);
-            out
-        };
-        let set = crate::percept::TargetSet::from_blobs(vec![("test".into(), material)]).unwrap();
-        let view = crate::percept::PerceptView {
-            frame: crate::percept::Frame { luma: &frame, w: fw, h: fh },
-            set: &set,
-        };
-
-        let mut f = FarmFSM::with_router(
-            &FARM_1_7,
-            FarmConfig::default(),
-            0,
-            Box::new(crate::lua_router::LuaRouter::new(SCRIPT).unwrap()),
-        );
-        let d = f.on_obs_view(
-            Obs { screen: Some("home"), changed: true, now_ms: 10_000 },
-            10_000,
-            Some(&view),
-        );
-        assert!(
-            matches!(d.action, Action::Tap { x, y }
-                if (x - cx / fw as f64).abs() < 0.02 && (y - cy / fh as f64).abs() < 0.02),
-            "命中应点解算位置: {:?} ({})",
-            d.action,
-            d.note
-        );
-
-        // 未命中：目标集为空 → 本帧不动作，note 说明原因，不点、不记边
-        let empty = crate::percept::TargetSet::default();
-        let empty_view = crate::percept::PerceptView {
-            frame: crate::percept::Frame { luma: &frame, w: fw, h: fh },
-            set: &empty,
-        };
-        let mut f2 = FarmFSM::with_router(
-            &FARM_1_7,
-            FarmConfig::default(),
-            0,
-            Box::new(crate::lua_router::LuaRouter::new(SCRIPT).unwrap()),
-        );
-        let d = f2.on_obs_view(
-            Obs { screen: Some("home"), changed: true, now_ms: 10_000 },
-            10_000,
-            Some(&empty_view),
-        );
-        assert!(matches!(d.action, Action::Wait { .. }), "未命中不应点击: {:?}", d.action);
-        assert!(d.note.contains("未定义"), "note 应说明原因: {}", d.note);
     }
 }
 
@@ -2586,7 +2561,6 @@ mod frame_rate_tests {
             "farm_1_7".into(),
             FarmConfig::default(),
             0,
-            None,
             super::ffi_tests::percept_targets(),
             super::ffi_tests::percept_rules(),
         )
@@ -2856,42 +2830,8 @@ mod content_task_tests {
         assert_eq!(f.phase, Phase::Done);
         assert_eq!(f.stop_reason(), Some(StopReason::RoundsDone));
     }
-
-    /// Lua 与静态表在 `FieldContains` 上语义必须一致（脚本读 `c.fields`）。
-    /// 否则"实验分支与主线等价"这句话在内容依赖任务上就不成立。
-    #[test]
-    fn lua_and_static_agree_on_field_conditions() {
-        const SCRIPT: &str = r#"
-function route(o, c)
-  if o.screen ~= "recruit" then return nil end
-  for _, f in ipairs(c.fields or {}) do
-    if f == "高级资深干员" then return tap_px(100, 100, "picked_six", 300) end
-  end
-  return tap_px(200, 200, "picked_normal", 300)
-end
-"#;
-        let mut lua = crate::lua_router::LuaRouter::new(SCRIPT).unwrap();
-        let mut stat = StaticRouter::new(&CONTENT_TASK);
-        for fields in [vec![], vec!["输出".to_string()], vec!["高级资深干员".to_string()]] {
-            let ctx = Ctx {
-                screen: Some("recruit"),
-                sanity: Some(30),
-                round: 0,
-                retries: 0,
-                fields: &fields,
-                batch: 1,
-                frame: (NAV_BASE_W, NAV_BASE_H),
-            };
-            assert_eq!(
-                project(stat.route(Some("recruit"), &ctx)),
-                project(lua.route(Some("recruit"), &ctx)),
-                "fields={fields:?} 时静态表与 Lua 路由不一致"
-            );
-        }
-    }
 }
 
-#[cfg(test)]
 #[cfg(test)]
 mod batch_tests {
     use super::*;
@@ -3163,7 +3103,7 @@ mod farm_last_stage_tests {
         assert_eq!(d.action, Action::DoNothing);
     }
 
-    /// 代理指挥失误或战斗失败 → 立即 FAIL_SAFE 停机。
+    /// 代理指挥失误或战斗失败 → 立即 FAIL_SAFE 停机（BattleFailed）。
     #[test]
     fn proxy_mistake_and_battle_fail_trigger_immediate_failsafe() {
         for bad in ["battle_proxy_mistake_dialog", "battle_result_fail"] {
@@ -3174,8 +3114,53 @@ mod farm_last_stage_tests {
             let d = at(&mut f, bad, &mut now);
             assert_eq!(f.phase, Phase::FailSafe, "{bad} 必须立即停机");
             assert_eq!(d.action, Action::PauseCapture);
-            assert_eq!(f.stop_reason(), Some(StopReason::BattleTimeout));
+            assert_eq!(f.stop_reason(), Some(StopReason::BattleFailed));
         }
+    }
+
+    /// P0 防护：结算期间切入非预期已知弹窗（如 dialog_confirm / mall_credit_buy_popup）绝不盲点 dismiss_tap。
+    #[test]
+    fn dismiss_refuses_blind_tap_on_unexpected_known_screen() {
+        for bad in ["dialog_confirm", "mall_credit_buy_popup"] {
+            let mut f = FarmFSM::new(&FARM_LAST_STAGE, FarmConfig::default(), 0);
+            let mut now = 0u64;
+            at(&mut f, "battle_result_win", &mut now);
+            assert_eq!(f.phase, Phase::Dismiss);
+            let d = at(&mut f, bad, &mut now);
+            assert_eq!(f.phase, Phase::FailSafe, "结算期遇 {bad} 不得盲点");
+            assert_eq!(d.action, Action::PauseCapture);
+            assert_eq!(f.stop_reason(), Some(StopReason::UnknownScreen));
+        }
+    }
+
+    /// P1 防护：过渡加载态（Head B is_loading_trans）持续超 45s 必触发 LoadingTimeout，杜绝死等。
+    #[test]
+    fn loading_trans_times_out_after_45s() {
+        let mut f = FarmFSM::new(&FARM_LAST_STAGE, FarmConfig::default(), 0);
+        let d1 = f.on_loading_frame(1_000, "loading", 0.99, 0.99, 12.0);
+        assert!(matches!(d1.action, Action::Wait { .. }));
+        assert_eq!(f.phase, Phase::Nav);
+        let d2 = f.on_loading_frame(47_000, "loading", 0.99, 0.99, 12.0);
+        assert_eq!(d2.action, Action::PauseCapture);
+        assert_eq!(f.phase, Phase::FailSafe);
+        assert_eq!(f.stop_reason(), Some(StopReason::LoadingTimeout));
+    }
+
+    /// P1 防护：战斗等待期遇异常已知屏时返回键按 4s 节流，绝不以帧率连发。
+    #[test]
+    fn wait_phase_back_is_throttled() {
+        let mut f = FarmFSM::new(&FARM_LAST_STAGE, FarmConfig::default(), 0);
+        let mut now = 10_000u64;
+        f.on_obs(Obs { screen: Some("battle_running"), changed: true, now_ms: now }, now);
+        assert_eq!(f.phase, Phase::Wait);
+        // 首帧异常屏：超过节流窗发 1 次 Back
+        now += 5_000;
+        let d1 = f.on_obs(Obs { screen: Some("dialog_confirm"), changed: true, now_ms: now }, now);
+        assert_eq!(d1.action, Action::Back);
+        // 500ms 后仍在节流窗内：必须 Wait 而非狂按 Back
+        now += 500;
+        let d2 = f.on_obs(Obs { screen: Some("dialog_confirm"), changed: true, now_ms: now }, now);
+        assert!(matches!(d2.action, Action::Wait { .. }), "应节流等待: {:?}", d2);
     }
 
     /// 子地图抽屉未打开时：stage_map → Back → terminal → 前往上一次作战。

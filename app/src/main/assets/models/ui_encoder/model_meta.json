@@ -41,7 +41,10 @@
   "thresholds": {
     "min_sim_accept": 0.74,
     "danger_prob_veto": 0.5,
-    "note": "暂定 Waydroid 域内基线阈值（core_sim_p05=0.7902, wrong_sim_p95=0.6998），真机 610x1328 + OOD 盲测后再最终锁定"
+    "domain_shift_min_sim": 0.63,
+    "domain_shift_min_margin": 0.18,
+    "domain_shift_max_danger_prob": 0.25,
+    "note": "Waydroid 四档宽高比实测基线阈值（core_sim_p05=0.7902, wrong_sim_p95=0.6998, wrong_max_margin=0.014）；支持外置热更新"
   },
   "files": {
     "onnx": {
