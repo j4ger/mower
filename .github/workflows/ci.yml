@@ -1,6 +1,6 @@
 # plan §9.2：CI 与本地一字不差——同一 devshell 跑 Rust 单测。
 # Android 构建（assembleDebug）需要完整 SDK 下载，加入前先配 cachix 缓存；
-# 运行时行为验收按 plan 落在真机清单，不进 CI。
+# 运行时行为验收落在真机/Waydroid 联调清单，不进 CI。
 name: ci
 on:
   push:
@@ -13,36 +13,5 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: DeterminateSystems/nix-installer-action@v16
-      - name: Rust 单测（含招募黄金集 / 感知模块）
+      - name: Rust 核心单测（v2 编排引擎 / 国服公招池 / 5 项日常任务 / 安全门控）
         run: nix develop -c cargo test -p mower-core
-
-  # 感知层离线验收：不需要真机也不需要游戏。
-  # 合成帧 + **生产匹配器**（percept_eval）就能回答"改了会不会退化"，
-  # 所以把这条门槛放进 CI——否则素材/匹配器坏掉要等上机才发现。
-  perception:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: DeterminateSystems/nix-installer-action@v16
-      - uses: astral-sh/setup-uv@v5
-      - name: 构建验收台（Python 侧只做 PNG → 亮度面，匹配复用生产实现）
-        run: |
-          nix develop -c cargo build --release -p mower-core --bin percept_eval
-      - name: 亮度公式跨语言自检
-        run: uv run --with pillow training/collect/percept.py --self-test
-      - name: 合成回归（跨尺寸/比例 + not 区分同屏不同态）
-        run: |
-          set -euo pipefail
-          work=$(mktemp -d)
-          uv run --with pillow training/collect/synth_frames.py "$work"
-          mkdir -p "$work/targets"
-          SRC="$work/frames/stage_detail__1328x610__0001.png"
-          # 素材只从其中一套尺寸/比例裁；另一套留给 eval 当验收集
-          uv run --with pillow training/collect/percept.py cut "$SRC" \
-              t_stage_node 518 232 590 304 --anchor c --out "$work/targets/t_stage_node.tgt"
-          uv run --with pillow training/collect/percept.py cut "$SRC" \
-              t_start_action 1170 511 1304 575 --anchor rb --out "$work/targets/t_start_action.tgt"
-          uv run --with pillow training/collect/percept.py frames "$work/frames" "$work/luma"
-          # 退出码即门槛：有未过线帧即失败
-          uv run --with pillow training/collect/percept.py eval \
-              "$work/targets" "$work/screens.rules" "$work/luma"

@@ -7,8 +7,8 @@
   并显式暴露单比例伪相关（如仅在 4x3 出现的高危页）与长尾类分布。
 
 用法：
-  python training/audit_dataset.py --check
-  python training/audit_dataset.py --fix
+  python training/tools/audit_dataset.py --check
+  python training/tools/audit_dataset.py --fix
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ import shutil
 from collections import Counter, defaultdict
 from pathlib import Path
 
-DATA_ROOT = Path(__file__).resolve().parent / "data" / "arknights_data"
+DATA_ROOT = Path(__file__).resolve().parents[1] / "data" / "arknights_data"
 JSONL_PATH = DATA_ROOT / "data.jsonl"
 
 # 人工逐帧视觉确认的混合状态拆分与脏标签修正映射（以 img_before 唯一路径为键）

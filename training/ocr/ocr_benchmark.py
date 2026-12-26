@@ -10,7 +10,7 @@
    噪声框数、以及单行 tight-crop `rec-only` 精确匹配率，同时输出词表与归一化元数据。
 
 用法：
-  nix develop .#training -c training/.venv/bin/python training/ocr_benchmark.py
+  nix develop .#training -c training/.venv/bin/python training/ocr/ocr_benchmark.py
 """
 
 from __future__ import annotations
@@ -27,10 +27,7 @@ import numpy as np
 from rapidocr import EngineType, LangDet, LangRec, ModelType, OCRVersion, RapidOCR
 
 ROOT = Path("training/data/arknights_data")
-OUT_JSON = Path(
-    "/home/j4ger/.config/orca/agy-sessions/c0a037846b9e007019ad46209e0b3c46"
-    "/brain/da1f4bb9-2dd7-441a-82b8-c3ed76d9c1d1/scratch/ocr_bench_strict.json"
-)
+OUT_JSON = Path("/tmp/ocr_bench_strict.json")
 
 # 字段断言类型：
 # - num_exact:     独立识别框内数值必须完全一致（仅允许剥离画面上真实存在的 `+` 按钮符号，绝不允许额外数字！）

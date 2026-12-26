@@ -1,4 +1,4 @@
-# 本地设计文档（不入库）
+# 本地设计文档（不入库，唯一权威规划源）
 /plan.md
 
 # nix
@@ -22,7 +22,7 @@ local.properties
 .cxx/
 captures/
 
-# training
+# python / training / collector
 .venv/
 __pycache__/
 *.pyc
@@ -33,27 +33,11 @@ runs/
 *.iml
 .DS_Store
 
-# 采集数据集（大文件，不入库）
+# 采集数据集与原始游戏解包数据（大文件或外部数据源，不入库）
 training/data/
-
-# 指纹库初版为设备相关生成物，策划后的正式 packs 才入库
-training/packs/
-
-# 训练冒烟产物与下载的原始 gamedata（可由脚本重新生成/下载）
-training/smoke/runs/
 training/gamedata/
-training/smoke/dataset/
-training/smoke/*.pt
 weights/
 
-# 感知素材（.tgt 内是游戏画面派生的亮度面）：本地采集、不入库，由 sync 推到设备。
-# screens.rules 例外：它是项目知识（哪个目标标识哪一屏），不是画面素材，要入库。
-# 注意写法：`training/perception`（整目录）会让 `!` 白名单失效——git 不重新包含
-# 被排除目录下的文件，必须排除「内容」而不是目录本身。
-training/perception/*
-!training/perception/screens.rules
-training/templates
-
-# 真机转储帧与截图（排查用，不入库）
+# 真机转储帧与排查截图（不入库）
 frame_*.png
 shots/

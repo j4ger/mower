@@ -2,39 +2,38 @@
 # 除草机 CLI 控制台（宿主机 ↔ App 直连，不依赖截图/模拟点击）。
 #
 # 设备与 adb 自动探测：DEV / ADB_BIN 环境变量可覆盖。
-#   DEV=e11d78a9 mowerctl.sh status
+#   DEV=192.168.240.112:5555 scripts/mowerctl.sh status
 #
 # 命令一览（机内落点 = ControlReceiver，见 docs/device/debugging.md）：
-#   mowerctl.sh status                 状态快照（阶段/轮数/理智/识别屏/帧数/停机原因）
-#   mowerctl.sh fail                   拉取最近一次停机现场（fail_*.txt + 几帧）
-#   mowerctl.sh screen                 当前识别屏 + 转储路径
-#   mowerctl.sh events [n]             机内事件流水（默认 20 条）
-#   mowerctl.sh farm_on | farm_off     刷理智模式（下次启动生效）
-#   mowerctl.sh sanity 171             入场理智
-#   mowerctl.sh rounds 3               最大轮数
-#   mowerctl.sh batch 3                连续作战批次次数（1=逐轮；需游戏内已开代理指挥）
-#   mowerctl.sh pause | resume         INTERACTIVE 暂停 / 恢复
+#   mowerctl.sh status                 状态快照（后端/任务/阶段/理智/识别屏/待关注数/停机原因）
+#   mowerctl.sh fail                   拉取最近一次停机现场（fail_*.txt + 最近几帧）
+#   mowerctl.sh screen                 当前识别屏 + 最近转储路径
+#   mowerctl.sh events [n]             机内事件流水（调试页同源，默认 20 条）
+#   mowerctl.sh shadow_on | shadow_off 开关影子模式（热更新免重加载 ONNX，只识别不点屏）
+#   mowerctl.sh plan [--stage 1-7]     热更新日常计划（支持 --stage / --no-recruit / --no-checkin / --no-farm）
+#   mowerctl.sh farm_on | farm_off     开关日常引擎（下次启动生效）
+#   mowerctl.sh sanity 135             入场理智初值（进关卡详情后由 PP-OCRv4 自动校准）
+#   mowerctl.sh rounds 10              刷理智最大轮数
+#   mowerctl.sh pause | resume         INTERACTIVE 暂停 / 恢复（恢复强制重同步）
 #   mowerctl.sh dump                   转储下一帧 PNG（adb pull 路径见 screen）
-#   mowerctl.sh grab <标签> [目录]      转储一帧并按标签拉到宿主机（采素材主力）
-#   mowerctl.sh reload                 就地重建农场（重读感知目标/屏幕规则/路由脚本）
-#   mowerctl.sh sync                   推送输入到设备并重建（采集迭代主通道）
-#   mowerctl.sh tap x y                立即注入点击
+#   mowerctl.sh grab <标签> [目录]      转储一帧并按标签拉到宿主机
+#   mowerctl.sh reload                 热更新日常计划（不重加载 ONNX Session）
+#   mowerctl.sh sync <overlay.json>    推送增量原型 overlay_prototypes.json 到设备外部覆盖目录
+#   mowerctl.sh tap x y                立即注入点击（无随机延迟）
 #   mowerctl.sh swipe x0 y0 x1 y1 ms   注入滑动
 #   mowerctl.sh back                   系统返回键
 #   mowerctl.sh ping                   无障碍真实可用性探测（probeBack）
-#   mowerctl.sh capture                一键完成授权并开始「单应用」捕获（自动拉起游戏）
+#   mowerctl.sh capture                一键走完授权并开始「单应用」捕获（自动拉起游戏）
 #   mowerctl.sh stop                   停止捕获
 #   mowerctl.sh logs [n]               最近 n 条 Mower 日志（默认 30）
 #   mowerctl.sh follow                 持续盯 logcat（Ctrl-C 退出）
 #   mowerctl.sh a11y                   检查/恢复无障碍声明（MIUI 抢占自愈）
 set -u
 
-# adb 探测：PATH → ANDROID_HOME → 报错（devShell 内 adb 一定在 PATH）
 ADB_BIN="${ADB_BIN:-$(command -v adb || true)}"
 [ -n "$ADB_BIN" ] || ADB_BIN="${ANDROID_HOME:-}/platform-tools/adb"
 [ -x "$ADB_BIN" ] || { echo "adb 未找到：进入 nix devShell 或设置 ADB_BIN" >&2; exit 1; }
 
-# 设备探测：未设 DEV 时取第一台在线设备
 DEV="${DEV:-}"
 if [ -z "$DEV" ]; then
   DEV=$("$ADB_BIN" devices | awk '$2=="device"{print $1; exit}')
@@ -46,8 +45,6 @@ PKG="dev.j4ger.mower"
 CTRL="dev.j4ger.mower.CTRL"
 RECV="$PKG/.input.ControlReceiver"
 SELF="$PKG/dev.j4ger.mower.accessibility.MowerAccessibilityService"
-MIUI="com.miui.securitycenter/com.miui.gamebooster.gbservices.AntiMsgAccessibilityService"
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 EXT="/sdcard/Android/data/$PKG/files"
 
 bc() { "${A[@]}" shell am broadcast -n "$RECV" -a "$CTRL" "$@" >/dev/null; }
@@ -72,15 +69,13 @@ cmd="${1:-status}"
 shift || true
 
 case "$cmd" in
-  status)  bc --es cmd status; sleep 1
+  status)  bc --es cmd status; sleep 0.6
            "${A[@]}" shell logcat -d -s Mower:I | grep "status:" | tail -1 ;;
-  screen)  bc --es cmd screen; sleep 1
+  screen)  bc --es cmd screen; sleep 0.6
            "${A[@]}" shell logcat -d -s Mower:I | grep "screen:" | tail -1 ;;
-  events)  bc --es cmd events ${1:+--ei value "$1"}; sleep 1
+  events)  bc --es cmd events ${1:+--ei value "$1"}; sleep 0.6
            "${A[@]}" shell logcat -d -s Mower:I | grep "events:" | tail -"${1:-20}" ;;
   fail)
-    # 拉取最近一次停机现场（fail_*.txt + 随附几帧）——排查停机原因的第一现场。
-    # 停机时由 App 自动落盘（见 CaptureService.dumpFailureContext），不必再靠复现。
     local_dir="${TMPDIR:-/tmp}/mower-fail"
     mkdir -p "$local_dir"
     newest=$("${A[@]}" shell ls -t "$EXT/fail_"'*.txt' 2>/dev/null | head -1 | tr -d '\r')
@@ -91,23 +86,36 @@ case "$cmd" in
     done
     echo "失败现场 → $local_dir"
     cat "$local_dir/$base.txt" 2>/dev/null ;;
-  farm_on)     bc --es cmd farm_on && echo "farm mode ON（下次启动生效）" ;;
-  farm_off)    bc --es cmd farm_off && echo "farm mode OFF" ;;
+  shadow_on)   bc --es cmd shadow_on && echo "影子模式 ON（只识别不点屏，免重载热更）" ;;
+  shadow_off)  bc --es cmd shadow_off && echo "影子模式 OFF（恢复自动执行，免重载热更）" ;;
+  plan)
+    args=(--es cmd plan)
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --stage)      args+=(--es stage "${2:?缺少关卡号}"); shift 2 ;;
+        --recruit)    args+=(--ez recruit true); shift ;;
+        --no-recruit) args+=(--ez recruit false); shift ;;
+        --checkin)    args+=(--ez checkin true); shift ;;
+        --no-checkin) args+=(--ez checkin false); shift ;;
+        --farm)       args+=(--ez farm true); shift ;;
+        --no-farm)    args+=(--ez farm false); shift ;;
+        *) echo "未知 plan 参数: $1" >&2; exit 1 ;;
+      esac
+    done
+    bc "${args[@]}" && echo "日常计划已热更新" ;;
+  farm_on)     bc --es cmd farm_on && echo "日常模式 ON（下次启动生效）" ;;
+  farm_off)    bc --es cmd farm_off && echo "日常模式 OFF（切回 M1 帧回环）" ;;
   sanity)      bc --es cmd sanity --ei value "${1:-30}" && echo "sanity=${1:-30}" ;;
   rounds)      bc --es cmd rounds --ei value "${1:-10}" && echo "rounds=${1:-10}" ;;
-  batch)       bc --es cmd batch --ei value "${1:-1}" && echo "batch=${1:-1}（1=逐轮；需游戏内已开代理指挥）" ;;
   pause)       bc --es cmd pause && echo "已暂停（INTERACTIVE：帧流关断）" ;;
-  resume)      bc --es cmd resume && echo "已恢复（重同步）" ;;
+  resume)      bc --es cmd resume && echo "已恢复（强制重同步）" ;;
   dump)        bc --es cmd dump && echo "已请求转储，路径见: $0 screen / events" ;;
   grab)
-    # 采集一步：转储一帧 → 按标签拉到宿主机 → 删掉设备上的源帧。
-    # 目标素材收集的主力命令（docs/device/debugging.md §感知素材 第 1 步）。
     label="${1:?用法: mowerctl.sh grab <标签> [输出目录]}"
     outdir="${2:-/tmp/mower-frames}"
     mkdir -p "$outdir"
     bc --es cmd dump
     sleep 1.5
-    # 路径只有 screen 命令会回报（dump 本身不打日志），故转储后再问一次状态。
     "${A[@]}" shell logcat -c >/dev/null 2>&1
     bc --es cmd screen
     path=""
@@ -122,53 +130,28 @@ case "$cmd" in
       echo "拉取失败：$path" >&2; exit 1; }
     "${A[@]}" shell rm -f "$path" >/dev/null 2>&1
     echo "$outdir/$label.png" ;;
-  reload)      bc --es cmd reload && echo "农场已重建（感知目标/屏幕规则/路由脚本重新加载）" ;;
+  reload)      bc --es cmd reload && echo "日常计划已热更新（免重加载 ONNX）" ;;
   sync)
-    # 采集迭代主通道：把仓库里的输入推到设备外部目录并就地重建，
-    # 换目标/改规则不必重装 APK（外部目录优先，见 CaptureService.readTargets 等）。
-    if [ -f "$ROOT/app/src/main/assets/task_1_7.lua" ]; then
-      "${A[@]}" push "$ROOT/app/src/main/assets/task_1_7.lua" "$EXT/task_1_7.lua" >/dev/null
-      echo "已推送 task_1_7.lua"
-    fi
-    # 感知素材与规则（ADR-0004）：目标 .tgt + screens.rules。
-    # 先清空设备侧目录，否则删掉的素材会残留在设备上继续生效，排查时极易误判。
-    pdir="$ROOT/training/perception"
-    if ls "$pdir"/targets/*.tgt >/dev/null 2>&1; then
-      "${A[@]}" shell rm -rf "$EXT/perception" >/dev/null
-      "${A[@]}" shell mkdir -p "$EXT/perception/targets" >/dev/null
-      for f in "$pdir"/targets/*.tgt; do
-        "${A[@]}" push "$f" "$EXT/perception/targets/" >/dev/null
-      done
-      echo "已推送 perception/targets（$(ls "$pdir"/targets/*.tgt | wc -l) 个目标）"
-      if [ -f "$pdir/screens.rules" ]; then
-        "${A[@]}" push "$pdir/screens.rules" "$EXT/perception/screens.rules" >/dev/null
-        echo "已推送 perception/screens.rules"
-      else
-        echo "警告：$pdir/screens.rules 不存在，设备上会保留旧规则" >&2
-      fi
-    else
-      echo "未找到感知素材（$pdir/targets），跳过推送" >&2
-    fi
-    bc --es cmd reload; sleep 1
-    "${A[@]}" shell logcat -d -s Mower:I | grep -E "农场已重建|目标|规则|route=" | tail -3 ;;
+    overlay="${1:?用法: mowerctl.sh sync <overlay_prototypes.json>}"
+    [ -f "$overlay" ] || { echo "文件不存在：$overlay" >&2; exit 1; }
+    "${A[@]}" shell mkdir -p "$EXT/models/ui_encoder" >/dev/null
+    "${A[@]}" push "$overlay" "$EXT/models/ui_encoder/overlay_prototypes.json" >/dev/null
+    echo "已推送 overlay_prototypes.json（下次建流加载外部模型目录时生效）" ;;
   tap)         bc --es cmd tap --ei x "${1:-0}" --ei y "${2:-0}" && echo "tap(${1:-0},${2:-0})" ;;
   swipe)       bc --es cmd swipe --ei x0 "${1:-0}" --ei y0 "${2:-0}" --ei x1 "${3:-0}" \
                    --ei y1 "${4:-0}" --ei ms "${5:-300}" && echo "swipe($1,$2→$3,$4 ${5:-300}ms)" ;;
   back)        bc --es cmd back && echo "back dispatched" ;;
-  ping)        bc --es cmd ping; sleep 1
+  ping)        bc --es cmd ping; sleep 0.6
                "${A[@]}" shell logcat -d -s Mower:I | grep "ping:" | tail -2 ;;
   capture)
-    # 一条命令跑完「拉起面板 → 授权 → 选单应用捕获」，省掉每次重启的 5 步手工操作。
-    # 单应用捕获的意义：我们的状态边框/面板是系统 overlay，整屏捕获会把它们一起录进
-    # 帧里污染指纹（且边框颜色随 FSM 状态变），单应用捕获天然把它们排除在外。
     echo "[1/4] 拉起面板"
     "${A[@]}" shell am start -n "$PKG/.MainActivity" >/dev/null
     sleep 3
-    echo "[2/4] 点开始（农场模式=开始除草）"
+    echo "[2/4] 点开始（日常模式=开始除草）"
     tap_node text "开始除草" || tap_node text "开始捕获"
     sleep 3
     echo "[3/4] 授权弹窗：选「共享一个应用」→ 下一步"
-    "${A[@]}" shell input tap 784 1844   # 展开「应用范围」下拉
+    "${A[@]}" shell input tap 784 1844
     sleep 2
     tap_node text "共享一个应用"
     sleep 2
@@ -177,7 +160,7 @@ case "$cmd" in
     echo "[4/4] 选捕获目标：明日方舟"
     tap_node content-desc "明日方舟"
     sleep 8
-    bc --es cmd status; sleep 1
+    bc --es cmd status; sleep 0.6
     "${A[@]}" shell logcat -d -s Mower:I | grep "status:" | tail -1 ;;
   stop)        bc --es cmd stop && echo "stopped" ;;
   logs)        "${A[@]}" shell logcat -d -s Mower:I | tail -"${1:-30}" ;;
@@ -185,8 +168,7 @@ case "$cmd" in
   a11y)
     cur=$("${A[@]}" shell settings get secure enabled_accessibility_services | tr -d '\r')
     if [[ "$cur" != *"$SELF"* ]]; then
-      # 实测 MIUI 会吞掉「本服务:MIUI 服务」的组合写法（只剩 MIUI），
-      # 只写自己才生效；gamebooster 那条本就会抢 a11y，丢掉反而省事。
+      # 实测 MIUI 会吞掉「本服务:MIUI 服务」的组合写法，只写自己才生效
       "${A[@]}" shell settings put secure enabled_accessibility_services "$SELF" >/dev/null
       "${A[@]}" shell settings put secure accessibility_enabled 1 >/dev/null
       sleep 1

@@ -12,8 +12,8 @@
    `rec-only` 理智 ROI、以及纯连通域 `det + rec` 端到端召回。
 
 用法：
-  python training/export_ocr_v4.py
-  python training/export_ocr_v4.py --src-dir /path/to/rapidocr/models
+  python training/ocr/export_ocr_v4.py
+  python training/ocr/export_ocr_v4.py --src-dir /path/to/rapidocr/models
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ REC_NAME = "ch_PP-OCRv4_rec_mobile.onnx"
 DICT_NAME = "ppocr_keys_v1.txt"
 META_NAME = "ocr_meta.json"
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_OUT_DIR = REPO_ROOT / "app/src/main/assets/models/ocr"
 
 
