@@ -59,7 +59,13 @@ impl Pos {
         match self {
             Pos::Px { x, y } => (*x as f64 / NAV_BASE_W as f64, *y as f64 / NAV_BASE_H as f64),
             Pos::Rel { anchor, dx, dy } => {
-                let s = fw.min(fh) as f64;
+                // 横屏匹配 Unity CanvasScaler(Expand, 16:9)：宽屏（>=16:9）退化为 fh，
+                // 窄横屏（如 4:3 平板）按宽 * 9/16 等比缩放，使按钮框体跨宽高比命中中心。
+                let s = if fw > fh {
+                    (fh as f64).min(fw as f64 * 9.0 / 16.0)
+                } else {
+                    fw.min(fh) as f64
+                };
                 let ax = match anchor.chars().next() {
                     Some('l') => 0.0,
                     Some('r') => fw as f64,
@@ -166,6 +172,8 @@ pub enum NavAct {
     /// 点「语义目标」：安全壳在帧上现场定位模板再点解算位置，未命中即守卫失败。
     /// x/y 只是基准像素先验（搜索中心），**绝不盲点**——ADR-0003。
     TapTpl { name: &'static str, x: u32, y: u32 },
+    /// 系统返回键（用于从子地图/子终端安全退回终端主页，不依赖左上角返回按钮像素位置）。
+    Back,
 }
 
 impl NavAct {
@@ -185,6 +193,7 @@ impl NavAct {
                 name: name.to_string(),
                 prior: (x as f64 / NAV_BASE_W as f64, y as f64 / NAV_BASE_H as f64),
             },
+            NavAct::Back => RouteAct::Act(Action::Back),
         }
     }
 }
@@ -403,7 +412,7 @@ pub struct TaskDef {
     pub budget_gates: &'static [&'static str],
 }
 
-/// 1-7 刷理智任务（唯一已注册任务；新任务 = 新 TaskDef + 注册表加一行）。
+/// 1-7 刷理智任务（旧版模板路径兼容保留）。
 pub static FARM_1_7: TaskDef = TaskDef {
     name: "farm_1_7",
     nav: NAV_1_7,
@@ -416,10 +425,81 @@ pub static FARM_1_7: TaskDef = TaskDef {
     complete_screens: &[],
 };
 
+/// 「续刷上次作战」转移表（MowerUIEncoder v1.1 规范屏名 + Unity CanvasScaler 实测标定锚点）。
+///
+/// 为什么选「前往上一次作战」作为主线默认刷图任务：
+/// - 零 `.tgt` 模板依赖、零关卡地图节点偏移问题，适用于任意主线/活动/资源本；
+/// - 全部点击位均经 4:3 / 16:9 / 20:9 / 21:9 / 真机 2656×1220 五档宽高比核验命中按钮中心；
+/// - 理智扣费由 `budget_gates` 按 `config.cost_per_round` 动态把关，不写死 1-7 的 6 理智。
+pub static NAV_LAST_STAGE: &[Transition] = &[
+    // 主页 → 终端
+    Transition {
+        from: "home", when: Cond::Always,
+        act: NavAct::Tap { pos: rel("rt", -400, 330) }, to: "terminal", settle_ms: 2500,
+    },
+    // 终端 → 右下「前往上一次作战」（居中偏右锚定，跨宽高比稳定）
+    Transition {
+        from: "terminal", when: Cond::Always,
+        act: NavAct::Tap { pos: rel("cb", 656, -199) }, to: "stage_detail", settle_ms: 3000,
+    },
+    // 若落在子地图或子终端页（抽屉已关闭），用系统返回键退回终端再走「前往上一次作战」
+    Transition {
+        from: "stage_map", when: Cond::Always,
+        act: NavAct::Back, to: "terminal", settle_ms: 2500,
+    },
+    Transition {
+        from: "chapter_cover", when: Cond::Always,
+        act: NavAct::Back, to: "terminal_main_theme", settle_ms: 2000,
+    },
+    Transition {
+        from: "terminal_main_theme", when: Cond::Always,
+        act: NavAct::Back, to: "terminal", settle_ms: 2000,
+    },
+    Transition {
+        from: "terminal_resources", when: Cond::Always,
+        act: NavAct::Back, to: "terminal", settle_ms: 2000,
+    },
+    Transition {
+        from: "terminal_side_story", when: Cond::Always,
+        act: NavAct::Back, to: "terminal", settle_ms: 2000,
+    },
+    Transition {
+        from: "terminal_permanent", when: Cond::Always,
+        act: NavAct::Back, to: "terminal", settle_ms: 2000,
+    },
+    Transition {
+        from: "terminal_routine", when: Cond::Always,
+        act: NavAct::Back, to: "terminal", settle_ms: 2000,
+    },
+    // 关卡详情抽屉 → 蓝色「开始行动」
+    Transition {
+        from: "stage_detail", when: Cond::Always,
+        act: NavAct::Tap { pos: rel("rb", -194, -86) }, to: "squad_prebattle", settle_ms: 3500,
+    },
+    // 编队确认 → 橙色「开始行动」（居中锚定，零模板依赖）
+    Transition {
+        from: "squad_prebattle", when: Cond::Always,
+        act: NavAct::Tap { pos: rel("cc", 644, 203) }, to: "battle_running", settle_ms: 4000,
+    },
+];
+
+/// 「续刷上次作战」任务（MowerUIEncoder v1.1 主线默认任务）。
+pub static FARM_LAST_STAGE: TaskDef = TaskDef {
+    name: "farm_last_stage",
+    nav: NAV_LAST_STAGE,
+    wait_screens: &["battle_running"],
+    dismiss_screens: &["battle_result_win"],
+    dismiss_tap: rel("ct", 0, 180),
+    done_screens: &["stage_detail", "stage_map", "home"],
+    budget_gates: &["stage_detail", "squad_prebattle", "sanity_refill_potion"],
+    complete_screens: &[],
+};
+
 /// 任务注册表：UniFFI 按 id 选取；未注册任务拒绝启动（宁停不乱点）。
 pub fn task_def(id: &str) -> Option<&'static TaskDef> {
     match id {
         "farm_1_7" => Some(&FARM_1_7),
+        "farm_last_stage" => Some(&FARM_LAST_STAGE),
         _ => None,
     }
 }
@@ -770,6 +850,37 @@ impl FarmFSM {
                 note: format!(
                     "高危拦截({}) → FAIL_SAFE（宁停不乱点）",
                     obs.screen.unwrap_or("danger_flag")
+                ),
+            };
+        }
+        // 理智恢复弹窗（理智药）：未开启代充时直接正常收工，绝不尝试点确认或当未知屏乱按返回
+        if self.phase != Phase::Done
+            && self.phase != Phase::FailSafe
+            && obs.screen == Some("sanity_refill_potion")
+            && !self.config.allow_refill
+        {
+            self.stop_reason = Some(StopReason::BudgetExhausted);
+            self.phase = Phase::Done;
+            return Decision {
+                action: Action::DoNothing,
+                note: "检测到理智恢复弹窗且未开启代充 → 正常收工".into(),
+            };
+        }
+        // 代理指挥失误弹窗或战斗失败：立即 FAIL_SAFE 停机，绝不猜测重打
+        if self.phase != Phase::Done
+            && self.phase != Phase::FailSafe
+            && matches!(
+                obs.screen,
+                Some("battle_proxy_mistake_dialog" | "battle_result_fail")
+            )
+        {
+            self.stop_reason = Some(StopReason::BattleTimeout);
+            self.phase = Phase::FailSafe;
+            return Decision {
+                action: Action::PauseCapture,
+                note: format!(
+                    "代理失误/作战失败({}) → FAIL_SAFE（宁停不乱点）",
+                    obs.screen.unwrap_or("battle_fail")
                 ),
             };
         }
@@ -1224,6 +1335,22 @@ pub struct TargetBlob {
     pub bytes: Vec<u8>,
 }
 
+/// `stage_detail` 右上角理智数字 ROI（归一化 `[x0, y0, x1, y1]`）。
+///
+/// 为什么选 `stage_detail` 而非主页作为主校准位：主页主题/看板娘会移动或遮挡理智区，
+/// 而 `stage_detail` 右上角 `cur/max` 固定锚定在右上角（避开左侧大脑图标），
+/// 经 4:3 / 16:9 / 20:9 / 21:9 / 真机 2656×1220 五档宽高比实测均完整包住数字。
+pub fn stage_detail_sanity_roi(fw: u32, fh: u32) -> [f32; 4] {
+    let w = fw.max(1) as f32;
+    let h = fh.max(1) as f32;
+    let u = h.min(w * 9.0 / 16.0);
+    let x0 = ((w - 0.215 * u) / w).clamp(0.0, 1.0);
+    let x1 = ((w - 0.015 * u) / w).clamp(0.0, 1.0);
+    let y0 = (0.020 * u / h).clamp(0.0, 1.0);
+    let y1 = (0.085 * u / h).clamp(0.0, 1.0);
+    [x0, y0, x1, y1]
+}
+
 enum PerceptionBackend {
     Targets {
         targets: crate::percept::TargetSet,
@@ -1231,6 +1358,7 @@ enum PerceptionBackend {
     },
     UiModel {
         encoder: crate::ui_encoder::UiEncoder,
+        ocr: Option<crate::ocr::OcrEngine>,
         shadow_mode: bool,
     },
 }
@@ -1285,7 +1413,8 @@ impl FarmEngine {
         })
     }
 
-    /// 新主线构造：直接以 MowerUIEncoder v1.1 ONNX 作为视觉感知层（零模板、零 Lua 依赖）。
+    /// 新主线构造：直接以 MowerUIEncoder v1.1 ONNX 作为视觉感知层（零模板、零 Lua 依赖），
+    /// 可选挂载 PP-OCRv4_mobile（`ocr_dir` 非空时在 `stage_detail` 自动校准理智，加载失败降级为不启用）。
     /// `shadow_mode = true` 时每帧仅运行识别与高危检测并输出诊断日志，绝不注入点击。
     #[uniffi::constructor]
     pub fn new_with_ui_encoder(
@@ -1294,17 +1423,28 @@ impl FarmEngine {
         now_ms: u64,
         ort_lib_path: String,
         model_dir: String,
+        ocr_dir: Option<String>,
         shadow_mode: bool,
     ) -> Result<Self, FarmError> {
         let def = task_def(&task).ok_or(FarmError::UnknownTask)?;
-        let encoder = crate::ui_encoder::UiEncoder::new(ort_lib_path, model_dir)
+        let encoder = crate::ui_encoder::UiEncoder::new(ort_lib_path.clone(), model_dir)
             .map_err(|e| FarmError::BadPercept(e.to_string()))?;
+        let ocr = match ocr_dir {
+            Some(dir) if !dir.is_empty() => match crate::ocr::OcrEngine::new(ort_lib_path, dir) {
+                Ok(engine) => Some(engine),
+                Err(e) => {
+                    eprintln!("mower-core: OCR 初始化失败，降级为仅 UI 模型: {e}");
+                    None
+                }
+            },
+            _ => None,
+        };
         let router: Box<dyn Router> = Box::new(StaticRouter::new(def));
         let backend = if shadow_mode { "ui_encoder_shadow" } else { "ui_encoder" };
         Ok(FarmEngine {
             inner: Mutex::new(FarmFSM::with_router(def, config, now_ms, router)),
             backend,
-            perception: PerceptionBackend::UiModel { encoder, shadow_mode },
+            perception: PerceptionBackend::UiModel { encoder, ocr, shadow_mode },
         })
     }
 
@@ -1319,10 +1459,11 @@ impl FarmEngine {
             PerceptionBackend::Targets { targets, rules } => {
                 format!("{} 目标 / {} 屏", targets.len(), rules.screens().len())
             }
-            PerceptionBackend::UiModel { encoder, shadow_mode } => {
+            PerceptionBackend::UiModel { encoder, ocr, shadow_mode } => {
                 format!(
-                    "{}{}",
+                    "{}{}{}",
                     encoder.summary(),
+                    if ocr.is_some() { " + PP-OCRv4" } else { "" },
                     if *shadow_mode { " [SHADOW]" } else { "" }
                 )
             }
@@ -1374,7 +1515,7 @@ impl FarmEngine {
                 let view = crate::percept::PerceptView { frame: f, set: targets };
                 self.on_obs_impl(got.screen, changed, now_ms, false, Some(view), Vec::new())
             }
-            PerceptionBackend::UiModel { encoder, shadow_mode } => {
+            PerceptionBackend::UiModel { encoder, ocr, shadow_mode } => {
                 let pred = match encoder.classify_rgba_slice(&frame, width, height) {
                     Ok(p) => p,
                     Err(e) => {
@@ -1388,11 +1529,27 @@ impl FarmEngine {
                         );
                     }
                 };
+                // 仅在安全且位于 `stage_detail` 时跑一次轻量 rec-only OCR 自动校准理智，
+                // 让预算闸在点「开始行动」之前拿到游戏画面里的真实理智值。
+                let mut ocr_note = String::new();
+                if !pred.is_danger && pred.screen.as_deref() == Some("stage_detail") {
+                    if let Some(ocr_engine) = ocr {
+                        let roi = stage_detail_sanity_roi(width, height);
+                        if let Ok(line) = ocr_engine.rec_roi_rgba(&frame, width, height, roi) {
+                            if line.score >= 0.85 {
+                                if let Some((cur, max)) = crate::ocr::parse_sanity_text(&line.text) {
+                                    self.inner.lock().unwrap().calibrate_sanity(cur);
+                                    ocr_note = format!(" ocr={cur}/{max}({:.1}ms)", line.infer_ms);
+                                }
+                            }
+                        }
+                    }
+                }
                 if *shadow_mode {
                     let fsm = self.inner.lock().unwrap();
                     let tag = if pred.is_danger { " [DANGER_VETO]" } else { "" };
                     let note = format!(
-                        "shadow: {} (raw={} sim={:.3} 2nd={}@{:.3} dng={:.2} load={:.2} {:.1}ms){tag}",
+                        "shadow: {} (raw={} sim={:.3} 2nd={}@{:.3} dng={:.2} load={:.2} {:.1}ms){ocr_note}{tag}",
                         pred.screen.as_deref().unwrap_or("UNKNOWN"),
                         pred.raw_state,
                         pred.similarity,
@@ -1414,15 +1571,21 @@ impl FarmEngine {
                     );
                     return tick_of(&fsm, Decision { action: Action::Wait { ms: 500 }, note }, pred.screen.as_deref());
                 }
-                let mapped = pred
-                    .screen
-                    .as_deref()
-                    .map(|s| crate::ui_encoder::map_encoder_state_to_nav(s).to_string());
+                // 旧版 farm_1_7 使用历史屏名（maintheme/squad/battle/settlement）；
+                // 新主线任务（如 farm_last_stage）直接消费 MowerUIEncoder 规范状态名。
+                let legacy_nav = self.inner.lock().unwrap().def.name == "farm_1_7";
+                let mapped = pred.screen.as_deref().map(|s| {
+                    if legacy_nav {
+                        crate::ui_encoder::map_encoder_state_to_nav(s).to_string()
+                    } else {
+                        s.to_string()
+                    }
+                });
                 let mut tick = self.on_obs_impl(mapped, changed, now_ms, pred.is_danger, None, Vec::new());
                 // 面板与日志保留规范状态名 + 置信度，便于实机排错
                 tick.screen = pred.screen;
                 tick.note = format!(
-                    "{} [sim={:.2} dng={:.2} {:.1}ms]",
+                    "{} [sim={:.2} dng={:.2} {:.1}ms{ocr_note}]",
                     tick.note, pred.similarity, pred.is_danger_or_pay, pred.infer_ms
                 );
                 tick
@@ -2900,18 +3063,16 @@ mod batch_tests {
 mod coord_tests {
     use super::*;
 
-    /// 锚定坐标的**意图**：界面框体在别的宽高比上仍落在"相对同一条边"的位置。
+    /// 锚定坐标的**意图**：界面框体在任意宽高比上按 Unity CanvasScaler(Expand, 16:9) 锚定。
     ///
-    /// 这条测试锁的是性质而不是数字：`rel("rb", dx, dy)` 在任意尺寸下解出来都应是
-    /// `(fw - dx'·S, fh - dy'·S)`。若哪天有人把界面框体改回按宽高各自归一化，
-    /// 右侧按钮在 16:9 上会偏出 100px 量级（实测见 docs/device/debugging.md），
-    /// 而这批次设置滑轨的行距只有 88px——那时会静默点错行。
+    /// 宽屏（>=16:9）尺度退化为 fh，窄横屏（4:3 平板）按 fw * 9 / 16 等比缩放，
+    /// 确保按钮框体在 4:3 / 16:9 / 20:9 / 21:9 / 真机 2656×1220 全部命中按钮中心。
     #[test]
     fn anchored_positions_follow_the_edge_across_aspect() {
         let p = rel("rb", -158, -108); // 关卡页「开始行动」
         for (fw, fh) in [(2656u32, 1220u32), (2560, 1440), (2048, 1536), (1600, 720)] {
             let (nx, ny) = p.resolve(fw, fh);
-            let s = fw.min(fh) as f64;
+            let s = (fh as f64).min(fw as f64 * 9.0 / 16.0);
             let want_x = (fw as f64 - 158.0 / 1000.0 * s) / fw as f64;
             let want_y = (fh as f64 - 108.0 / 1000.0 * s) / fh as f64;
             assert!((nx - want_x).abs() < 1e-9 && (ny - want_y).abs() < 1e-9, "{fw}x{fh}");
@@ -2932,5 +3093,98 @@ mod coord_tests {
             assert!((nx - 1215.0 / 2656.0).abs() < 1e-9, "内容坐标不应随帧尺寸变化");
             assert!((ny - 350.0 / 1220.0).abs() < 1e-9);
         }
+    }
+}
+
+#[cfg(test)]
+mod farm_last_stage_tests {
+    use super::*;
+
+    fn at(f: &mut FarmFSM, screen: &str, now: &mut u64) -> Decision {
+        *now += 5_000;
+        f.on_obs(Obs { screen: Some(screen), changed: true, now_ms: *now }, *now)
+    }
+
+    /// 端到端完整一轮：home → terminal → stage_detail → squad_prebattle → battle_running → battle_result_win → stage_detail。
+    #[test]
+    fn full_round_happy_path_uses_canonical_states() {
+        let mut f = FarmFSM::new(
+            &FARM_LAST_STAGE,
+            FarmConfig { cost_per_round: 18, max_rounds: 2, initial_count: Some(40), ..Default::default() },
+            0,
+        );
+        f.set_frame_dims(1920, 1080);
+        let mut now = 0u64;
+
+        let d1 = at(&mut f, "home", &mut now);
+        assert!(matches!(d1.action, Action::Tap { .. }), "home 应点终端: {:?}", d1);
+        assert!(d1.note.contains("terminal"));
+
+        let d2 = at(&mut f, "terminal", &mut now);
+        assert!(matches!(d2.action, Action::Tap { .. }), "terminal 应点前往上一次作战: {:?}", d2);
+        assert!(d2.note.contains("stage_detail"));
+
+        let d3 = at(&mut f, "stage_detail", &mut now);
+        assert!(matches!(d3.action, Action::Tap { .. }), "stage_detail 应点开始行动: {:?}", d3);
+        assert!(d3.note.contains("squad_prebattle"));
+
+        let d4 = at(&mut f, "squad_prebattle", &mut now);
+        assert!(matches!(d4.action, Action::Tap { .. }), "squad_prebattle 应点橙色开始行动: {:?}", d4);
+        assert!(d4.note.contains("battle_running"));
+
+        let d5 = at(&mut f, "battle_running", &mut now);
+        assert!(matches!(d5.action, Action::Wait { .. }));
+        assert_eq!(f.phase, Phase::Wait);
+        assert_eq!(f.count_estimate(), Some(22));
+
+        let d6 = at(&mut f, "battle_result_win", &mut now);
+        assert!(matches!(d6.action, Action::Tap { .. }));
+        assert_eq!(f.phase, Phase::Dismiss);
+
+        // 结算返回 stage_detail：完成第 1 轮，切回 Nav
+        let d7 = at(&mut f, "stage_detail", &mut now);
+        assert_eq!(f.rounds_done(), 1);
+        assert_eq!(f.phase, Phase::Nav);
+        assert_eq!(d7.action, Action::DoNothing);
+
+        // 下一帧仍在 stage_detail（剩 22 >= 18），继续打第 2 轮
+        let d8 = at(&mut f, "stage_detail", &mut now);
+        assert!(matches!(d8.action, Action::Tap { .. }), "第 2 轮应直接从 stage_detail 开打");
+    }
+
+    /// 遇到理智药恢复弹窗且未开代充 → 立即干净收工（BudgetExhausted），绝不点确认。
+    #[test]
+    fn sanity_refill_potion_stops_cleanly_when_refill_disabled() {
+        let mut f = FarmFSM::new(&FARM_LAST_STAGE, FarmConfig { allow_refill: false, ..Default::default() }, 0);
+        let mut now = 0u64;
+        let d = at(&mut f, "sanity_refill_potion", &mut now);
+        assert_eq!(f.phase, Phase::Done);
+        assert_eq!(f.stop_reason(), Some(StopReason::BudgetExhausted));
+        assert_eq!(d.action, Action::DoNothing);
+    }
+
+    /// 代理指挥失误或战斗失败 → 立即 FAIL_SAFE 停机。
+    #[test]
+    fn proxy_mistake_and_battle_fail_trigger_immediate_failsafe() {
+        for bad in ["battle_proxy_mistake_dialog", "battle_result_fail"] {
+            let mut f = FarmFSM::new(&FARM_LAST_STAGE, FarmConfig::default(), 0);
+            let mut now = 0u64;
+            at(&mut f, "battle_running", &mut now);
+            assert_eq!(f.phase, Phase::Wait);
+            let d = at(&mut f, bad, &mut now);
+            assert_eq!(f.phase, Phase::FailSafe, "{bad} 必须立即停机");
+            assert_eq!(d.action, Action::PauseCapture);
+            assert_eq!(f.stop_reason(), Some(StopReason::BattleTimeout));
+        }
+    }
+
+    /// 子地图抽屉未打开时：stage_map → Back → terminal → 前往上一次作战。
+    #[test]
+    fn stage_map_recovers_via_back_to_terminal() {
+        let mut f = FarmFSM::new(&FARM_LAST_STAGE, FarmConfig::default(), 0);
+        let mut now = 0u64;
+        let d = at(&mut f, "stage_map", &mut now);
+        assert_eq!(d.action, Action::Back);
+        assert!(d.note.contains("terminal"));
     }
 }

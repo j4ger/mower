@@ -478,18 +478,24 @@ class CaptureService : Service() {
             runCatching { System.loadLibrary("onnxruntime") }
                 .onFailure { Log.w(TAG, "System.loadLibrary(onnxruntime) failed: ${it.message}") }
             val ortLib = "libonnxruntime.so"
+            val ocrDir = ensureOcrModelDir()
             val shadow = RuntimeBus.state.value.uiShadowMode
             val driver = dev.j4ger.mower.core.FarmDriver.fromUiEncoder(
-                task = TASK_FARM_1_7,
+                task = TASK_FARM_LAST_STAGE,
                 config = config,
                 ortLibPath = ortLib,
                 modelDir = modelDir.absolutePath,
+                ocrDir = ocrDir?.absolutePath,
                 shadowMode = shadow,
                 dispatch = ::dispatchFarmAction,
                 onProgress = onProgress,
             )
             if (driver.available) {
-                Log.i(TAG, "使用 MowerUIEncoder 感知模型: dir=${modelDir.absolutePath} shadow=$shadow")
+                Log.i(
+                    TAG,
+                    "使用 MowerUIEncoder 感知模型: dir=${modelDir.absolutePath} " +
+                        "ocr=${ocrDir?.absolutePath ?: "off"} shadow=$shadow",
+                )
                 return driver
             }
             Log.w(TAG, "MowerUIEncoder 初始化失败，尝试回退旧版目标素材路径")
@@ -514,18 +520,33 @@ class CaptureService : Service() {
     }
 
     /** 将 APK `assets/models/ui_encoder/` 解压缓存到私有目录，供 Rust `ort` 直接按文件路径 mmap/加载。 */
-    private fun ensureUiModelDir(): java.io.File? {
-        val required = listOf("model_meta.json", "prototypes.bin", "mower_ui_encoder_fp32.onnx")
-        // 允许外部目录热替换（adb push 到 files/models/ui_encoder/）
-        val extDir = getExternalFilesDir(null)?.resolve("models/ui_encoder")
+    private fun ensureUiModelDir(): java.io.File? = ensureModelAssetsDir(
+        subDir = "models/ui_encoder",
+        required = listOf("model_meta.json", "prototypes.bin", "mower_ui_encoder_fp32.onnx"),
+    )
+
+    /** 将 APK `assets/models/ocr/`（PP-OCRv4_mobile）解压缓存到私有目录。 */
+    private fun ensureOcrModelDir(): java.io.File? = ensureModelAssetsDir(
+        subDir = "models/ocr",
+        required = listOf(
+            "ocr_meta.json",
+            "ppocr_keys_v1.txt",
+            "ch_PP-OCRv4_det_mobile.onnx",
+            "ch_PP-OCRv4_rec_mobile.onnx",
+        ),
+    )
+
+    private fun ensureModelAssetsDir(subDir: String, required: List<String>): java.io.File? {
+        // 允许外部目录热替换（adb push 到 files/<subDir>/）
+        val extDir = getExternalFilesDir(null)?.resolve(subDir)
         if (extDir != null && required.all { extDir.resolve(it).isFile }) {
             return extDir
         }
-        val dstDir = java.io.File(filesDir, "models/ui_encoder")
+        val dstDir = java.io.File(filesDir, subDir)
         return runCatching {
             dstDir.mkdirs()
             for (name in required) {
-                val assetPath = "models/ui_encoder/$name"
+                val assetPath = "$subDir/$name"
                 val dst = java.io.File(dstDir, name)
                 val assetSize = runCatching { assets.openFd(assetPath).use { it.length } }.getOrDefault(-1L)
                 if (!dst.isFile || dst.length() == 0L || (assetSize > 0L && dst.length() != assetSize)) {
@@ -536,7 +557,7 @@ class CaptureService : Service() {
             }
             dstDir
         }.onFailure {
-            Log.e(TAG, "解压 UI 模型资源失败: ${it.message}")
+            Log.e(TAG, "解压模型资源($subDir)失败: ${it.message}")
         }.getOrNull()
     }
 
@@ -985,6 +1006,7 @@ class CaptureService : Service() {
         private const val FARM_BATTLE_TIMEOUT_MS = 240_000uL
         /** 已注册任务 id（mower-core 任务注册表，见 farm.rs） */
         private const val TASK_FARM_1_7 = "farm_1_7"
+        private const val TASK_FARM_LAST_STAGE = "farm_last_stage"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         const val EXTRA_GAME_PACKAGE = "game_package"

@@ -156,6 +156,7 @@ class FarmDriver private constructor(
             config: FarmConfig,
             ortLibPath: String,
             modelDir: String,
+            ocrDir: String?,
             shadowMode: Boolean,
             dispatch: (Action) -> Unit,
             onProgress: (FarmTick) -> Unit,
@@ -168,6 +169,7 @@ class FarmDriver private constructor(
                         nowMs = System.currentTimeMillis().toULong(),
                         ortLibPath = ortLibPath,
                         modelDir = modelDir,
+                        ocrDir = ocrDir,
                         shadowMode = shadowMode,
                     )
                 } catch (e: uniffi.mower_core.FarmException) {
