@@ -2,7 +2,11 @@
 
 ## 状态
 
-已采纳（感知层已落地）。前置：ADR-0002（状态驱动导航）、ADR-0003（任务表数据化 + 定位器管线）。
+**已被部分替代（2026-12-26，见 [ADR-0005](./0005-ui-encoder-v1.md) 与 [ADR-0006](./0006-v2-daily-pipeline-and-safety.md)）**：
+- **整屏身份判定与 `ScreenRules` 布尔规则引擎已被替代**：主感知路线改为 `MowerUIEncoder v1.1`（82 类规范屏名 + Head B 四维正交标志 + `base + overlay` 原型热更）与 `PP-OCRv4_mobile`（异步/按需 ROI `rec-only` 与 `det+rec`）；`PerceptionBackend::Targets` 与 `screens.rules` DSL 随 [ADR-0006](./0006-v2-daily-pipeline-and-safety.md) Phase 1 断开主路径并逐步移除。
+- **局部小控件匹配能力保留**：本文的局部模板匹配内核（NCC/MAD、mask、唯一性 margin 与「锚点 + 短边单位」几何）精简留用为纯局部小控件探针，仅用于代理指挥勾选框、红点、基建心情色条、售罄角标等无文字元素判定。
+
+（原历史状态）已采纳（感知层已落地）。前置：ADR-0002（状态驱动导航）、ADR-0003（任务表数据化 + 定位器管线）。
 
 实现位置：`mower-core/src/percept.rs`（Target/Hit/Miss、锚点+短边几何、金字塔 NCC + 亚像素、
 mask、唯一性 margin、屏幕规则、分层加载）、`training/collect/percept.py`（cut/frames/eval）、
