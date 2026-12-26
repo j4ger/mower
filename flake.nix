@@ -106,6 +106,23 @@
               echo "[mower] training shell: python ${pkgs.python312.version} / uv $(uv --version | awk '{print $2}')（PyTorch 请在 training/ 内 uv venv 安装）"
             '';
         };
+
+          # 数据采集：Python + uv + adb（供 Waydroid / 真机视觉采集与 MCP Server 使用；
+          # 如需无头嵌套合成器，直接使用宿主机系统的 weston）
+          collector = pkgs.mkShell {
+            name = "mower-collector";
+            packages = [
+              pkgs.python312
+              pkgs.uv
+              pkgs.android-tools
+            ];
+            shellHook = ''
+              export LD_LIBRARY_PATH="${lib.makeLibraryPath (with pkgs; [
+                stdenv.cc.cc zlib libxcb libx11 libxau libxdmcp libGL glib
+              ])}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+              echo "[mower] collector shell: python ${pkgs.python312.version} / uv $(uv --version | awk '{print $2}') / adb $(adb --version | head -n1 | awk '{print $NF}')"
+            '';
+          };
       });
     };
 }

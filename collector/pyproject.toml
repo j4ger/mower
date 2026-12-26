@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "arknights-collector"
+version = "0.1.0"
+description = "明日方舟（B服）通用视觉数据采集核心与专用 MCP Server（Waydroid / 真机 ADB）"
+requires-python = ">=3.12"
+dependencies = [
+    "imagehash>=4.3.1",
+    "mcp>=2.0.0",
+    "pillow>=11.0.0",
+    "rapidocr-onnxruntime>=1.4.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[project.scripts]
+arknights-collector-mcp = "arknights_collector.mcp_server:main"
+arknights-collector = "arknights_collector.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/arknights_collector"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
