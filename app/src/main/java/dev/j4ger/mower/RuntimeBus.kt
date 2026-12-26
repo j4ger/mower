@@ -49,8 +49,8 @@ data class RuntimeState(
     val stopHint: String? = null,
     /// 游戏内置「连续作战」批次次数（1 = 逐轮；下次启动生效）
     val batchSize: Int = 1,
-    /** 指纹库是否加载成功（false = 农场模式不可用，已降级回环）。 */
-    val farmAvailable: Boolean = false,
+    /** 感知模型/素材是否可用（APK 已内置 MowerUIEncoder v1.1，默认就绪；启动加载失败时由 CaptureService 置 false）。 */
+    val farmAvailable: Boolean = true,
     /** 物理屏逻辑尺寸（横屏），手动动作 / 坐标换算用；0 = 未知。 */
     val screenW: Int = 0,
     val screenH: Int = 0,

@@ -339,6 +339,29 @@ pub fn map_encoder_state_to_nav(state: &str) -> &str {
     }
 }
 
+/// 域偏移高间隔放行门槛：新进度账号/未见主题/4:3 等场景下绝对余弦可能从 ~0.90 降至 ~0.65，
+/// 但 Top-1 与 Top-2 间隔（margin）仍远高于混淆边界（验证集误判最大 margin=0.014，
+/// 实时未知弹窗/过渡帧 margin<=0.13）；同时要求高危概率 < 0.25，严守“宁停不乱点”。
+const DOMAIN_SHIFT_MIN_SIM: f32 = 0.63;
+const DOMAIN_SHIFT_MIN_MARGIN: f32 = 0.18;
+const DOMAIN_SHIFT_MAX_DANGER_PROB: f32 = 0.25;
+
+pub(crate) fn should_accept_prediction(
+    similarity: f32,
+    second_similarity: f32,
+    min_sim_accept: f32,
+    is_danger: bool,
+    is_danger_or_pay: f32,
+) -> bool {
+    if is_danger || similarity >= min_sim_accept {
+        return true;
+    }
+    let margin = similarity - second_similarity;
+    similarity >= DOMAIN_SHIFT_MIN_SIM
+        && margin >= DOMAIN_SHIFT_MIN_MARGIN
+        && is_danger_or_pay < DOMAIN_SHIFT_MAX_DANGER_PROB
+}
+
 /// UniFFI 导出的独立视觉编码器（既可单独供 Kotlin 影子/诊断模式调用，也可内嵌进 FarmEngine）。
 #[derive(uniffi::Object)]
 pub struct UiEncoder {
@@ -396,9 +419,13 @@ impl UiEncoder {
         let danger_by_b = is_danger_or_pay >= self.bank.danger_prob_veto;
         let is_danger = danger_by_a || danger_by_b;
 
-        let screen = if is_danger {
-            Some(raw_state.clone())
-        } else if similarity >= self.bank.min_sim_accept {
+        let screen = if should_accept_prediction(
+            similarity,
+            second_similarity,
+            self.bank.min_sim_accept,
+            is_danger,
+            is_danger_or_pay,
+        ) {
             Some(raw_state.clone())
         } else {
             None
@@ -521,6 +548,20 @@ mod tests {
         assert!((nchw[idx] - 1.0).abs() < 1e-3);
         assert!((nchw[plane + idx] - (128.0 / 255.0)).abs() < 1e-2);
         assert!(nchw[2 * plane + idx].abs() < 1e-3);
+    }
+
+    #[test]
+    fn domain_shift_margin_accepts_clear_gap_and_rejects_ambiguous() {
+        // 小号 terminal：sim=0.678 vs 2nd=0.373 (margin=0.305) → 放行
+        assert!(should_accept_prediction(0.678, 0.373, 0.74, false, 0.0));
+        // 4:3 battle_result_win：sim=0.690 vs 2nd=0.506 (margin=0.184) → 放行
+        assert!(should_accept_prediction(0.690, 0.506, 0.74, false, 0.0));
+        // 混淆样本 mall_credit vs danger_mall_certs：sim=0.665 vs 2nd=0.651 (margin=0.014) → 拒绝
+        assert!(!should_accept_prediction(0.665, 0.651, 0.74, false, 0.0));
+        // 未知过渡/教学对话：sim=0.624 vs 2nd=0.512 (margin=0.112) → 拒绝
+        assert!(!should_accept_prediction(0.624, 0.512, 0.74, false, 0.0));
+        // 高危概率偏高（>=0.25）即使 margin 大也不走域偏移放行
+        assert!(!should_accept_prediction(0.68, 0.35, 0.74, false, 0.30));
     }
 
     #[test]
