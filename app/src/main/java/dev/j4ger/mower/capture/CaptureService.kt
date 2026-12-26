@@ -47,7 +47,10 @@ class CaptureService : Service() {
 
     private var core: Mower? = null
     @Volatile
+    private var pipeline: dev.j4ger.mower.core.PipelineDriver? = null
+    @Volatile
     private var farm: dev.j4ger.mower.core.FarmDriver? = null
+    private var attentionNotified = false
     private var frameWidth = 0
     private var frameHeight = 0
     private var displayWidth = 0
@@ -79,6 +82,7 @@ class CaptureService : Service() {
             val interactiveNow = powerManager.isInteractive
             if (!interactiveNow && !screenOff) {
                 screenOff = true
+                pipeline?.setForeground(false)
                 MowerAccessibilityService.instance?.cancelPendingGestures()
                 RuntimeBus.update { it.copy(targetHidden = true, message = "屏幕熄灭——挂起中") }
                 RuntimeBus.log("看门狗：屏幕熄灭 → 挂起（TARGET_HIDDEN）")
@@ -86,6 +90,8 @@ class CaptureService : Service() {
             } else if (interactiveNow && screenOff) {
                 screenOff = false
                 core?.reset() // 恢复一律重同步，不对暂停期间的世界做任何假设
+                pipeline?.setForeground(!targetBackgrounded)
+                pipeline?.resync()
                 farm?.resync()
                 RuntimeBus.update { it.copy(targetHidden = targetBackgrounded, message = "已恢复（重同步）") }
                 RuntimeBus.log("看门狗：亮屏 → 重同步恢复")
@@ -97,6 +103,7 @@ class CaptureService : Service() {
                 val gameInFg = isAllowedForegroundPackage(fgPkg)
                 if (!gameInFg && !targetBackgrounded) {
                     targetBackgrounded = true
+                    pipeline?.setForeground(false)
                     MowerAccessibilityService.instance?.cancelPendingGestures()
                     RuntimeBus.update { it.copy(targetHidden = true, message = "游戏已切后台——挂起中") }
                     RuntimeBus.log("看门狗：前台切至 $fgPkg → 挂起（TARGET_HIDDEN）")
@@ -104,6 +111,8 @@ class CaptureService : Service() {
                 } else if (gameInFg && targetBackgrounded) {
                     targetBackgrounded = false
                     core?.reset()
+                    pipeline?.setForeground(true)
+                    pipeline?.resync()
                     farm?.resync()
                     RuntimeBus.update { it.copy(targetHidden = false, message = "游戏回到前台（重同步）") }
                     RuntimeBus.log("看门狗：游戏回到前台 → 重同步恢复")
@@ -146,17 +155,20 @@ class CaptureService : Service() {
                     Log.e(TAG, "a11y 断连 → 暂停动作（等待恢复）")
                     RuntimeBus.update { it.copy(message = "无障碍服务被系统关闭——恢复中…") }
                     RuntimeBus.log("无障碍断连（MIUI 抢占？）→ 暂停动作，等待 adb 恢复")
+                    pipeline?.pause()
                     farm?.pause()
                 }
             } else if (connected && a11yWasDown) {
                 a11yWasDown = false
                 // 终态（failsafe/done）绝不可被无障碍重绑强行复活；恢复运行必须先 resync
-                if (farm?.isTerminal() == true) {
-                    Log.i(TAG, "a11y 已恢复，但农场处于终态(${farm?.phase()})，保持停机")
+                if (pipeline?.isTerminal() == true || farm?.isTerminal() == true) {
+                    Log.i(TAG, "a11y 已恢复，但引擎处于终态，保持停机")
                 } else {
                     Log.i(TAG, "a11y 已恢复 → 重同步续跑")
                     RuntimeBus.update { it.copy(message = "无障碍已恢复，继续除草") }
                     RuntimeBus.log("无障碍已恢复 → 重同步续跑")
+                    pipeline?.resync()
+                    pipeline?.resume()
                     farm?.resync()
                     farm?.resume()
                 }
@@ -245,6 +257,8 @@ class CaptureService : Service() {
         // setSurface(null) 是暂停路径；此处为整条链路下线，直接 stop
         runCatching { projection?.stop() }
         MowerAccessibilityService.instance?.cancelPendingGestures()
+        pipeline?.close()
+        pipeline = null
         farm?.close()
         farm = null
         core?.close()
@@ -253,10 +267,11 @@ class CaptureService : Service() {
         captureThread.quitSafely()
         activeService = null
         MowerAccessibilityService.instance?.setBorder(BorderMode.IDLE)
+        // 停止后有意保留 taskReports 与 attentions，让用户点开面板或通知后仍可看到待关注事项
         RuntimeBus.update {
             it.copy(
                 capturing = false, interactive = false, targetHidden = false,
-                border = BorderMode.IDLE, message = "已停止",
+                border = BorderMode.IDLE, statusGlyphCore = "", message = "已停止",
             )
         }
         super.onDestroy()
@@ -277,7 +292,12 @@ class CaptureService : Service() {
             Intent(this, CaptureService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE,
         )
-        val (title, text) = if (state.farmMode) {
+        val (title, text) = if (state.farmMode && state.activeTaskLabel.isNotEmpty() && state.taskTotal > 0) {
+            val sanity = if (state.farmSanity >= 0) state.farmSanity.toString() else "?"
+            val step = (state.taskIndex + 1).coerceAtMost(state.taskTotal)
+            "除草机：${state.activeTaskLabel} ($step/${state.taskTotal}) · 理智 $sanity" to
+                state.message.ifEmpty { dev.j4ger.mower.phaseLabel(state.farmPhase) }
+        } else if (state.farmMode) {
             val sanity = if (state.farmSanity >= 0) state.farmSanity.toString() else "?"
             "除草机：理智 $sanity · 第 ${state.farmRound}/${state.maxRounds} 轮" to
                 dev.j4ger.mower.phaseLabel(state.farmPhase)
@@ -303,13 +323,39 @@ class CaptureService : Service() {
     /** 刷新常驻通知（仅状态实质变化时触发，避免 4fps 轰炸系统通知栏）。 */
     private fun updateNotification() {
         val state = RuntimeBus.state.value
-        val key = "${state.farmMode}|${state.farmPhase}|${state.farmRound}/${state.maxRounds}|${state.farmSanity}|${state.stopReason}"
+        val key = "${state.farmMode}|${state.activeTaskLabel}|${state.taskIndex}/${state.taskTotal}|" +
+            "${state.farmPhase}|${state.farmRound}/${state.maxRounds}|${state.farmSanity}|${state.stopReason}"
         if (key == lastNotifKey) return
         lastNotifKey = key
         runCatching {
             getSystemService(NotificationManager::class.java)
                 .notify(NOTIFICATION_ID, buildNotification())
         }.onFailure { Log.w(TAG, "notification update failed: ${it.message}") }
+    }
+
+    /** 收工/停机后推送非阻塞待关注事项汇总通知（ADR-0006：高资公招等先保留，做完统一提醒）。 */
+    private fun postAttentionSummaryNotification(items: List<uniffi.mower_core.AttentionItem>) {
+        if (items.isEmpty()) return
+        val first = items.first()
+        val bigText = items.joinToString("\n") { "• ${it.title}：${it.detail}" }
+        val openIntent = PendingIntent.getActivity(
+            this, 1, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val notif = Notification.Builder(this, ATTENTION_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle("除草机收工 · ${items.size} 项待关注")
+            .setContentText("${first.title}：${first.detail}")
+            .setStyle(Notification.BigTextStyle().bigText(bigText))
+            .setContentIntent(openIntent)
+            .setAutoCancel(true)
+            .build()
+        runCatching {
+            getSystemService(NotificationManager::class.java)
+                .notify(SUMMARY_NOTIFICATION_ID, notif)
+            Log.i(TAG, "已推送待关注事项汇总通知（${items.size} 项）")
+            RuntimeBus.log("已推送待关注汇总通知：${items.size} 项（含 ${first.title}）")
+        }.onFailure { Log.w(TAG, "attention notification failed: ${it.message}") }
     }
 
     /** 判断当前前台包名是否属于允许捕获的目标（无法探测时保守返回 true，不误挂起）。 */
@@ -442,14 +488,28 @@ class CaptureService : Service() {
         // M1 回环验证开关：连续静止后点屏幕中心（面板控制，默认关）
         if (RuntimeBus.state.value.testHeartbeat) core?.enableHeartbeatTap()
 
-        // 农场模式（plan §7.2 / ADR-0004）：感知目标/屏幕规则/路由脚本都支持外置覆盖
-        // （见 readTargets/readRules/readRouteScript），识别与定位都在 Rust 内完成
+        // v2 全日常引擎优先（ADR-0006）：单次装载 UiEncoder + 后台异步 PP-OCRv4；
+        // 仅当 v2 模型初始化失败时才回退旧版 FarmDriver。
         if (RuntimeBus.state.value.farmMode) {
-            farm = buildFarm()
-            Log.i(TAG, "farm mode: available=${farm?.available} route=${farm?.routeBackend()}")
-            RuntimeBus.log("农场模式就绪：${farm?.available == true}（route=${farm?.routeBackend()}）")
+            pipeline = buildPipeline()
+            if (pipeline?.available == true) {
+                farm = null
+                val summary = pipeline?.summary() ?: "v2"
+                Log.i(TAG, "v2 PipelineDriver ready: $summary")
+                RuntimeBus.log("v2 日常引擎就绪：$summary")
+                RuntimeBus.update { it.copy(farmAvailable = true, assetSummary = summary) }
+            } else {
+                pipeline?.close()
+                pipeline = null
+                farm = buildFarm()
+                val summary = farm?.routeBackend() ?: "none"
+                Log.i(TAG, "fallback farm mode: available=${farm?.available} route=$summary")
+                RuntimeBus.log("回退旧版农场：${farm?.available == true}（route=$summary）")
+                RuntimeBus.update { it.copy(farmAvailable = farm?.available == true, assetSummary = summary) }
+            }
+        } else {
+            RuntimeBus.update { it.copy(farmAvailable = true) }
         }
-        RuntimeBus.update { it.copy(farmAvailable = farm?.available == true) }
 
         // 增强：帧率建议（plan §3.5，API 31+，仅 hint）
         if (android.os.Build.VERSION.SDK_INT >= 31) {
@@ -460,9 +520,10 @@ class CaptureService : Service() {
             }
         }
 
-        // 新会话：清掉停机原因与失败现场留存（见 reloadFarm 的同类处理）
+        // 新会话：清掉上一次的停机原因、待关注列表与失败现场留存
         failDumped = false
         failRing.clear()
+        attentionNotified = false
         RuntimeBus.update {
             it.copy(
                 frameSize = "$frameWidth×$frameHeight",
@@ -471,6 +532,12 @@ class CaptureService : Service() {
                 lastScreen = null,
                 stopReason = null,
                 stopHint = null,
+                activeTaskLabel = "",
+                taskIndex = 0,
+                taskTotal = 0,
+                statusGlyphCore = "",
+                taskReports = emptyList(),
+                attentions = emptyList(),
                 message = "帧流已建立",
                 border = BorderMode.MOWING,
                 targetHidden = false,
@@ -486,6 +553,90 @@ class CaptureService : Service() {
         captureHandler.postDelayed(pollFrame, frameIntervalMs)
         RuntimeBus.log("帧流建立：$frameWidth×$frameHeight（屏幕 $displayWidth×$displayHeight rot=$rot）")
         Log.i(TAG, "capture started: $frameWidth×$frameHeight (display $displayWidth×$displayHeight)")
+    }
+
+    /**
+     * 构建 v2 全日常引擎（ADR-0006）：统一挂载 `MowerUIEncoder v1.1` + 异步 `PP-OCRv4`，
+     * 消费单一 `EngineTick` 驱动任务进度、非阻塞关注项与通知刷新。
+     */
+    private fun buildPipeline(): dev.j4ger.mower.core.PipelineDriver? {
+        val modelDir = ensureUiModelDir() ?: return null
+        // Android 15 / AGP 默认 extractNativeLibs=false，先 System.loadLibrary 挂入 linker 命名空间
+        runCatching { System.loadLibrary("onnxruntime") }
+            .onFailure { Log.w(TAG, "System.loadLibrary(onnxruntime) failed: ${it.message}") }
+        val ocrDir = ensureOcrModelDir()
+        val planJson = dev.j4ger.mower.core.PipelineDriver.buildPlanJson(RuntimeBus.state.value)
+        val driver = dev.j4ger.mower.core.PipelineDriver(
+            ortLibPath = "libonnxruntime.so",
+            uiModelDir = modelDir.absolutePath,
+            ocrModelDir = ocrDir?.absolutePath,
+            planJson = planJson,
+            dispatch = ::dispatchFarmAction,
+            onProgress = ::handlePipelineTick,
+        )
+        if (!driver.available) {
+            driver.close()
+            return null
+        }
+        return driver
+    }
+
+    private fun handlePipelineTick(tick: uniffi.mower_core.EngineTick) {
+        val phase = when {
+            tick.stop != null && !tick.done -> "failsafe"
+            tick.done -> "done"
+            tick.statusGlyph == "战" -> "wait"
+            tick.statusGlyph == "结" -> "dismiss"
+            else -> "nav"
+        }
+        val reportsUi = tick.reports.map {
+            dev.j4ger.mower.TaskReportUi(
+                id = it.id,
+                label = it.label,
+                status = it.status.name.lowercase(),
+                summary = it.summary,
+            )
+        }
+        val attentionsUi = tick.attentions.map {
+            dev.j4ger.mower.AttentionUi(
+                taskId = it.taskId,
+                level = it.level.name.lowercase(),
+                title = it.title,
+                detail = it.detail,
+            )
+        }
+        val screenId = tick.screen?.takeIf { it.isNotEmpty() }
+        val stopHint = tick.stopHint ?: if (tick.done) "今日日常计划已全部完成" else null
+        RuntimeBus.update {
+            it.copy(
+                farmPhase = phase,
+                farmSanity = tick.sanity,
+                activeTaskLabel = tick.taskLabel,
+                taskIndex = tick.taskIndex.toInt(),
+                taskTotal = tick.taskTotal.toInt(),
+                statusGlyphCore = tick.statusGlyph,
+                message = tick.note,
+                lastScreen = screenId ?: it.lastScreen,
+                stopReason = tick.stop?.name,
+                stopHint = stopHint,
+                taskReports = reportsUi,
+                attentions = attentionsUi,
+            )
+        }
+        if (tick.stop != null) dumpPipelineFailureContext(tick)
+        if (phase == "failsafe" && RuntimeBus.state.value.border != BorderMode.FAIL_SAFE) {
+            RuntimeBus.update { it.copy(border = BorderMode.FAIL_SAFE) }
+            runCatching { MowerAccessibilityService.instance?.setBorder(BorderMode.FAIL_SAFE) }
+                .onFailure { Log.w(TAG, "failsafe border failed: ${it.message}") }
+        }
+        applyFrameRate(tick.frameRate)
+        if (tick.notifyChanged || tick.done || tick.stop != null) {
+            updateNotification()
+        }
+        if ((tick.done || tick.stop != null) && tick.attentions.isNotEmpty() && !attentionNotified) {
+            attentionNotified = true
+            postAttentionSummaryNotification(tick.attentions)
+        }
     }
 
     /**
@@ -638,7 +789,30 @@ class CaptureService : Service() {
             dumpFrame(rgba, fw, fh, framesProcessed + 1)
         }
 
-        // 农场模式优先：T1 识别 + FSM 决策（plan §7.2）
+        // v2 全日常流水线优先（ADR-0006）
+        pipeline?.let { driver ->
+            framesProcessed++
+            rememberFrame(rgba)
+            val screen = driver.onFrame(rgba, fw, fh)
+            if (screen != lastReportedScreen) {
+                lastReportedScreen = screen
+                RuntimeBus.update { it.copy(lastScreen = screen, framesProcessed = framesProcessed) }
+                RuntimeBus.log("屏幕: ${screen ?: "UNKNOWN"}")
+            } else if (framesProcessed % 20L == 0L) {
+                RuntimeBus.update { it.copy(framesProcessed = framesProcessed) }
+            }
+            if (framesProcessed % 20L == 0L) {
+                val st = RuntimeBus.state.value
+                Log.i(
+                    TAG,
+                    "frame #$framesProcessed ${fw}x$fh screen=${screen ?: "UNKNOWN"} " +
+                        "task=${st.activeTaskLabel}(${st.taskIndex + 1}/${st.taskTotal}) phase=${st.farmPhase}",
+                )
+            }
+            return
+        }
+
+        // 旧版农场模式兜底：T1 识别 + FSM 决策（plan §7.2）
         farm?.let { driver ->
             framesProcessed++
             // 失败现场：保留最近几帧，停机时一次性落盘（零额外拷贝，见 rememberFrame）；
@@ -711,6 +885,36 @@ class CaptureService : Service() {
     private fun rememberFrame(rgba: ByteArray) {
         failRing.addLast(rgba)
         while (failRing.size > FAIL_RING_FRAMES) failRing.removeFirst()
+    }
+
+    private fun dumpPipelineFailureContext(tick: uniffi.mower_core.EngineTick) {
+        if (failDumped) return
+        failDumped = true
+        runCatching {
+            val dir = getExternalFilesDir(null) ?: return
+            val stamp = java.text.SimpleDateFormat("MMdd_HHmmss", java.util.Locale.US)
+                .format(java.util.Date())
+            var n = 0
+            for ((i, rgba) in failRing.withIndex()) {
+                dumpFrameAs(rgba, frameWidth, frameHeight, "fail_${stamp}_$i.png")
+                n++
+            }
+            val txt = java.io.File(dir, "fail_$stamp.txt")
+            txt.writeText(
+                buildString {
+                    appendLine("engine=v2 task=${tick.taskId}(${tick.taskIndex + 1u}/${tick.taskTotal})")
+                    appendLine("screen=${tick.screen ?: "UNKNOWN"} sanity=${tick.sanity}")
+                    appendLine("stop=${tick.stop ?: "-"}")
+                    appendLine("hint=${tick.stopHint ?: "-"}")
+                    appendLine("note=${tick.note}")
+                    appendLine("attentions=${tick.attentions.size}")
+                    appendLine("frames=$n (最近 $FAIL_RING_FRAMES 帧)")
+                },
+            )
+            Log.i(TAG, "v2 失败现场已落盘 → ${txt.absolutePath}（$n 帧）")
+            RuntimeBus.log("失败现场已落盘：fail_$stamp.txt + $n 帧")
+            RuntimeBus.update { it.copy(lastDumpPath = txt.absolutePath) }
+        }.onFailure { Log.w(TAG, "dumpPipelineFailureContext failed: ${it.message}") }
     }
 
     /**
@@ -909,6 +1113,7 @@ class CaptureService : Service() {
                 it.copy(message = "无障碍服务不可用，已停止——请在设置中重新启用")
             }
             RuntimeBus.log("动作丢弃：无障碍不可用 → 停机（tap($x,$y)）")
+            pipeline?.pause()
             farm?.pause()
             return
         }
@@ -936,7 +1141,29 @@ class CaptureService : Service() {
      * 重建后它会从游戏当前所处的屏继续，不会迷路。
      */
     fun reloadFarm() {
-        if (farm == null) return RuntimeBus.log("热换失败：农场驱动未运行")
+        val v2 = pipeline
+        if (v2 != null) {
+            failDumped = false
+            failRing.clear()
+            attentionNotified = false
+            val planJson = dev.j4ger.mower.core.PipelineDriver.buildPlanJson(RuntimeBus.state.value)
+            if (v2.updatePlan(planJson)) {
+                RuntimeBus.update {
+                    it.copy(
+                        stopReason = null,
+                        stopHint = null,
+                        border = BorderMode.MOWING,
+                        farmPhase = "nav",
+                        attentions = emptyList(),
+                        taskReports = emptyList(),
+                    )
+                }
+                runCatching { MowerAccessibilityService.instance?.setBorder(BorderMode.MOWING) }
+                Log.i(TAG, "v2 pipeline hot-reloaded (shadow=${RuntimeBus.state.value.uiShadowMode})")
+                return
+            }
+        }
+        if (farm == null) return RuntimeBus.log("热换失败：日常引擎未运行")
         // 重建即新一轮：清掉上一次的失败现场标记与留存帧，并先释放旧 ORT Session 避免内存翻倍
         failDumped = false
         failRing.clear()
@@ -1012,6 +1239,7 @@ class CaptureService : Service() {
         cancelAutoResume()
         runCatching { virtualDisplay?.surface = imageReader?.surface }
         core?.reset() // 强制重同步：丢弃冻结差分基线
+        pipeline?.resync()
         farm?.resync() // FSM 时间基线平移到恢复时刻（暂停期间的世界不可假设）
         RuntimeBus.update { it.copy(interactive = false, message = "已恢复（重同步）") }
         RuntimeBus.log("恢复运行：surface 挂回 + 指纹重同步")
@@ -1036,17 +1264,27 @@ class CaptureService : Service() {
     }
 
     private fun createNotificationChannel() {
-        val channel = NotificationChannel(
-            CHANNEL_ID, "除草机运行状态",
-            NotificationManager.IMPORTANCE_LOW,
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel(
+                CHANNEL_ID, "除草机运行状态",
+                NotificationManager.IMPORTANCE_LOW,
+            ),
         )
-        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        nm.createNotificationChannel(
+            NotificationChannel(
+                ATTENTION_CHANNEL_ID, "待关注事项提醒",
+                NotificationManager.IMPORTANCE_DEFAULT,
+            ),
+        )
     }
 
     companion object {
         private const val TAG = "Mower"
         private const val CHANNEL_ID = "mower_running"
+        private const val ATTENTION_CHANNEL_ID = "mower_attention"
         private const val NOTIFICATION_ID = 1
+        private const val SUMMARY_NOTIFICATION_ID = 2
         private const val MAX_IMAGES = 3
         // LOW 模式 ~4fps（plan §3.5）；战斗监视 HIGH / 挂机 PAUSED 后续按状态机转移下发
         // 失败现场保留帧数：每帧 3.2MB（1328×610 RGBA），4 帧约 13MB 常驻。

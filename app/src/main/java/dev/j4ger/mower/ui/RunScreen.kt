@@ -21,6 +21,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -43,9 +44,11 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import dev.j4ger.mower.AttentionUi
 import dev.j4ger.mower.GameLauncher
 import dev.j4ger.mower.RuntimeBus
 import dev.j4ger.mower.RuntimeState
+import dev.j4ger.mower.TaskReportUi
 import dev.j4ger.mower.capture.CaptureService
 import dev.j4ger.mower.statusGlyph
 
@@ -73,6 +76,12 @@ fun RunScreen() {
         ) {
             Spacer(Modifier.height(Gap.s))
             StatusHeader(state)
+            if (state.attentions.isNotEmpty()) {
+                AttentionCard(
+                    items = state.attentions,
+                    onDismiss = { RuntimeBus.update { it.copy(attentions = emptyList()) } },
+                )
+            }
             state.stopHint?.let { StopNotice(state, it) }
             if (state.interactive) {
                 PausedBanner(onResume = {
@@ -154,10 +163,12 @@ private fun HeroAction(
         else -> Hero("!", "无障碍未开启", false, {})
     }
 
-    val progress = if (state.maxRounds > 0) {
-        (state.farmRound.toFloat() / state.maxRounds).coerceIn(0f, 1f)
-    } else {
-        0f
+    val progress = when {
+        state.taskTotal > 0 ->
+            ((state.taskIndex.toFloat() + if (finished) 1f else 0f) / state.taskTotal).coerceIn(0f, 1f)
+        state.maxRounds > 0 ->
+            (state.farmRound.toFloat() / state.maxRounds).coerceIn(0f, 1f)
+        else -> 0f
     }
     val pulse = rememberInfiniteTransition(label = "hero").animateFloat(
         initialValue = 0.35f,
@@ -222,7 +233,15 @@ private fun HeroAction(
                         color = if (hero.enabled) MaterialTheme.colorScheme.onSurface
                         else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    if (running && state.maxRounds > 0) {
+                    if (running && state.taskTotal > 0) {
+                        Spacer(Modifier.height(Gap.xs))
+                        val step = (state.taskIndex + 1).coerceAtMost(state.taskTotal)
+                        Text(
+                            "${state.activeTaskLabel.ifEmpty { "日常" }} $step/${state.taskTotal}",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else if (running && state.maxRounds > 0) {
                         Spacer(Modifier.height(Gap.xs))
                         Text(
                             "第 ${state.farmRound}/${state.maxRounds} 轮",
@@ -246,6 +265,84 @@ private fun HeroAction(
 }
 
 /**
+ * 非阻塞待关注事项卡片（ADR-0006）：例如公招遇到「高级资深干员」/「资深干员」时，
+ * 引擎不会中途停机打断日常，而是自动保留槽位并在做完后统一汇总到此处和通知栏。
+ */
+@Composable
+private fun AttentionCard(items: List<AttentionUi>, onDismiss: () -> Unit) {
+    SectionCard(
+        title = "待关注事项 · 已为你保留（${items.size}）",
+        subtitle = "高价值词条未消耗，其余日常不受打断",
+        trailing = {
+            TextButton(onClick = onDismiss) { Text("知道了", fontSize = 12.sp) }
+        },
+    ) {
+        items.forEach { item ->
+            val badgeColor = when (item.level) {
+                "highlight" -> MaterialTheme.colorScheme.secondary
+                "warning" -> MaterialTheme.colorScheme.error
+                else -> MaterialTheme.colorScheme.primary
+            }
+            val badgeText = when (item.level) {
+                "highlight" -> "高价值"
+                "warning" -> "注意"
+                else -> "提示"
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Gap.s),
+                ) {
+                    Text(
+                        badgeText,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = badgeColor,
+                    )
+                    Text(item.title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Text(
+                    item.detail,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+/** 单个日常任务的执行报告列表（折叠在收工卡片与详情卡片中）。 */
+@Composable
+private fun TaskReportsList(reports: List<TaskReportUi>) {
+    Column(verticalArrangement = Arrangement.spacedBy(Gap.xs)) {
+        reports.forEach { r ->
+            val (icon, tint) = when (r.status) {
+                "done" -> "✓" to MaterialTheme.colorScheme.primary
+                "running" -> "▶" to MaterialTheme.colorScheme.secondary
+                "failed" -> "✗" to MaterialTheme.colorScheme.error
+                "skipped" -> "–" to MaterialTheme.colorScheme.onSurfaceVariant
+                else -> "○" to MaterialTheme.colorScheme.outline
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Gap.s),
+            ) {
+                Text(icon, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = tint)
+                Text(r.label, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                if (r.summary.isNotEmpty()) {
+                    Text(
+                        r.summary,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
  * 停机说明：**原因 + 下一步动作**（文案来自 Rust 侧的类型化 StopReason）。
  * 正常收工用中性色、故障用警示色——免得"理智跑完"和"认不出屏幕"长得一样。
  */
@@ -254,11 +351,17 @@ private fun StopNotice(state: RuntimeState, hint: String) {
     val warn = state.farmPhase == "failsafe"
     SectionCard(title = if (warn) "已停机（需处理）" else "已收工") {
         Text(hint, fontSize = 13.sp)
-        Text(
-            "现场已落盘：fail_*.txt + 最近几帧（mowerctl.sh fail 可拉取）",
-            fontSize = 11.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        if (state.taskReports.isNotEmpty()) {
+            HorizontalDivider()
+            TaskReportsList(state.taskReports)
+        }
+        if (warn) {
+            Text(
+                "现场已落盘：fail_*.txt + 最近几帧（mowerctl.sh fail 可拉取）",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         if (state.stopReason != null) {
             Text(
                 "原因代码 ${state.stopReason}",
@@ -289,46 +392,86 @@ private fun NotReadyRow(state: RuntimeState, onOpenA11y: () -> Unit) {
     }
 }
 
-/** 出战设置：折叠成一行摘要，点开才是步进行；运行中禁用（改的是下次启动）。 */
+/** 日常计划与出战设置：折叠成一行摘要，点开勾选任务和步进参数；运行中禁用。 */
 @Composable
 private fun ConfigCard(state: RuntimeState) {
     var open by remember { mutableStateOf(false) }
+    val planParts = buildList {
+        if (state.enableCheckinMissions) add("签到/任务")
+        if (state.enableRecruit) add("公招")
+        if (state.enableFarmSanity) {
+            val st = state.targetStage.trim()
+            add(if (st.isNotEmpty()) "刷$st(${state.maxRounds}轮)" else "刷理智(${state.maxRounds}轮)")
+        }
+    }
+    val summary = if (planParts.isEmpty()) "未勾选任何日常任务" else planParts.joinToString(" · ")
     ExpandableCard(
-        title = if (state.farmMode) "刷理智 1-7 · 出战设置" else "帧回环（未启用农场）",
-        summary = "入场理智 ${state.sanityInput} · ${state.maxRounds} 轮 · 批次 ×${state.batchSize}",
+        title = if (state.farmMode) "日常计划 · 任务编排" else "帧回环（未启用日常）",
+        summary = summary,
         expanded = open,
         onToggle = { open = !open },
     ) {
         val running = state.capturing
-        StepperRow(
-            label = "入场理智",
-            value = state.sanityInput,
-            hint = "按实际值填；不足自动收工",
+        PlanToggleRow(
+            label = "签到 / 邮件 / 每日任务",
+            hint = "开场清弹窗领邮件，收工前统一领每日与周常",
+            checked = state.enableCheckinMissions,
             enabled = !running,
-            range = 0..999,
-        ) { RuntimeBus.update { s -> s.copy(sanityInput = it) } }
-        StepperRow(
-            label = "最大轮数",
-            value = state.maxRounds,
-            hint = "跑满即正常收工",
+        ) { RuntimeBus.update { s -> s.copy(enableCheckinMissions = it) } }
+        PlanToggleRow(
+            label = "公开招募",
+            hint = "高资/资深自动保留不消耗，跑完后汇总提醒",
+            checked = state.enableRecruit,
             enabled = !running,
-            range = 1..99,
-        ) { RuntimeBus.update { s -> s.copy(maxRounds = it) } }
-        StepperRow(
-            label = "批次次数",
-            value = state.batchSize,
-            hint = if (state.batchSize > 1) "游戏内置连续作战；需已开「代理指挥」"
-            else "1 = 逐轮（不用游戏批量）",
+        ) { RuntimeBus.update { s -> s.copy(enableRecruit = it) } }
+        PlanToggleRow(
+            label = "刷理智",
+            hint = "自动校准理智消耗；不足干净收工，不中断领任务",
+            checked = state.enableFarmSanity,
             enabled = !running,
-            range = 1..10,
-        ) { RuntimeBus.update { s -> s.copy(batchSize = it) } }
+        ) { RuntimeBus.update { s -> s.copy(enableFarmSanity = it) } }
+
+        if (state.enableFarmSanity) {
+            HorizontalDivider()
+            StepperRow(
+                label = "入场理智（初值）",
+                value = state.sanityInput,
+                hint = "进入关卡详情后由本地 PP-OCRv4 自动校准",
+                enabled = !running,
+                range = 0..999,
+            ) { RuntimeBus.update { s -> s.copy(sanityInput = it) } }
+            StepperRow(
+                label = "最大轮数",
+                value = state.maxRounds,
+                hint = "跑满或理智耗尽均正常推进下一项任务",
+                enabled = !running,
+                range = 1..99,
+            ) { RuntimeBus.update { s -> s.copy(maxRounds = it) } }
+        }
         if (running) {
             Text(
-                "参数在下次启动生效（建流时已固化）",
+                "运行中锁定配置；如需中途调整请先暂停或热更新",
                 fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+    }
+}
+
+@Composable
+private fun PlanToggleRow(
+    label: String,
+    hint: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(label, fontSize = 14.sp)
+            Text(hint, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = checked, enabled = enabled, onCheckedChange = onCheckedChange)
     }
 }
 
@@ -354,6 +497,10 @@ private fun DetailsCard(onSelectClient: (GameLauncher.Client) -> Unit) {
             "${state.framesProcessed} 帧 · ${state.tapsDispatched} 次点击" +
                 if (state.frameSize.isNotEmpty()) " · ${state.frameSize}" else "",
         )
+        if (state.taskReports.isNotEmpty()) {
+            HorizontalDivider()
+            TaskReportsList(state.taskReports)
+        }
         if (state.lastDumpPath.isNotEmpty()) {
             HorizontalDivider()
             InfoRow("最近转储", state.lastDumpPath.substringAfterLast('/'))

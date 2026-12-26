@@ -10,6 +10,22 @@ enum class BorderMode { IDLE, MOWING, DETOUR, FAIL_SAFE }
 /** 事件流水行（调试页 / CLI events 用）。 */
 data class LogLine(val at: Long, val text: String)
 
+/** 单个日常任务的运行进度摘要（从 Rust EngineTick 投影，UI 层不直接依赖 uniffi 类型）。 */
+data class TaskReportUi(
+    val id: String,
+    val label: String,
+    val status: String,
+    val summary: String,
+)
+
+/** 非阻塞待关注事项（如公招保留的「高级资深干员」槽位，收工后在通知与面板汇总展示）。 */
+data class AttentionUi(
+    val taskId: String,
+    val level: String,
+    val title: String,
+    val detail: String,
+)
+
 /** 帧回环运行状态：CaptureService / 无障碍服务写，面板读。 */
 data class RuntimeState(
     val capturing: Boolean = false,
@@ -32,13 +48,29 @@ data class RuntimeState(
     val farmMode: Boolean = true,
     /** 视觉模型影子调试模式：开启后仅跑 MowerUIEncoder 识别与高危检测并写日志，绝不注入点击。 */
     val uiShadowMode: Boolean = false,
-    /** 入场理智初值（手动填；OCR 校准接线后自动）。 */
+    /** v2 日常计划开关：签到/邮件/任务。 */
+    val enableCheckinMissions: Boolean = true,
+    /** v2 日常计划开关：公开招募（高资/资深自动保留不消耗并记入待关注）。 */
+    val enableRecruit: Boolean = true,
+    /** v2 日常计划开关：刷理智（理智不足干净收工并继续后续任务）。 */
+    val enableFarmSanity: Boolean = true,
+    /** v2 指定刷取关卡号（留空 = 续刷上次作战；如 "1-7" / "CE-6" 走寻字选关）。 */
+    val targetStage: String = "",
+    /** 入场理智初值（手动填；stage_detail 稳定帧自动由 PP-OCRv4 校准）。 */
     val sanityInput: Int = 30,
     /** 最大轮数（FarmConfig.maxRounds，UI / CLI rounds 可调）。 */
     val maxRounds: Int = 10,
     val farmPhase: String = "",
     val farmRound: Long = 0,
     val farmSanity: Long = -1,
+    /** v2 当前执行的日常任务标签与进度（Rust 单一真相源）。 */
+    val activeTaskLabel: String = "",
+    val taskIndex: Int = 0,
+    val taskTotal: Int = 0,
+    val statusGlyphCore: String = "",
+    val assetSummary: String = "",
+    val taskReports: List<TaskReportUi> = emptyList(),
+    val attentions: List<AttentionUi> = emptyList(),
     /** 多客户端待选（非空时面板显示选择器）。 */
     val clientChoices: List<GameLauncher.Client> = emptyList(),
     /** 最近一次 T1 识别的屏幕 id（null = 未识别/未知屏）。 */
@@ -105,6 +137,7 @@ fun statusGlyph(s: RuntimeState): String = when {
     s.border == BorderMode.FAIL_SAFE -> "停"
     s.interactive -> "缓"
     !s.capturing -> "待"
+    s.statusGlyphCore.isNotEmpty() -> s.statusGlyphCore
     s.farmPhase == "wait" -> "战"
     s.farmPhase == "dismiss" -> "结"
     s.farmPhase == "done" -> "完"

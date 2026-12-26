@@ -63,11 +63,27 @@ class ControlReceiver : BroadcastReceiver() {
                 val v = intent.getIntExtra("value", 1)
                 RuntimeBus.update { it.copy(batchSize = v.coerceIn(1, 10)) }
             }
+            "plan" -> {
+                val hasCheckin = intent.hasExtra("checkin")
+                val hasRecruit = intent.hasExtra("recruit")
+                val hasFarm = intent.hasExtra("farm")
+                val stage = intent.getStringExtra("stage")
+                RuntimeBus.update { cur ->
+                    cur.copy(
+                        enableCheckinMissions = if (hasCheckin) intent.getBooleanExtra("checkin", cur.enableCheckinMissions) else cur.enableCheckinMissions,
+                        enableRecruit = if (hasRecruit) intent.getBooleanExtra("recruit", cur.enableRecruit) else cur.enableRecruit,
+                        enableFarmSanity = if (hasFarm) intent.getBooleanExtra("farm", cur.enableFarmSanity) else cur.enableFarmSanity,
+                        targetStage = stage ?: cur.targetStage,
+                    )
+                }
+                CaptureService.reloadFarm()
+            }
             "status" -> Log.i(
                 TAG,
                 "status: capturing=${s.capturing} farm=${s.farmMode} available=${s.farmAvailable} " +
+                    "backend=${s.assetSummary.ifEmpty { "-" }} task=${s.activeTaskLabel.ifEmpty { "-" }}(${s.taskIndex + 1}/${s.taskTotal}) " +
                     "phase=${s.farmPhase} round=${s.farmRound}/${s.maxRounds} sanity=${s.farmSanity} " +
-                    "screen=${s.lastScreen ?: "UNKNOWN"} interactive=${s.interactive} " +
+                    "screen=${s.lastScreen ?: "UNKNOWN"} attentions=${s.attentions.size} interactive=${s.interactive} " +
                     "hidden=${s.targetHidden} frames=${s.framesProcessed} taps=${s.tapsDispatched} " +
                     "stop=${s.stopReason ?: "-"} msg=${s.message}",
             )

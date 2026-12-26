@@ -116,15 +116,19 @@ fun statusSummary(s: RuntimeState): Pair<String, String> {
         s.stopHint != null -> "已收工"
         s.interactive -> "已暂停"
         !s.capturing -> "待命"
+        s.activeTaskLabel.isNotEmpty() -> s.activeTaskLabel
         s.farmPhase.isEmpty() -> "捕获中"
         else -> phaseLabel(s.farmPhase)
     }
     val parts = mutableListOf<String>()
     if (s.capturing) {
-        s.lastScreen?.let { parts += "屏幕 $it" }
-        if (s.maxRounds > 0) parts += "第 ${s.farmRound}/${s.maxRounds} 轮"
+        if (s.taskTotal > 0) {
+            parts += "步骤 ${(s.taskIndex + 1).coerceAtMost(s.taskTotal)}/${s.taskTotal}"
+        } else if (s.maxRounds > 0) {
+            parts += "第 ${s.farmRound}/${s.maxRounds} 轮"
+        }
+        s.lastScreen?.let { parts += "屏 $it" }
         if (s.farmSanity >= 0) parts += "理智 ${s.farmSanity}"
-        if (s.batchSize > 1) parts += "批次 ×${s.batchSize}"
     }
     return title to if (parts.isEmpty()) s.message else parts.joinToString(" · ")
 }

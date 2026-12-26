@@ -114,18 +114,39 @@ private fun ManualActionsCard(state: RuntimeState) {
     }
 }
 
-/** 感知素材状态：识别与定位的唯一依据，缺了它农场会拒绝启动。 */
+/** 感知引擎状态：v2 默认运行内置 MowerUIEncoder v1.1 + 异步 PP-OCRv4。 */
 @Composable
 private fun PerceptionCard(state: RuntimeState) {
-    SectionCard(title = "感知素材", subtitle = "目标 = 素材 + 搜索域 + 策略 + 验收") {
-        InfoRow("农场可用", if (state.farmAvailable) "是" else "否（缺素材或任务未注册）", emphasized = true)
+    SectionCard(title = "感知引擎 · v2", subtitle = "离线视觉编码器 + 后台异步 OCR") {
+        InfoRow(
+            "推理后端",
+            state.assetSummary.ifEmpty { if (state.farmAvailable) "UiEncoder v1.1 + PP-OCRv4" else "未就绪" },
+            emphasized = true,
+        )
         InfoRow("识别屏", state.lastScreen ?: "—")
         InfoRow("帧尺寸", state.frameSize.ifEmpty { "—" })
         if (state.lastDumpPath.isNotEmpty()) {
             InfoRow("最近转储", state.lastDumpPath)
         }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("影子模式（只识别不点屏）", fontSize = 13.sp)
+                Text(
+                    "开启后正常跑状态识别与高危检测并写日志，绝不注入点击",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = state.uiShadowMode,
+                onCheckedChange = { checked ->
+                    RuntimeBus.update { it.copy(uiShadowMode = checked) }
+                    CaptureService.reloadFarm()
+                },
+            )
+        }
         Text(
-            "采集与验收：percept.py cut / sweep / eval；推送用 mowerctl.sh sync",
+            "支持外部 overlay_prototypes.json 增量热覆盖与日常计划免重加载热更",
             fontSize = 11.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
