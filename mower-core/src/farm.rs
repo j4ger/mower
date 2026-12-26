@@ -309,18 +309,29 @@ impl FarmFSM {
             if elapsed < 8_000 {
                 return Decision { action: Action::Wait { ms: 500 }, note: "未知屏观察中".into() };
             }
-            if elapsed > 45_000 {
+            // 宁停不乱点（AGENTS.md #3）：未知屏严禁猜测点击固定坐标或屏幕中央，
+            // 仅在 8~24s 窗口内节流尝试系统返回键，仍未恢复即 FAIL_SAFE 停机。
+            if elapsed > 24_000 {
                 self.phase = Phase::FailSafe;
-                return Decision { action: Action::PauseCapture, note: "未知屏超 45s → FAIL_SAFE".into() };
+                return Decision { action: Action::PauseCapture, note: "未知屏超 24s → FAIL_SAFE".into() };
             }
-            return match ((elapsed - 8_000) / 8_000) % 3 {
-                0 => Decision { action: Action::Tap { x: 882, y: 862 }, note: "未知屏 → 弹窗取消位".into() },
-                1 => Decision { action: Action::Tap { x: 1328, y: 610 }, note: "未知屏 → 屏幕中央".into() },
-                _ => Decision { action: Action::Back, note: "未知屏 → 返回键".into() },
-            };
+            if now_ms.saturating_sub(self.last_issued_ms) < 8_000 {
+                return Decision { action: Action::Wait { ms: 500 }, note: "未知屏返回后等待恢复".into() };
+            }
+            self.last_issued_ms = now_ms;
+            return Decision { action: Action::Back, note: "未知屏 → 安全返回键".into() };
         };
 
         self.unknown_since_ms = None;
+
+        // 任何明确识别出的高危/氪金/账户设置界面立即熔断停机，禁止任何点击。
+        if screen.starts_with("danger_") {
+            self.phase = Phase::FailSafe;
+            return Decision {
+                action: Action::PauseCapture,
+                note: format!("高危界面 {screen} → 立即 FAIL_SAFE"),
+            };
+        }
 
         if screen == "battle" {
             self.phase = Phase::Battle;
@@ -362,26 +373,46 @@ impl FarmFSM {
     }
 
     fn on_battle(&mut self, obs: Obs, now_ms: u64) -> Decision {
+        // 任何高危界面无论 allow_refill 真假，一律无条件立即熔断停机（宁停不乱点）。
+        if let Some(s) = obs.screen {
+            if s.starts_with("danger_") {
+                self.phase = Phase::FailSafe;
+                return Decision {
+                    action: Action::PauseCapture,
+                    note: format!("战斗中误入高危界面 {s} → 立即 FAIL_SAFE"),
+                };
+            }
+        }
+
         // 理智回复弹窗策略：允许且识别到 refill 屏 → 点确认由 T2 负责（M4）；
-        // 不允许则按未知屏返回键处理（宁停不乱点）。
+        // 不允许则按异常屏节流返回键处理（宁停不乱点）。
         match obs.screen {
             Some("settlement") => {
+                self.unknown_since_ms = None;
                 self.phase = Phase::Settle;
+                self.last_issued_ms = now_ms;
                 return Decision { action: Action::Tap { x: 1300, y: 610 }, note: "战斗胜利 → 关闭结算".into() };
             }
-            Some("battle") | None => {}
+            Some("battle") | None => {
+                // 正常战斗或短暂遮挡清零异常计时，避免跨时段累计误触发超时
+                self.unknown_since_ms = None;
+            }
             Some(other) => {
                 // 战斗中出现的其他已知屏：弹窗或意外跳转
                 if !self.config.allow_refill {
-                    self.unknown_since_ms.get_or_insert(now_ms);
-                    if now_ms - self.unknown_since_ms.unwrap() > 20_000 {
+                    let since = *self.unknown_since_ms.get_or_insert(now_ms);
+                    if now_ms - since > 20_000 {
                         self.phase = Phase::FailSafe;
                         return Decision {
                             action: Action::PauseCapture,
                             note: format!("战斗中异常屏 {} 超 20s → FAIL_SAFE", other),
                         };
                     }
-                    return Decision { action: Action::Back, note: "战斗中弹窗 → 返回键".into() };
+                    if now_ms.saturating_sub(self.last_issued_ms) < 4_000 {
+                        return Decision { action: Action::Wait { ms: 500 }, note: "战斗中弹窗返回节流等待".into() };
+                    }
+                    self.last_issued_ms = now_ms;
+                    return Decision { action: Action::Back, note: "战斗中弹窗 → 节流返回键".into() };
                 }
             }
         }
@@ -399,11 +430,17 @@ impl FarmFSM {
     fn on_settle(&mut self, obs: Obs, now_ms: u64) -> Decision {
         match obs.screen {
             Some("settlement") => {
-                // 结算页仍在：继续点击关闭（掉落摘要可能多页）
+                self.unknown_since_ms = None;
+                // 结算页仍在：节流点击关闭（掉落摘要可能多页，避免每帧狂点）
+                if now_ms.saturating_sub(self.last_issued_ms) < 1_500 {
+                    return Decision { action: Action::Wait { ms: 300 }, note: "结算点击节流等待".into() };
+                }
+                self.last_issued_ms = now_ms;
                 return Decision { action: Action::Tap { x: 1300, y: 610 }, note: "关闭结算/掉落摘要".into() };
             }
             Some(s) if s == "ep01_map" || s == "home" => {
-                // 回到地图/主页：一轮完成
+                // 回到地图/主页：一轮完成，清零未知计时避免污染下一轮 Nav
+                self.unknown_since_ms = None;
                 self.round += 1;
                 if self.round >= self.config.max_rounds {
                     self.phase = Phase::Done;
@@ -423,13 +460,23 @@ impl FarmFSM {
                     note: format!("第 {} 轮完成，重新导航", self.round),
                 };
             }
+            Some(s) if s.starts_with("danger_") => {
+                self.phase = Phase::FailSafe;
+                Decision {
+                    action: Action::PauseCapture,
+                    note: format!("结算期误入高危界面 {s} → FAIL_SAFE"),
+                }
+            }
             Some(_) | None => {
-                // 掉落摘要多页：继续点击；长时间不离开交由超时保护
-                if now_ms.saturating_sub(self.battle_since_ms) > self.config.battle_timeout_ms + 30_000 {
+                // 掉落摘要多页可能短时未命中 settlement，但超时或未知态不允许无止境盲点
+                let since = *self.unknown_since_ms.get_or_insert(now_ms);
+                if now_ms - since > 15_000
+                    || now_ms.saturating_sub(self.battle_since_ms) > self.config.battle_timeout_ms + 30_000
+                {
                     self.phase = Phase::FailSafe;
                     return Decision { action: Action::PauseCapture, note: "结算退出超时 → FAIL_SAFE".into() };
                 }
-                Decision { action: Action::Tap { x: 1300, y: 610 }, note: "继续点击离开结算".into() }
+                Decision { action: Action::Wait { ms: 500 }, note: "结算转场等待确认".into() }
             }
         }
     }
@@ -673,20 +720,65 @@ mod tests {
         assert_eq!(f.sanity_estimate(), Some(2));
     }
 
-    /// 未知屏升级路径（2026-09-09 修正：先点弹窗取消位，再中央，最后返回键）。
+    /// 未知屏安全升级路径：仅允许观察与节流 Back，严禁盲点固定坐标或中央，超时即 FAIL_SAFE。
     #[test]
     fn unknown_screen_escalates_then_failsafe() {
         let mut f = fsm();
         let mut now = 0u64;
         now += 3_000;
-        f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now); // 未知 3s → 观察
+        let d0 = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now); // 未知 3s → 观察
+        assert!(matches!(d0.action, Action::Wait { .. }));
         now += 9_000;
-        let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
-        assert_eq!(d.action, Action::Tap { x: 882, y: 862 });
-        now += 40_000;
-        let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
+        let d1 = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
+        assert_eq!(d1.action, Action::Back);
+        now += 20_000;
+        let d2 = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
+        assert_eq!(d2.action, Action::PauseCapture);
+        assert_eq!(f.phase, Phase::FailSafe);
+    }
+
+    /// 任何 danger_* 高危界面必须第一时间熔断停机，绝不发出点击。
+    #[test]
+    fn danger_screen_immediately_failsafes() {
+        let mut f = fsm();
+        let mut now = 10_000;
+        let d = f.on_obs(Obs { screen: Some("danger_gacha"), changed: true, now_ms: now }, now);
         assert_eq!(d.action, Action::PauseCapture);
         assert_eq!(f.phase, Phase::FailSafe);
+
+        // 结算期误入高危屏同样立即熔断
+        let mut f2 = fsm();
+        now = 0;
+        for t in NAV_1_7.iter().take_while(|t| t.to != "battle") {
+            at(&mut f2, t.from, &mut now);
+        }
+        at(&mut f2, "squad", &mut now);
+        at(&mut f2, "battle", &mut now);
+        now += 10_000;
+        f2.on_obs(Obs { screen: Some("settlement"), changed: true, now_ms: now }, now);
+        now += 1_000;
+        let d2 = f2.on_obs(Obs { screen: Some("danger_mall_originium"), changed: true, now_ms: now }, now);
+        assert_eq!(d2.action, Action::PauseCapture);
+        assert_eq!(f2.phase, Phase::FailSafe);
+
+        // 战斗期即使 allow_refill=true，遇到任何 danger_* 也必须无条件立即熔断
+        let mut f3 = FarmFSM::new(
+            FarmConfig { allow_refill: true, initial_sanity: Some(99), ..Default::default() },
+            0,
+        );
+        now = 0;
+        for t in NAV_1_7.iter().take_while(|t| t.to != "battle") {
+            at(&mut f3, t.from, &mut now);
+        }
+        at(&mut f3, "squad", &mut now);
+        at(&mut f3, "battle", &mut now);
+        now += 5_000;
+        let d3 = f3.on_obs(
+            Obs { screen: Some("danger_sanity_refill_originium"), changed: true, now_ms: now },
+            now,
+        );
+        assert_eq!(d3.action, Action::PauseCapture);
+        assert_eq!(f3.phase, Phase::FailSafe);
     }
 
     #[test]
@@ -855,38 +947,35 @@ mod frame_rate_tests {
 mod popup_strategy_tests {
     use super::*;
 
-    /// 未知屏策略轮转：取消位 → 中央 → 返回键，不陷入死循环
-    /// （真机踩坑：方舟退出确认框不响应返回键，只认点击）。
+    /// 未知屏严格遵守「宁停不乱点」：8s 内观察，8-24s 节流仅发 Back，绝不盲点 Tap，超 24s 进 FAIL_SAFE。
     #[test]
-    fn unknown_screen_rotates_close_strategies() {
+    fn unknown_screen_never_blind_taps() {
         let mut f = FarmFSM::new(FarmConfig::default(), 0);
-        let mut now = 0u64;
-        now += 5_000;
+        let mut now = 5_000;
         f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
-        now += 1_000;
 
         // 8s 内只观察
-        now += 5_000;
+        now += 6_000;
         let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
         assert!(matches!(d.action, Action::Wait { .. }));
 
-        // 8-16s：点击取消位
-        now += 9_000;
-        let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
-        assert_eq!(d.action, Action::Tap { x: 882, y: 862 });
-
-        // 16-24s：点击中央
-        now += 8_000;
-        let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
-        assert_eq!(d.action, Action::Tap { x: 1328, y: 610 });
-
-        // 24-32s：返回键
-        now += 8_000;
+        // 8-24s 内首次触发安全返回键，且绝不输出 Tap
+        now += 4_000; // elapsed = 10s
         let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
         assert_eq!(d.action, Action::Back);
 
-        // 超 45s：FAIL_SAFE
-        now += 20_000;
+        // 节流窗口内等待，不狂按返回键也不盲点
+        now += 3_000; // elapsed = 13s
+        let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
+        assert!(matches!(d.action, Action::Wait { .. }));
+
+        // 8s 后允许第二次安全返回键
+        now += 6_000; // elapsed = 19s
+        let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
+        assert_eq!(d.action, Action::Back);
+
+        // 超 24s：FAIL_SAFE
+        now += 10_000; // elapsed = 29s
         let d = f.on_obs(Obs { screen: None, changed: true, now_ms: now }, now);
         assert_eq!(d.action, Action::PauseCapture);
         assert_eq!(f.phase, Phase::FailSafe);
