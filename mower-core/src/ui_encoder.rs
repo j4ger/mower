@@ -181,21 +181,72 @@ impl PrototypeBank {
         }
 
         let onnx_filename = meta.files.onnx.filename.clone();
-        Ok((
-            PrototypeBank {
-                model_version: meta.model_version,
-                states: meta.states,
-                dim,
-                proto_state_idx,
-                proto_vecs,
-                min_sim_accept: meta.thresholds.min_sim_accept,
-                danger_prob_veto: meta.thresholds.danger_prob_veto,
-                domain_shift_min_sim: meta.thresholds.domain_shift_min_sim,
-                domain_shift_min_margin: meta.thresholds.domain_shift_min_margin,
-                domain_shift_max_danger_prob: meta.thresholds.domain_shift_max_danger_prob,
-            },
-            onnx_filename,
-        ))
+        let mut bank = PrototypeBank {
+            model_version: meta.model_version,
+            states: meta.states,
+            dim,
+            proto_state_idx,
+            proto_vecs,
+            min_sim_accept: meta.thresholds.min_sim_accept,
+            danger_prob_veto: meta.thresholds.danger_prob_veto,
+            domain_shift_min_sim: meta.thresholds.domain_shift_min_sim,
+            domain_shift_min_margin: meta.thresholds.domain_shift_min_margin,
+            domain_shift_max_danger_prob: meta.thresholds.domain_shift_max_danger_prob,
+        };
+        // 若同目录存在 `overlay_prototypes.json`，自动叠加增量原型（零重训支持新活动/新主题，ADR-0006）
+        if let Some(dir) = proto_path.parent() {
+            let overlay_path = dir.join("overlay_prototypes.json");
+            if overlay_path.is_file() {
+                if let Err(e) = bank.merge_overlay_json(&overlay_path) {
+                    eprintln!("mower-core: 加载 overlay_prototypes.json 失败，仅用基础原型库: {e}");
+                }
+            }
+        }
+        Ok((bank, onnx_filename))
+    }
+
+    /// 叠加外部增量原型文件（`{"states": {"state_name": [[f32; dim], ...]}}`）：
+    /// - 已有状态追加新原型（增强跨主题/跨进度召回）；
+    /// - 新状态自动注册到状态表（支持新活动界面零重训扩展）。
+    pub fn merge_overlay_json(&mut self, overlay_path: &Path) -> Result<usize, UiEncoderError> {
+        #[derive(Deserialize)]
+        struct OverlayJson {
+            states: std::collections::BTreeMap<String, Vec<Vec<f32>>>,
+        }
+        let txt = std::fs::read_to_string(overlay_path).map_err(|e| {
+            UiEncoderError::ModelLoadFailed(format!("读取 {}: {e}", overlay_path.display()))
+        })?;
+        let overlay: OverlayJson = serde_json::from_str(&txt).map_err(|e| {
+            UiEncoderError::ModelLoadFailed(format!("解析 overlay_prototypes.json: {e}"))
+        })?;
+        let mut added = 0usize;
+        for (state_name, vecs) in overlay.states {
+            let st_idx = match self.states.iter().position(|s| s == &state_name) {
+                Some(idx) => idx as u16,
+                None => {
+                    let idx = self.states.len();
+                    if idx >= u16::MAX as usize {
+                        return Err(UiEncoderError::ModelLoadFailed("状态总数超 u16 上限".into()));
+                    }
+                    self.states.push(state_name);
+                    idx as u16
+                }
+            };
+            for v in vecs {
+                if v.len() != self.dim {
+                    return Err(UiEncoderError::ModelLoadFailed(format!(
+                        "overlay 原型维度不符: expected={}, got={}",
+                        self.dim,
+                        v.len()
+                    )));
+                }
+                let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-8);
+                self.proto_state_idx.push(st_idx);
+                self.proto_vecs.extend(v.into_iter().map(|x| x / norm));
+                added += 1;
+            }
+        }
+        Ok(added)
     }
 
     /// 在全部原型中取余弦最高类与次高异类。
@@ -608,6 +659,42 @@ mod tests {
         assert!(!should_accept_prediction(0.624, 0.512, 0.74, false, 0.0));
         // 高危概率偏高（>=0.25）即使 margin 大也不走域偏移放行
         assert!(!should_accept_prediction(0.68, 0.35, 0.74, false, 0.30));
+    }
+
+    #[test]
+    fn overlay_prototypes_adds_new_state_and_matches_zero_retrain() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../app/src/main/assets/models/ui_encoder");
+        let (mut bank, _) =
+            PrototypeBank::load(&dir.join("model_meta.json"), &dir.join("prototypes.bin"))
+                .expect("base prototypes 应可加载");
+        let base_states = bank.states.len();
+        let base_protos = bank.proto_state_idx.len();
+
+        // 构造一个 256 维单位向量作为新活动界面的增量原型
+        let mut custom = vec![0.0f32; bank.dim];
+        custom[0] = 0.6;
+        custom[1] = 0.8;
+        let tmp = std::env::temp_dir().join("mower_test_overlay_prototypes.json");
+        let payload = serde_json::json!({
+            "states": {
+                "event_new_2027": [custom],
+                "terminal": [vec![1.0f32; bank.dim]],
+            }
+        });
+        std::fs::write(&tmp, payload.to_string()).unwrap();
+        let added = bank.merge_overlay_json(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(added, 2);
+        assert_eq!(bank.states.len(), base_states + 1);
+        assert_eq!(bank.proto_state_idx.len(), base_protos + 2);
+        let mut q = vec![0.0f32; bank.dim];
+        q[0] = 0.6;
+        q[1] = 0.8;
+        let (pred, sim, _, _) = bank.match_embedding(&q);
+        assert_eq!(pred, "event_new_2027");
+        assert!((sim - 1.0).abs() < 1e-4);
     }
 
     #[test]

@@ -24,6 +24,8 @@ pub enum OcrJobKind {
     RecRoi { roi: [f32; 4] },
     /// 全屏 `det + rec` 文本检测与识别（`max_side == 0` 时沿用引擎默认值）。
     DetRec { max_side: u32 },
+    /// 裁剪归一化 ROI `[x0, y0, x1, y1]` 后再运行 `det + rec`（加速关卡地图/公招标签/弹窗寻字）。
+    DetRecRoi { roi: [f32; 4], max_side: u32 },
 }
 
 /// 底层 OCR 执行抽象：生产环境由 `OcrEngine` 实现，单测可注入 Mock 验证异步并发与过期跳过。
@@ -51,6 +53,9 @@ impl OcrExecutor for OcrEngine {
             }
             OcrJobKind::DetRec { max_side } => self
                 .detect_and_rec_rgba(rgba, w, h, *max_side)
+                .map(OcrResultKind::Boxes),
+            OcrJobKind::DetRecRoi { roi, max_side } => self
+                .detect_and_rec_roi_rgba(rgba, w, h, *roi, *max_side)
                 .map(OcrResultKind::Boxes),
         }
     }
@@ -364,7 +369,8 @@ mod tests {
                     score: 0.99,
                     infer_ms: 3.5,
                 })),
-                OcrJobKind::DetRec { .. } => Ok(OcrResultKind::Boxes(vec![OcrBox {
+                OcrJobKind::DetRec { .. } | OcrJobKind::DetRecRoi { .. } => {
+                    Ok(OcrResultKind::Boxes(vec![OcrBox {
                     text: "开始行动".into(),
                     score: 0.97,
                     x0: 0.8,
@@ -373,7 +379,8 @@ mod tests {
                     y1: 0.92,
                     cx: 0.875,
                     cy: 0.86,
-                }])),
+                }]))
+                }
             }
         }
     }

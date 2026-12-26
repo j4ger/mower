@@ -995,6 +995,20 @@ impl OcrEngine {
         self.detect_and_rec_rgba(&frame, width, height, max_side)
     }
 
+    pub fn detect_and_rec_roi(
+        &self,
+        frame: Vec<u8>,
+        width: u32,
+        height: u32,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        max_side: u32,
+    ) -> Result<Vec<OcrBox>, OcrError> {
+        self.detect_and_rec_roi_rgba(&frame, width, height, [x0, y0, x1, y1], max_side)
+    }
+
     pub fn find_text(
         &self,
         frame: Vec<u8>,
@@ -1014,6 +1028,19 @@ impl OcrEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_stage_cost_text_accepts_valid_and_rejects_noise() {
+        assert_eq!(parse_stage_cost_text("-6"), Some(6));
+        assert_eq!(parse_stage_cost_text(" -18 "), Some(18));
+        assert_eq!(parse_stage_cost_text("－36"), Some(36));
+        assert_eq!(parse_stage_cost_text("21"), Some(21));
+        assert_eq!(parse_stage_cost_text("156/157"), None);
+        assert_eq!(parse_stage_cost_text("-0"), None);
+        assert_eq!(parse_stage_cost_text("-99"), None);
+        assert_eq!(parse_stage_cost_text("1-7"), None);
+        assert_eq!(parse_stage_cost_text("开始行动"), None);
+    }
 
     #[test]
     fn exported_dict_and_meta_load_cleanly() {
