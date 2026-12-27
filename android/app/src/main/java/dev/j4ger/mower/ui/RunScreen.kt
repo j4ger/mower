@@ -1,29 +1,62 @@
 package dev.j4ger.mower.ui
 
 import android.content.Intent
-import androidx.compose.foundation.Canvas
+import android.os.Build
+import android.provider.Settings
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.List
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -32,277 +65,921 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import dev.j4ger.mower.AttentionUi
+import dev.j4ger.mower.BorderMode
 import dev.j4ger.mower.GameLauncher
+import dev.j4ger.mower.MainActivity
+import dev.j4ger.mower.MowerPrefs
 import dev.j4ger.mower.RuntimeBus
 import dev.j4ger.mower.RuntimeState
 import dev.j4ger.mower.TaskReportUi
 import dev.j4ger.mower.capture.CaptureService
-import dev.j4ger.mower.statusGlyph
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private val QUICK_STAGES = listOf("" to "上次", "1-7" to "1-7", "CE-6" to "CE-6", "LS-6" to "LS-6", "AP-5" to "AP-5")
+
+private enum class ActiveSheet { NONE, PLAN, RECORDS, SETTINGS }
 
 /**
- * 运行页：**一键除草**。
- *
- * 视觉中心是一枚大圆按钮，状态、进度、下一步动作全在圆上——
- * 待命 = 绿色「开始除草」；运行中 = 轮次进度环 + 「暂停」；
- * 暂停 = 琥珀「继续」；收工/停机 = 「点按复位」。其余信息全部降级：
- * 告警只在出事时出现，参数收成一行摘要（点开才展开），概览与客户端
- * 选择折叠进「详情」。页面默认一屏只有：状态行 + 大圆按钮 + 停止。
+ * 极简单屏 Material You 主控台：
+ * 每天高频操作（选关 + 开始除草）常驻一屏；低频日常开关、历史记录、外观与调试统一下沉到 BottomSheet。
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun RunScreen() {
-    val activity = LocalContext.current as? dev.j4ger.mower.MainActivity
+fun RunScreen(onOpenDebug: () -> Unit) {
+    val context = LocalContext.current
+    val activity = context as? MainActivity
     val state by RuntimeBus.state.collectAsState()
+    var activeSheet by remember { mutableStateOf(ActiveSheet.NONE) }
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = Gap.l),
-            verticalArrangement = Arrangement.spacedBy(Gap.m),
-        ) {
-            Spacer(Modifier.height(Gap.s))
-            StatusHeader(state)
-            if (state.attentions.isNotEmpty()) {
-                AttentionCard(
-                    items = state.attentions,
-                    onDismiss = { RuntimeBus.update { it.copy(attentions = emptyList()) } },
-                )
-            }
-            state.stopHint?.let { StopNotice(state, it) }
-            if (state.interactive) {
-                PausedBanner(onResume = {
-                    CaptureService.resumeFromInteractive()
-                    activity?.finish()
-                })
-            }
-            NotReadyRow(state, onOpenA11y = {
-                activity?.startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            })
-            ConfigCard(state)
-            DetailsCard { activity?.selectClient(it) }
-            Spacer(Modifier.height(Gap.s))
-        }
-        HeroAction(
-            state,
-            onStart = {
-                // 农场模式直接进授权流程；回环模式只请求捕获
-                if (state.farmMode) activity?.startFarming() else activity?.startProjectionFlow()
-            },
-            onStop = { activity?.let { CaptureService.stop(it) } },
-            onResume = {
-                CaptureService.resumeFromInteractive()
-                activity?.finish()
-            },
-        )
-    }
-}
-
-/** 顶部状态行：状态灯 + 一句话。不是卡片，让位给英雄按钮。 */
-@Composable
-private fun StatusHeader(state: RuntimeState) {
-    val (title, sub) = statusSummary(state)
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        StatusOrb(statusGlyph(state), stateColor(state.border), size = 44)
-        Spacer(Modifier.width(Gap.m))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(title, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-            Text(
-                sub,
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        PhaseBadge(state.farmPhase)
-    }
-}
-
-/**
- * 英雄按钮：一整块圆形，环是轮次进度，圆内是"状态字 + 下一步动作"。
- * 运行中圆环带呼吸（与悬浮光环同一节奏，两处看一眼就知道还活着）。
- */
-@Composable
-private fun HeroAction(
-    state: RuntimeState,
-    onStart: () -> Unit,
-    onStop: () -> Unit,
-    onResume: () -> Unit,
-) {
     val running = state.capturing && !state.interactive && state.stopHint == null
     val paused = state.interactive
     val finished = state.stopHint != null
-    val color = stateColor(state.border)
 
-    // 主按钮的语义随状态切换：这也是"一键"的实质——任何状态下圆上只有一件事可做
-    data class Hero(
-        val glyph: String,
-        val label: String,
-        val enabled: Boolean,
-        val onClick: () -> Unit,
-    )
-    val hero = when {
-        finished -> Hero("停", "已收工 · 点按复位", true, onStop)
-        paused -> Hero("续", "继续除草", true, onResume)
-        running -> Hero(statusGlyph(state), "暂停", true, { CaptureService.enterInteractive() })
-        state.accessibilityReady ->
-            if (state.farmMode) Hero("除", "开始除草", true, onStart)
-            else Hero("捕", "开始捕获", true, onStart)
-        else -> Hero("!", "无障碍未开启", false, {})
+    val saveAndUpdate: ((RuntimeState) -> RuntimeState) -> Unit = { transform ->
+        RuntimeBus.update(transform)
+        MowerPrefs.saveConfig(context)
     }
 
-    val progress = when {
-        state.taskTotal > 0 ->
-            ((state.taskIndex.toFloat() + if (finished) 1f else 0f) / state.taskTotal).coerceIn(0f, 1f)
-        state.maxRounds > 0 ->
-            (state.farmRound.toFloat() / state.maxRounds).coerceIn(0f, 1f)
-        else -> 0f
-    }
-    val pulse = rememberInfiniteTransition(label = "hero").animateFloat(
-        initialValue = 0.35f,
-        targetValue = 0.8f,
-        animationSpec = infiniteRepeatable(tween(1600), RepeatMode.Reverse),
-        label = "ring",
-    )
-    val ringAlpha = if (running) pulse.value else 0.35f
-
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(MaterialTheme.colorScheme.background)
-            .padding(top = Gap.m, bottom = Gap.l),
-    ) {
-        Box(contentAlignment = Alignment.Center, modifier = Modifier.size(216.dp)) {
-            Canvas(modifier = Modifier.size(216.dp).graphicsLayer { alpha = ringAlpha }) {
-                val stroke = 10.dp.toPx()
-                drawArc(
-                    color = color,
-                    startAngle = -90f,
-                    sweepAngle = 360f,
-                    useCenter = false,
-                    style = Stroke(width = stroke, cap = androidx.compose.ui.graphics.StrokeCap.Round),
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                ),
+                title = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            "除草机",
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = MaterialTheme.colorScheme.onBackground,
+                        )
+                        StatusDot(state)
+                    }
+                },
+                actions = {
+                    FilledTonalIconButton(
+                        onClick = { activeSheet = ActiveSheet.RECORDS },
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        ),
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.List,
+                            contentDescription = "历史记录",
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    FilledTonalIconButton(
+                        onClick = { activeSheet = ActiveSheet.SETTINGS },
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        ),
+                    ) {
+                        Icon(
+                            Icons.Rounded.Settings,
+                            contentDescription = "设置",
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                },
+            )
+        },
+        bottomBar = {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                BottomPrimaryBar(
+                    state = state,
+                    running = running,
+                    paused = paused,
+                    finished = finished,
+                    onStart = {
+                        if (state.farmMode) activity?.startFarming()
+                        else activity?.startProjectionFlow()
+                    },
+                    onPause = { CaptureService.enterInteractive() },
+                    onResume = {
+                        CaptureService.resumeFromInteractive()
+                        activity?.finish()
+                    },
+                    onStop = { activity?.let { CaptureService.stop(it) } },
+                    onOpenA11y = {
+                        activity?.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    },
+                    modifier = Modifier.widthIn(max = 520.dp),
                 )
-                if (progress > 0f) {
-                    drawArc(
-                        color = color,
-                        startAngle = -90f,
-                        sweepAngle = 360f * progress,
-                        useCenter = false,
-                        style = Stroke(width = stroke, cap = androidx.compose.ui.graphics.StrokeCap.Round),
+            }
+        },
+    ) { padding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding),
+            contentAlignment = Alignment.TopCenter,
+        ) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 520.dp)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                if (!state.accessibilityReady) {
+                    PermissionBanner(
+                        onOpenA11y = {
+                            activity?.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                        },
+                    )
+                }
+
+                if (state.clientChoices.isNotEmpty()) {
+                    ClientPickerCard(
+                        clients = state.clientChoices,
+                        onSelect = { activity?.selectClient(it) },
+                    )
+                }
+
+                when {
+                    running -> RunningHeroCard(state)
+                    paused -> PausedHeroCard(state)
+                    finished -> FinishedHeroCard(
+                        state = state,
+                        onOpenRecords = { activeSheet = ActiveSheet.RECORDS },
+                        onOpenDebug = onOpenDebug,
+                    )
+                    else -> IdleHeroCard(
+                        state = state,
+                        onSelectStage = { code -> saveAndUpdate { it.copy(targetStage = code) } },
+                        onOpenPlan = { activeSheet = ActiveSheet.PLAN },
+                    )
+                }
+
+                if (state.attentions.isNotEmpty()) {
+                    AttentionBanner(
+                        items = state.attentions,
+                        onDismiss = { RuntimeBus.update { it.copy(attentions = emptyList()) } },
                     )
                 }
             }
-            Surface(
-                onClick = hero.onClick,
-                enabled = hero.enabled,
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.surface,
-                border = androidx.compose.foundation.BorderStroke(2.dp, color),
-                modifier = Modifier.size(164.dp),
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                    modifier = Modifier.padding(Gap.l),
+        }
+    }
+
+    if (activeSheet != ActiveSheet.NONE) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { activeSheet = ActiveSheet.NONE },
+            sheetState = sheetState,
+            containerColor = MaterialTheme.colorScheme.background,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        ) {
+            when (activeSheet) {
+                ActiveSheet.PLAN -> PlanSheetContent(
+                    state = state,
+                    onUpdate = saveAndUpdate,
+                    onClose = { activeSheet = ActiveSheet.NONE },
+                )
+                ActiveSheet.RECORDS -> RecordsSheetContent(
+                    state = state,
+                    onClearHistory = { MowerPrefs.clearHistory(context) },
+                    onClose = { activeSheet = ActiveSheet.NONE },
+                )
+                ActiveSheet.SETTINGS -> SettingsSheetContent(
+                    state = state,
+                    onUpdate = saveAndUpdate,
+                    onOpenDebug = {
+                        activeSheet = ActiveSheet.NONE
+                        onOpenDebug()
+                    },
+                    onClose = { activeSheet = ActiveSheet.NONE },
+                )
+                ActiveSheet.NONE -> Unit
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatusDot(state: RuntimeState) {
+    val running = state.capturing && !state.interactive && state.stopHint == null
+    val color = when {
+        !state.accessibilityReady -> MaterialTheme.colorScheme.error
+        state.border == BorderMode.FAIL_SAFE -> MaterialTheme.colorScheme.error
+        state.interactive -> MaterialTheme.colorScheme.tertiary
+        running -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+    }
+    val pulse = rememberInfiniteTransition(label = "dot").animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(1200), RepeatMode.Reverse),
+        label = "dotAlpha",
+    )
+    Box(
+        modifier = Modifier
+            .size(9.dp)
+            .alpha(if (running) pulse.value else 1f)
+            .clip(CircleShape)
+            .background(color),
+    )
+}
+
+@Composable
+private fun PermissionBanner(onOpenA11y: () -> Unit) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.errorContainer,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                "需开启无障碍权限",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier.weight(1f),
+            )
+            FilledTonalButton(
+                onClick = onOpenA11y,
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError,
+                ),
+            ) { Text("去开启") }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ClientPickerCard(
+    clients: List<GameLauncher.Client>,
+    onSelect: (GameLauncher.Client) -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                "选择客户端",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+            )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                clients.forEach { client ->
+                    Button(onClick = { onSelect(client) }) {
+                        Text(client.label)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun IdleHeroCard(
+    state: RuntimeState,
+    onSelectStage: (String) -> Unit,
+    onOpenPlan: () -> Unit,
+) {
+    val activeLabels = buildList {
+        if (state.enableCheckinMissions) add("邮件")
+        if (state.enableRecruit) add("公招")
+        if (state.enableBase) add("基建")
+        if (state.enableCreditMall) add("信用")
+        if (state.enableFarmSanity) add("刷理智")
+        if (state.enableCheckinMissions) add("奖励")
+    }
+    val allEnabled = state.enableCheckinMissions && state.enableRecruit &&
+        state.enableBase && state.enableCreditMall && state.enableFarmSanity
+    val planHeadline = when {
+        activeLabels.isEmpty() -> "未启用任务"
+        allEnabled -> "全套日常 · ${state.maxRounds} 轮"
+        state.enableFarmSanity -> "已选 ${activeLabels.size} 项 · ${state.maxRounds} 轮"
+        else -> "已选 ${activeLabels.size} 项"
+    }
+    val curStage = state.targetStage.trim()
+    val isCustomStage = curStage.isNotEmpty() && QUICK_STAGES.none { it.first.equals(curStage, ignoreCase = true) }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(28.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            if (state.enableFarmSanity) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        hero.glyph,
-                        fontSize = 44.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (hero.enabled) color else MaterialTheme.colorScheme.outline,
-                    )
-                    Spacer(Modifier.height(Gap.s))
-                    Text(
-                        hero.label,
-                        fontSize = 14.sp,
+                        "作战关卡",
+                        fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
-                        textAlign = TextAlign.Center,
-                        color = if (hero.enabled) MaterialTheme.colorScheme.onSurface
-                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    if (running && state.taskTotal > 0) {
-                        Spacer(Modifier.height(Gap.xs))
-                        val step = (state.taskIndex + 1).coerceAtMost(state.taskTotal)
-                        Text(
-                            "${state.activeTaskLabel.ifEmpty { "日常" }} $step/${state.taskTotal}",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    Text(
+                        curStage.ifEmpty { "续刷上次" },
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    QUICK_STAGES.forEach { (code, label) ->
+                        val selected = curStage.equals(code, ignoreCase = true)
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onSelectStage(code) },
+                            label = { Text(label, fontWeight = FontWeight.SemiBold) },
+                            shape = RoundedCornerShape(12.dp),
+                            border = null,
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                            ),
                         )
-                    } else if (running && state.maxRounds > 0) {
-                        Spacer(Modifier.height(Gap.xs))
+                    }
+                    if (isCustomStage) {
+                        FilterChip(
+                            selected = true,
+                            onClick = onOpenPlan,
+                            label = { Text(curStage, fontWeight = FontWeight.SemiBold) },
+                            shape = RoundedCornerShape(12.dp),
+                            border = null,
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                            ),
+                        )
+                    }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable(onClick = onOpenPlan)
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        planHeadline,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    if (activeLabels.isNotEmpty()) {
+                        Spacer(Modifier.height(2.dp))
                         Text(
-                            "第 ${state.farmRound}/${state.maxRounds} 轮",
+                            activeLabels.joinToString(" · "),
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Icon(
+                    Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = "配置",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RunningHeroCard(state: RuntimeState) {
+    val totalSteps = state.taskTotal.coerceAtLeast(1)
+    val currentStep = (state.taskIndex + 1).coerceIn(1, totalSteps)
+    val stage = state.targetStage.trim().ifEmpty { "续刷" }
+    val headline = when {
+        state.activeTaskLabel.contains("刷理智") && state.maxRounds > 0 ->
+            "第 ${state.farmRound.coerceAtLeast(1)} / ${state.maxRounds} 轮"
+        state.activeTaskLabel.isNotEmpty() -> state.activeTaskLabel
+        else -> "运行中"
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(28.dp),
+        color = MaterialTheme.colorScheme.primaryContainer,
+    ) {
+        Column(
+            modifier = Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    "${state.activeTaskLabel.ifEmpty { "日常" }} · $stage",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                )
+                if (state.farmSanity >= 0) {
+                    Text(
+                        "理智 ${state.farmSanity}",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+            }
+            Text(
+                headline,
+                style = MaterialTheme.typography.headlineLarge,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                for (i in 1..totalSteps) {
+                    val segColor = when {
+                        i < currentStep -> MaterialTheme.colorScheme.primary
+                        i == currentStep -> MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.65f)
+                        else -> MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.16f)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(5.dp)
+                            .clip(CircleShape)
+                            .background(segColor),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PausedHeroCard(state: RuntimeState) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(28.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+    ) {
+        Column(
+            modifier = Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                "已暂停",
+                style = MaterialTheme.typography.headlineMedium,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+            )
+            if (state.activeTaskLabel.isNotEmpty()) {
+                Text(
+                    state.activeTaskLabel,
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FinishedHeroCard(
+    state: RuntimeState,
+    onOpenRecords: () -> Unit,
+    onOpenDebug: () -> Unit,
+) {
+    val failSafe = state.farmPhase == "failsafe" || state.border == BorderMode.FAIL_SAFE
+    val bg = if (failSafe) MaterialTheme.colorScheme.errorContainer
+    else MaterialTheme.colorScheme.surfaceContainerLow
+    val fg = if (failSafe) MaterialTheme.colorScheme.onErrorContainer
+    else MaterialTheme.colorScheme.onSurface
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(28.dp),
+        color = bg,
+    ) {
+        Column(
+            modifier = Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                if (failSafe) "已安全停机" else "今日已完成",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = fg.copy(alpha = 0.78f),
+            )
+            Text(
+                state.stopHint ?: if (failSafe) "需人工查看" else "全部任务已收工",
+                style = MaterialTheme.typography.titleLarge,
+                color = fg,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilledTonalButton(onClick = onOpenRecords) {
+                    Text("查看明细")
+                }
+                if (failSafe) {
+                    TextButton(onClick = onOpenDebug) {
+                        Text("调试日志", color = fg)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AttentionBanner(items: List<AttentionUi>, onDismiss: () -> Unit) {
+    val lead = items.first()
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.tertiaryContainer,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Icon(
+                Icons.Rounded.Star,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                modifier = Modifier.size(20.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    lead.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                )
+                val sub = if (items.size > 1) "${lead.detail}（共 ${items.size} 项）" else lead.detail
+                if (sub.isNotBlank()) {
+                    Text(
+                        sub,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.8f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            TextButton(onClick = onDismiss) {
+                Text("知道了", color = MaterialTheme.colorScheme.onTertiaryContainer)
+            }
+        }
+    }
+}
+
+@Composable
+private fun BottomPrimaryBar(
+    state: RuntimeState,
+    running: Boolean,
+    paused: Boolean,
+    finished: Boolean,
+    onStart: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onStop: () -> Unit,
+    onOpenA11y: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val pillHeight = 56.dp
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        when {
+            !state.accessibilityReady -> {
+                Button(
+                    onClick = onOpenA11y,
+                    shape = CircleShape,
+                    modifier = Modifier.weight(1f).height(pillHeight),
+                ) {
+                    Text("开启无障碍", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+            running -> {
+                FilledTonalButton(
+                    onClick = onPause,
+                    shape = CircleShape,
+                    modifier = Modifier.weight(1f).height(pillHeight),
+                ) {
+                    Text("暂停", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                }
+                Button(
+                    onClick = onStop,
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    ),
+                    modifier = Modifier.height(pillHeight),
+                    contentPadding = PaddingValues(horizontal = 24.dp),
+                ) {
+                    Text("停止", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+            paused -> {
+                Button(
+                    onClick = onResume,
+                    shape = CircleShape,
+                    modifier = Modifier.weight(1f).height(pillHeight),
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("继续除草", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                }
+                FilledTonalButton(
+                    onClick = onStop,
+                    shape = CircleShape,
+                    modifier = Modifier.height(pillHeight),
+                    contentPadding = PaddingValues(horizontal = 22.dp),
+                ) {
+                    Text("停止", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+            finished -> {
+                val failSafe = state.border == BorderMode.FAIL_SAFE
+                Button(
+                    onClick = onStart,
+                    shape = CircleShape,
+                    modifier = Modifier.weight(1f).height(pillHeight),
+                ) {
+                    Icon(
+                        if (failSafe) Icons.Rounded.Refresh else Icons.Rounded.PlayArrow,
+                        contentDescription = null,
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        if (failSafe) "重新开始" else "再来一轮",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+            else -> {
+                Button(
+                    onClick = onStart,
+                    shape = CircleShape,
+                    modifier = Modifier.weight(1f).height(pillHeight),
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        if (state.farmMode) "开始除草" else "开始捕获",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlanSheetContent(
+    state: RuntimeState,
+    onUpdate: ((RuntimeState) -> RuntimeState) -> Unit,
+    onClose: () -> Unit,
+) {
+    val editable = !state.capturing
+    var customStage by remember(state.targetStage) { mutableStateOf(state.targetStage) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("日常配置", style = MaterialTheme.typography.titleLarge)
+            TextButton(onClick = onClose) { Text("完成") }
+        }
+
+        TonalGroupCard {
+            GroupSwitchRow("邮件与奖励", state.enableCheckinMissions, editable) { v ->
+                onUpdate { it.copy(enableCheckinMissions = v) }
+            }
+            GroupDivider()
+            GroupSwitchRow("公开招募", state.enableRecruit, editable) { v ->
+                onUpdate { it.copy(enableRecruit = v) }
+            }
+            GroupDivider()
+            GroupSwitchRow("基建换班", state.enableBase, editable) { v ->
+                onUpdate { it.copy(enableBase = v) }
+            }
+            GroupDivider()
+            GroupSwitchRow("信用商店", state.enableCreditMall, editable) { v ->
+                onUpdate { it.copy(enableCreditMall = v) }
+            }
+            GroupDivider()
+            GroupSwitchRow("刷理智", state.enableFarmSanity, editable) { v ->
+                onUpdate { it.copy(enableFarmSanity = v) }
+            }
+        }
+
+        if (state.enableFarmSanity) {
+            TonalGroupCard {
+                GroupStepperRow("最大轮数", state.maxRounds, editable, 1..99) { v ->
+                    onUpdate { it.copy(maxRounds = v) }
+                }
+                GroupDivider()
+                GroupSwitchRow("使用理智顶液", state.allowRefill, editable) { v ->
+                    onUpdate { it.copy(allowRefill = v) }
+                }
+                GroupDivider()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedTextField(
+                        value = customStage,
+                        onValueChange = {
+                            customStage = it.uppercase(Locale.US).take(12)
+                            onUpdate { s -> s.copy(targetStage = customStage.trim()) }
+                        },
+                        enabled = editable,
+                        singleLine = true,
+                        label = { Text("自定义关卡号（留空续刷上次）") },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+
+        if (state.enableRecruit) {
+            TonalGroupCard {
+                GroupSwitchRow("公招自动刷新 3★ 词条", state.allowRecruitRefresh, editable) { v ->
+                    onUpdate { it.copy(allowRecruitRefresh = v) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecordsSheetContent(
+    state: RuntimeState,
+    onClearHistory: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val fmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.US) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("运行记录", style = MaterialTheme.typography.titleLarge)
+            Row {
+                if (state.runHistory.isNotEmpty()) {
+                    TextButton(onClick = onClearHistory) { Text("清空") }
+                }
+                TextButton(onClick = onClose) { Text("关闭") }
+            }
+        }
+
+        if (state.taskReports.isNotEmpty()) {
+            TonalGroupCard {
+                state.taskReports.forEachIndexed { idx, r ->
+                    if (idx > 0) GroupDivider()
+                    TaskReportRow(r)
+                }
+            }
+        }
+
+        if (state.runHistory.isEmpty() && state.taskReports.isEmpty()) {
+            TonalGroupCard {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 28.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("暂无记录", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        } else if (state.runHistory.isNotEmpty()) {
+            TonalGroupCard {
+                state.runHistory.forEachIndexed { idx, item ->
+                    if (idx > 0) GroupDivider()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp, vertical = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "${fmt.format(Date(item.finishedAtMs))} · ${item.title}",
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                            if (item.detail.isNotBlank()) {
+                                Text(
+                                    item.detail,
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        Text(
+                            if (item.ok) "完成" else "停机",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (item.ok) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.error,
                         )
                     }
                 }
             }
         }
-        if (state.capturing && !finished) {
-            TextButton(onClick = onStop) {
-                Text(
-                    "停止除草",
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.error,
-                )
-            }
-        }
     }
 }
 
-/**
- * 非阻塞待关注事项卡片（ADR-0006）：例如公招遇到「高级资深干员」/「资深干员」时，
- * 引擎不会中途停机打断日常，而是自动保留槽位并在做完后统一汇总到此处和通知栏。
- */
 @Composable
-private fun AttentionCard(items: List<AttentionUi>, onDismiss: () -> Unit) {
-    SectionCard(
-        title = "待关注事项 · 已为你保留（${items.size}）",
-        subtitle = "高价值词条未消耗，其余日常不受打断",
-        trailing = {
-            TextButton(onClick = onDismiss) { Text("知道了", fontSize = 12.sp) }
-        },
+private fun TaskReportRow(r: TaskReportUi) {
+    val (glyph, tint) = when (r.status) {
+        "done" -> "✓" to MaterialTheme.colorScheme.primary
+        "running" -> "▶" to MaterialTheme.colorScheme.primary
+        "failed" -> "✗" to MaterialTheme.colorScheme.error
+        "skipped" -> "–" to MaterialTheme.colorScheme.onSurfaceVariant
+        else -> "○" to MaterialTheme.colorScheme.outline
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 18.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        items.forEach { item ->
-            val badgeColor = when (item.level) {
-                "highlight" -> MaterialTheme.colorScheme.secondary
-                "warning" -> MaterialTheme.colorScheme.error
-                else -> MaterialTheme.colorScheme.primary
-            }
-            val badgeText = when (item.level) {
-                "highlight" -> "高价值"
-                "warning" -> "注意"
-                else -> "提示"
-            }
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(Gap.s),
-                ) {
-                    Text(
-                        badgeText,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = badgeColor,
-                    )
-                    Text(item.title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                }
+        Text(glyph, fontWeight = FontWeight.Bold, color = tint)
+        Column(modifier = Modifier.weight(1f)) {
+            Text(r.label, style = MaterialTheme.typography.titleMedium)
+            if (r.summary.isNotBlank()) {
                 Text(
-                    item.detail,
+                    r.summary,
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -311,252 +988,71 @@ private fun AttentionCard(items: List<AttentionUi>, onDismiss: () -> Unit) {
     }
 }
 
-/** 单个日常任务的执行报告列表（折叠在收工卡片与详情卡片中）。 */
 @Composable
-private fun TaskReportsList(reports: List<TaskReportUi>) {
-    Column(verticalArrangement = Arrangement.spacedBy(Gap.xs)) {
-        reports.forEach { r ->
-            val (icon, tint) = when (r.status) {
-                "done" -> "✓" to MaterialTheme.colorScheme.primary
-                "running" -> "▶" to MaterialTheme.colorScheme.secondary
-                "failed" -> "✗" to MaterialTheme.colorScheme.error
-                "skipped" -> "–" to MaterialTheme.colorScheme.onSurfaceVariant
-                else -> "○" to MaterialTheme.colorScheme.outline
-            }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(Gap.s),
-            ) {
-                Text(icon, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = tint)
-                Text(r.label, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                if (r.summary.isNotEmpty()) {
-                    Text(
-                        r.summary,
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
+private fun SettingsSheetContent(
+    state: RuntimeState,
+    onUpdate: ((RuntimeState) -> RuntimeState) -> Unit,
+    onOpenDebug: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val nextTheme: () -> Unit = {
+        val next = when (state.themeMode) {
+            "system" -> "light"
+            "light" -> "dark"
+            else -> "system"
+        }
+        onUpdate { it.copy(themeMode = next) }
+    }
+    val themeLabel = when (state.themeMode) {
+        "light" -> "浅色"
+        "dark" -> "深色"
+        else -> "跟随系统"
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("设置", style = MaterialTheme.typography.titleLarge)
+            TextButton(onClick = onClose) { Text("完成") }
+        }
+
+        TonalGroupCard {
+            GroupRow("外观模式", themeLabel, onClick = nextTheme)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                GroupDivider()
+                GroupSwitchRow("动态壁纸取色", state.dynamicColor) { v ->
+                    onUpdate { it.copy(dynamicColor = v) }
                 }
             }
         }
-    }
-}
 
-/**
- * 停机说明：**原因 + 下一步动作**（文案来自 Rust 侧的类型化 StopReason）。
- * 正常收工用中性色、故障用警示色——免得"理智跑完"和"认不出屏幕"长得一样。
- */
-@Composable
-private fun StopNotice(state: RuntimeState, hint: String) {
-    val warn = state.farmPhase == "failsafe"
-    SectionCard(title = if (warn) "已停机（需处理）" else "已收工") {
-        Text(hint, fontSize = 13.sp)
-        if (state.taskReports.isNotEmpty()) {
-            HorizontalDivider()
-            TaskReportsList(state.taskReports)
-        }
-        if (warn) {
-            Text(
-                "现场已落盘：fail_*.txt + 最近几帧（mowerctl.sh fail 可拉取）",
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        if (state.stopReason != null) {
-            Text(
-                "原因代码 ${state.stopReason}",
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.error.copy(alpha = 0.8f),
-            )
-        }
-    }
-}
-
-/** 就绪检查：**只在缺项时出现**（全就绪时一块都不显示，保持主页干净）。 */
-@Composable
-private fun NotReadyRow(state: RuntimeState, onOpenA11y: () -> Unit) {
-    val needA11y = !state.accessibilityReady
-    val needAssets = state.farmMode && !state.farmAvailable
-    if (!needA11y && !needAssets) return
-    SectionCard(title = "还差这些才能开工") {
-        Row(horizontalArrangement = Arrangement.spacedBy(Gap.s)) {
-            if (needA11y) ReadinessPill("无障碍", false, onOpenA11y)
-            if (needAssets) ReadinessPill("感知素材", false, null)
-        }
-        Text(
-            if (needA11y) "无障碍是注入通道；未开启时不会执行任何动作"
-            else "缺感知素材时农场拒绝启动（宁停不乱点）",
-            fontSize = 11.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-}
-
-/** 日常计划与出战设置：折叠成一行摘要，点开勾选任务和步进参数；运行中禁用。 */
-@Composable
-private fun ConfigCard(state: RuntimeState) {
-    var open by remember { mutableStateOf(false) }
-    val planParts = buildList {
-        if (state.enableCheckinMissions) add("签到/任务")
-        if (state.enableRecruit) add("公招")
-        if (state.enableBase) add("基建")
-        if (state.enableFarmSanity) {
-            val st = state.targetStage.trim()
-            add(if (st.isNotEmpty()) "刷$st(${state.maxRounds}轮)" else "刷理智(${state.maxRounds}轮)")
-        }
-    }
-    val summary = if (planParts.isEmpty()) "未勾选任何日常任务" else planParts.joinToString(" · ")
-    ExpandableCard(
-        title = if (state.farmMode) "日常计划 · 任务编排" else "帧回环（未启用日常）",
-        summary = summary,
-        expanded = open,
-        onToggle = { open = !open },
-    ) {
-        val running = state.capturing
-        PlanToggleRow(
-            label = "签到 / 邮件 / 每日任务",
-            hint = "开场清弹窗领邮件，收工前统一领每日与周常",
-            checked = state.enableCheckinMissions,
-            enabled = !running,
-        ) { RuntimeBus.update { s -> s.copy(enableCheckinMissions = it) } }
-        PlanToggleRow(
-            label = "公开招募",
-            hint = "高资/资深自动保留不消耗，跑完后汇总提醒",
-            checked = state.enableRecruit,
-            enabled = !running,
-        ) { RuntimeBus.update { s -> s.copy(enableRecruit = it) } }
-        PlanToggleRow(
-            label = "基建收菜与换班",
-            hint = "待办抽屉一键收菜、疲劳巡检换班与会客室线索",
-            checked = state.enableBase,
-            enabled = !running,
-        ) { RuntimeBus.update { s -> s.copy(enableBase = it) } }
-        PlanToggleRow(
-            label = "刷理智",
-            hint = "自动校准理智消耗；不足干净收工，不中断领任务",
-            checked = state.enableFarmSanity,
-            enabled = !running,
-        ) { RuntimeBus.update { s -> s.copy(enableFarmSanity = it) } }
-
-        if (state.enableFarmSanity) {
-            HorizontalDivider()
-            StepperRow(
-                label = "入场理智（初值）",
-                value = state.sanityInput,
-                hint = "进入关卡详情后由本地 PP-OCRv4 自动校准",
-                enabled = !running,
-                range = 0..999,
-            ) { RuntimeBus.update { s -> s.copy(sanityInput = it) } }
-            StepperRow(
-                label = "最大轮数",
-                value = state.maxRounds,
-                hint = "跑满或理智耗尽均正常推进下一项任务",
-                enabled = !running,
-                range = 1..99,
-            ) { RuntimeBus.update { s -> s.copy(maxRounds = it) } }
-        }
-        if (running) {
-            Text(
-                "运行中锁定配置；如需中途调整请先暂停或热更新",
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-}
-
-@Composable
-private fun PlanToggleRow(
-    label: String,
-    hint: String,
-    checked: Boolean,
-    enabled: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(label, fontSize = 14.sp)
-            Text(hint, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Switch(checked = checked, enabled = enabled, onCheckedChange = onCheckedChange)
-    }
-}
-
-/** 详情：联调数字与客户端选择，收进折叠卡片，正常使用时一眼略过。 */
-@Composable
-private fun DetailsCard(onSelectClient: (GameLauncher.Client) -> Unit) {
-    val state by RuntimeBus.state.collectAsState()
-    var open by remember { mutableStateOf(false) }
-    if (state.clientChoices.isEmpty() && state.lastDumpPath.isEmpty() && state.framesProcessed == 0L) {
-        // 还没跑过且无选择项：详情卡没内容，干脆不出现
-        return
-    }
-    ExpandableCard(
-        title = "详情",
-        summary = "识别屏 ${state.lastScreen ?: "—"} · ${state.framesProcessed} 帧 · ${state.tapsDispatched} 次点击",
-        expanded = open,
-        onToggle = { open = !open },
-    ) {
-        InfoRow("识别屏", state.lastScreen ?: "—", emphasized = true)
-        InfoRow("最近动作", state.lastAction)
-        InfoRow(
-            "帧 / 点击",
-            "${state.framesProcessed} 帧 · ${state.tapsDispatched} 次点击" +
-                if (state.frameSize.isNotEmpty()) " · ${state.frameSize}" else "",
-        )
-        if (state.taskReports.isNotEmpty()) {
-            HorizontalDivider()
-            TaskReportsList(state.taskReports)
-        }
-        if (state.lastDumpPath.isNotEmpty()) {
-            HorizontalDivider()
-            InfoRow("最近转储", state.lastDumpPath.substringAfterLast('/'))
-        }
-        if (state.clientChoices.isNotEmpty()) {
-            HorizontalDivider()
-            state.clientChoices.forEach { client ->
-                OutlinedButton(
-                    onClick = { onSelectClient(client) },
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text("启动${client.label}") }
+        TonalGroupCard {
+            GroupSwitchRow("影子模式", state.uiShadowMode) { checked ->
+                RuntimeBus.update { it.copy(uiShadowMode = checked) }
+                CaptureService.reloadFarm()
             }
+            GroupDivider()
+            GroupRow(
+                title = "调试与日志",
+                onClick = onOpenDebug,
+                trailing = {
+                    Icon(
+                        Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                },
+            )
         }
     }
-}
-
-/** 面板展开即暂停（plan §4.2）：这条横幅解释"为什么现在是停着的"。 */
-@Composable
-private fun PausedBanner(onResume: () -> Unit) {
-    SectionCard {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("已暂停 · 面板交互中", fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                Text(
-                    "帧流已关断，手势已取消——收起面板即继续并重同步",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            OutlinedButton(onResume) { Text("收起并继续") }
-        }
-    }
-}
-
-@Composable
-private fun PhaseBadge(phase: String) {
-    val (label, tint) = when (phase) {
-        "nav" -> "导航" to MaterialTheme.colorScheme.primary
-        "wait" -> "战斗" to MaterialTheme.colorScheme.primary
-        "dismiss" -> "结算" to MaterialTheme.colorScheme.secondary
-        "done" -> "完成" to MaterialTheme.colorScheme.primary
-        "failsafe" -> "停机" to MaterialTheme.colorScheme.error
-        else -> "待命" to MaterialTheme.colorScheme.outline
-    }
-    Text(
-        label,
-        fontSize = 11.sp,
-        color = tint,
-        fontWeight = FontWeight.SemiBold,
-        modifier = Modifier.padding(start = Gap.s),
-    )
 }

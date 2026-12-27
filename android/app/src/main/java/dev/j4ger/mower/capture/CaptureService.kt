@@ -46,6 +46,7 @@ class CaptureService : Service() {
     @Volatile
     private var pipeline: dev.j4ger.mower.core.PipelineDriver? = null
     private var attentionNotified = false
+    private var historyRecorded = false
     private var frameWidth = 0
     private var frameHeight = 0
     private var displayWidth = 0
@@ -500,6 +501,8 @@ class CaptureService : Service() {
         failDumped = false
         failRing.clear()
         attentionNotified = false
+        historyRecorded = false
+        dev.j4ger.mower.MowerPrefs.ensureLoaded(this)
         RuntimeBus.update {
             it.copy(
                 frameSize = "$frameWidth×$frameHeight",
@@ -600,6 +603,30 @@ class CaptureService : Service() {
             )
         }
         if (tick.stop != null) dumpPipelineFailureContext(tick)
+        if ((tick.done || tick.stop != null) && !historyRecorded) {
+            historyRecorded = true
+            val cur = RuntimeBus.state.value
+            val stageLabel = cur.targetStage.trim().ifEmpty { "续刷" }
+            val ok = phase != "failsafe"
+            val summaryParts = reportsUi.mapNotNull { r ->
+                r.summary.takeIf { it.isNotBlank() }?.let { "${r.label} $it" }
+            }
+            val detail = if (summaryParts.isNotEmpty()) {
+                summaryParts.take(3).joinToString(" · ")
+            } else {
+                stopHint ?: tick.note
+            }
+            dev.j4ger.mower.MowerPrefs.appendHistory(
+                this,
+                dev.j4ger.mower.RunRecordUi(
+                    finishedAtMs = System.currentTimeMillis(),
+                    title = if (ok) "日常 · $stageLabel" else "停机 · ${tick.stop?.name ?: "FAIL_SAFE"}",
+                    detail = detail,
+                    ok = ok,
+                    attentionCount = attentionsUi.size,
+                ),
+            )
+        }
         if (phase == "failsafe" && RuntimeBus.state.value.border != BorderMode.FAIL_SAFE) {
             RuntimeBus.update { it.copy(border = BorderMode.FAIL_SAFE) }
             runCatching { MowerAccessibilityService.instance?.setBorder(BorderMode.FAIL_SAFE) }
@@ -951,6 +978,7 @@ class CaptureService : Service() {
         failDumped = false
         failRing.clear()
         attentionNotified = false
+        historyRecorded = false
         val planJson = dev.j4ger.mower.core.PipelineDriver.buildPlanJson(RuntimeBus.state.value)
         if (v2.updatePlan(planJson)) {
             val summary = v2.summary()

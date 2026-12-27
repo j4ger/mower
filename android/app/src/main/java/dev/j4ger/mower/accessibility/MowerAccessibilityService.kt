@@ -51,7 +51,10 @@ class MowerAccessibilityService : AccessibilityService() {
 
     private var controlsView: View? = null
     private var controlsParams: WindowManager.LayoutParams? = null
-    private var ballView: TextView? = null
+    private var snappedRight = true
+    private var pillContainer: LinearLayout? = null
+    private var statusDotView: View? = null
+    private var pillLabelView: TextView? = null
     private var miniBar: LinearLayout? = null
     private var pauseButton: TextView? = null
     private var miniBarHide: Runnable? = null
@@ -246,7 +249,8 @@ class MowerAccessibilityService : AccessibilityService() {
         val root = buildControls()
         controlsView = root
         val (sw, sh) = screenSize()
-        val (bx, by) = savedBallPosition(sw, sh)
+        val (rightSide, by) = savedBallPosition(sh)
+        snappedRight = rightSide
         controlsParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -254,8 +258,8 @@ class MowerAccessibilityService : AccessibilityService() {
             overlayFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL),
             PixelFormat.TRANSLUCENT,
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = bx
+            gravity = Gravity.TOP or if (snappedRight) Gravity.END else Gravity.START
+            x = (EDGE_MARGIN_DP * dp).toInt()
             y = by
         }.also { applyCutout(it) }
         runCatching { wm.addView(root, controlsParams) }
@@ -271,86 +275,135 @@ class MowerAccessibilityService : AccessibilityService() {
         val wm = getSystemService(WindowManager::class.java) ?: return
         controlsView?.let { runCatching { wm.removeView(it) } }
         controlsView = null
-        ballView = null
+        pillContainer = null
+        statusDotView = null
+        pillLabelView = null
         miniBar = null
     }
 
-    /** 悬浮球 + 迷你操作条。球常驻（待机也在，否则游戏里无处可点），条默认收起。 */
-    /** 状态胶囊 + 操作条。胶囊常驻（待机也在，否则游戏里无处可点），操作条默认收起。 */
+    /**
+     * 明快极简悬浮微胶囊 + 单行快捷条：
+     * - 收缩态：36dp 亮白高对比小胶囊（状态彩点 + 极短进度如 4/10，待机半透明隐身）；
+     * - 展开态：贴边反向滑出 40dp 亮白圆角快捷条（3 个圆形图标按钮：暂停/面板/停止）。
+     */
     private fun buildControls(): View {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
+            // 为圆角胶囊的阴影留出透明边距，避免 WindowManager WRAP_CONTENT 切出方形硬边
+            val pad = (6 * dp).toInt()
+            setPadding(pad, pad, pad, pad)
         }
+
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            background = surfacePillDrawable(BAR_BG_WHITE)
+            elevation = 8f * dp
+            val padH = (6 * dp).toInt()
+            val padV = (4 * dp).toInt()
+            setPadding(padH, padV, padH, padV)
             visibility = View.GONE
         }
-        pauseButton = miniButton("暂停") { togglePause() }
+        pauseButton = circleActionButton("❚❚", BTN_BG_NEUTRAL, BTN_FG_DARK, "暂停或继续") { togglePause() }
         bar.addView(pauseButton)
-        bar.addView(miniButton("面板") { openPanel() })
-        bar.addView(miniButton("停止", destructive = true) { stopBot() })
+        bar.addView(circleActionButton("↗", BTN_BG_NEUTRAL, BTN_FG_DARK, "打开除草机") { openPanel() })
+        bar.addView(circleActionButton("×", BTN_BG_DANGER, BTN_FG_DANGER, "停止除草") { stopBot() })
         miniBar = bar
         root.addView(
             bar,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { rightMargin = (8 * dp).toInt() },
+            ).apply { rightMargin = (6 * dp).toInt() },
         )
 
-        val ball = TextView(this).apply {
-            val size = (BALL_DP * dp).toInt()
-            layoutParams = LinearLayout.LayoutParams(size, size)
-            gravity = Gravity.CENTER
-            textSize = 15f
-            setTextColor(Color.WHITE)
-            background = circleDrawable(BORDER_IDLE)
-            text = "待"
-            elevation = 4f * dp
-            isClickable = true
-            contentDescription = "除草机悬浮球：点开操作条，拖动可移动，长按暂停或继续"
-            setOnClickListener { toggleMiniBar() }
-            setOnLongClickListener { togglePause(); true }
-            setOnTouchListener(ballTouchListener())
+        val dotSize = (8 * dp).toInt()
+        val dot = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dotSize, dotSize).apply {
+                marginEnd = (6 * dp).toInt()
+            }
+            background = dotDrawable(BORDER_GREEN)
+            visibility = View.GONE
         }
-        ballView = ball
-        root.addView(ball)
-        return root
-    }
+        statusDotView = dot
 
-    private fun miniButton(label: String, destructive: Boolean = false, onClick: () -> Unit): TextView =
-        TextView(this).apply {
-            val h = (BALL_DP * dp).toInt()
+        val label = TextView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+            gravity = Gravity.CENTER
+            textSize = 12.5f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(PILL_TEXT_IDLE)
+            text = "除"
+        }
+        pillLabelView = label
+
+        val pill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            val h = (PILL_HEIGHT_DP * dp).toInt()
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 h,
-            ).apply { leftMargin = (4 * dp).toInt() }
-            minWidth = (54 * dp).toInt()
-            gravity = Gravity.CENTER
-            textSize = 12f
-            text = label
-            setTextColor(if (destructive) Color.argb(255, 255, 190, 190) else Color.WHITE)
-            background = pillDrawable(destructive)
-            setPadding((12 * dp).toInt(), 0, (12 * dp).toInt(), 0)
+            )
+            minimumWidth = h
+            setPadding((11 * dp).toInt(), 0, (11 * dp).toInt(), 0)
+            background = surfacePillDrawable(PILL_BG_IDLE)
+            elevation = 6f * dp
             isClickable = true
-            setOnClickListener { onClick() }
+            contentDescription = "除草机悬浮胶囊：点开快捷条，拖动移动，长按暂停"
+            setOnClickListener { toggleMiniBar() }
+            setOnTouchListener(ballTouchListener())
+            addView(dot)
+            addView(label)
         }
-
-    private fun circleDrawable(color: Int) = GradientDrawable().apply {
-        shape = GradientDrawable.OVAL
-        setColor(Color.argb(216, 18, 21, 24))
-        setStroke((2.5f * dp).toInt(), color)
+        pillContainer = pill
+        root.addView(pill)
+        return root
     }
 
-    private fun pillDrawable(destructive: Boolean) = GradientDrawable().apply {
-        cornerRadius = 18f * dp
-        setColor(Color.argb(222, 18, 21, 24))
-        setStroke(
-            (1.2f * dp).toInt(),
-            if (destructive) BORDER_RED else Color.argb(160, 200, 210, 200),
-        )
+    private fun circleActionButton(
+        glyph: String,
+        bgColor: Int,
+        fgColor: Int,
+        desc: String,
+        onClick: () -> Unit,
+    ): TextView = TextView(this).apply {
+        val sz = (32 * dp).toInt()
+        layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
+            marginStart = (3 * dp).toInt()
+            marginEnd = (3 * dp).toInt()
+        }
+        gravity = Gravity.CENTER
+        textSize = 13f
+        typeface = android.graphics.Typeface.DEFAULT_BOLD
+        text = glyph
+        setTextColor(fgColor)
+        contentDescription = desc
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(bgColor)
+        }
+        isClickable = true
+        setOnClickListener { onClick() }
+    }
+
+    private fun surfacePillDrawable(bgColor: Int, strokeColor: Int? = null) = GradientDrawable().apply {
+        cornerRadius = 999f * dp
+        setColor(bgColor)
+        if (strokeColor != null) {
+            setStroke((1.2f * dp).toInt(), strokeColor)
+        }
+    }
+
+    private fun dotDrawable(color: Int) = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(color)
     }
 
     /**
@@ -379,7 +432,10 @@ class MowerAccessibilityService : AccessibilityService() {
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = e.rawX
                     downRawY = e.rawY
-                    startX = p.x
+                    val (sw, _) = screenSize()
+                    val cw = controlsView?.width ?: (PILL_HEIGHT_DP * dp).toInt()
+                    // 拖动开始时换算为绝对 START 坐标，保证左右任一侧贴边起拖都不跳变
+                    startX = if (snappedRight) (sw - cw - p.x).coerceAtLeast(0) else p.x
                     startY = p.y
                     moved = false
                     longPressFired = false
@@ -395,8 +451,11 @@ class MowerAccessibilityService : AccessibilityService() {
                     }
                     if (moved) {
                         val (sw, sh) = screenSize()
-                        p.x = (startX + dx).toInt().coerceIn(0, (sw - v.width).coerceAtLeast(0))
-                        p.y = (startY + dy).toInt().coerceIn(0, (sh - v.height).coerceAtLeast(0))
+                        val cw = controlsView?.width ?: v.width
+                        val ch = controlsView?.height ?: v.height
+                        p.gravity = Gravity.TOP or Gravity.START
+                        p.x = (startX + dx).toInt().coerceIn(0, (sw - cw).coerceAtLeast(0))
+                        p.y = (startY + dy).toInt().coerceIn(0, (sh - ch).coerceAtLeast(0))
                         runCatching { getSystemService(WindowManager::class.java)?.updateViewLayout(controlsView, p) }
                     }
                 }
@@ -418,25 +477,23 @@ class MowerAccessibilityService : AccessibilityService() {
         val wm = getSystemService(WindowManager::class.java) ?: return
         val (sw, sh) = screenSize()
         val w = controlsView?.width ?: 0
-        p.x = if (p.x + w / 2 < sw / 2) 0 else (sw - w).coerceAtLeast(0)
+        snappedRight = (p.x + w / 2) >= sw / 2
+        // 使用 Gravity.END/START 贴边锚定：胶囊变宽或展开快捷条时自动向屏内伸展，永不裁切出界
+        p.gravity = Gravity.TOP or if (snappedRight) Gravity.END else Gravity.START
+        p.x = (EDGE_MARGIN_DP * dp).toInt()
         p.y = p.y.coerceIn(0, (sh - (controlsView?.height ?: 0)).coerceAtLeast(0))
         runCatching { wm.updateViewLayout(controlsView, p) }
-        prefs().edit().putInt(KEY_BALL_X, p.x).putInt(KEY_BALL_Y, p.y).apply()
+        prefs().edit().putBoolean(KEY_BALL_RIGHT, snappedRight).putInt(KEY_BALL_Y, p.y).apply()
     }
 
-    /** 球位置记忆：默认贴右侧中部（竖屏/横屏都取当前屏幕尺寸算）。 */
-    private fun savedBallPosition(sw: Int, sh: Int): Pair<Int, Int> {
+    /** 胶囊位置记忆：返回 (是否贴右侧, y 坐标)，默认贴右侧上三分之一处。 */
+    private fun savedBallPosition(sh: Int): Pair<Boolean, Int> {
         val p = prefs()
-        val size = (BALL_DP * dp).toInt()
-        val savedX = p.getInt(KEY_BALL_X, -1)
+        val size = (PILL_HEIGHT_DP * dp).toInt()
+        val right = p.getBoolean(KEY_BALL_RIGHT, true)
         val savedY = p.getInt(KEY_BALL_Y, -1)
-        // 记忆位置也要夹到当前屏幕内：旋转后旧坐标可能已经在屏幕外
-        if (savedX >= 0 && savedY >= 0) {
-            return savedX.coerceIn(0, (sw - size).coerceAtLeast(0)) to
-                savedY.coerceIn(0, (sh - size).coerceAtLeast(0))
-        }
-        // 默认贴右侧、纵向三分之一处：不挡游戏主要操作区，也离系统边缘手势远
-        return (sw - size - (12 * dp).toInt()).coerceAtLeast(0) to (sh / 3)
+        val y = if (savedY >= 0) savedY.coerceIn(0, (sh - size).coerceAtLeast(0)) else (sh / 3)
+        return right to y
     }
 
     private fun prefs() = getSharedPreferences(PREFS, MODE_PRIVATE)
@@ -463,24 +520,22 @@ class MowerAccessibilityService : AccessibilityService() {
      */
     private fun layoutBarDirection() {
         val root = controlsView as? LinearLayout ?: return
-        val ball = ballView ?: return
+        val pill = pillContainer ?: return
         val bar = miniBar ?: return
-        val (sw, _) = screenSize()
-        val ballOnLeft = (controlsParams?.x ?: 0) + ball.width / 2 < sw / 2
         root.removeAllViews()
         val lp = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT,
         ).apply {
-            marginStart = (8 * dp).toInt()
-            marginEnd = (8 * dp).toInt()
+            marginStart = (6 * dp).toInt()
+            marginEnd = (6 * dp).toInt()
         }
-        if (ballOnLeft) {
-            root.addView(ball)
+        if (!snappedRight) {
+            root.addView(pill)
             root.addView(bar, lp)
         } else {
             root.addView(bar, lp)
-            root.addView(ball)
+            root.addView(pill)
         }
     }
 
@@ -523,66 +578,86 @@ class MowerAccessibilityService : AccessibilityService() {
         CaptureService.stop(this)
     }
 
-    /** 球的颜色与文字随状态走：颜色沿用四态语义，文字直接消费 Rust 单一真相源 statusGlyphCore。 */
+    /** 胶囊色彩与文案随运行态实时同步：待机态自动隐藏，不打扰手机日常使用与设置页。 */
     private fun refreshBall(state: RuntimeState) {
-        val ball = ballView ?: return
-        val coreGlyph = state.statusGlyphCore.takeIf { it.isNotBlank() }
-        val (color, glyph) = when {
-            state.border == BorderMode.FAIL_SAFE -> BORDER_RED to (coreGlyph ?: "停")
-            state.interactive -> BORDER_AMBER to "缓"
-            !state.capturing -> BORDER_IDLE to "待"
-            coreGlyph != null -> BORDER_GREEN to coreGlyph
-            state.farmPhase == "wait" -> BORDER_GREEN to "战"
-            state.farmPhase == "dismiss" -> BORDER_GREEN to "结"
-            state.farmPhase == "done" -> BORDER_GREEN to "完"
-            else -> BORDER_GREEN to "导"
+        val root = controlsView ?: return
+        val pill = pillContainer ?: return
+        val dot = statusDotView ?: return
+        val label = pillLabelView ?: return
+
+        val shouldShow = state.capturing || state.border == BorderMode.FAIL_SAFE
+        if (!shouldShow) {
+            hideMiniBar()
+            root.visibility = View.GONE
+            return
         }
-        ball.background = circleDrawable(color)
-        ball.text = glyph
-        pauseButton?.text = if (state.interactive) "继续" else "暂停"
+        root.visibility = View.VISIBLE
+
+        when {
+            state.border == BorderMode.FAIL_SAFE -> {
+                dot.visibility = View.VISIBLE
+                dot.background = dotDrawable(BORDER_RED)
+                pill.background = surfacePillDrawable(PILL_BG_ERR, Color.argb(90, 239, 68, 68))
+                label.setTextColor(PILL_TEXT_ERR)
+                label.text = "需处理"
+            }
+            state.interactive -> {
+                dot.visibility = View.VISIBLE
+                dot.background = dotDrawable(BORDER_AMBER)
+                pill.background = surfacePillDrawable(PILL_BG_WARN)
+                label.setTextColor(PILL_TEXT_WARN)
+                label.text = "暂停"
+            }
+            else -> {
+                dot.visibility = View.VISIBLE
+                dot.background = dotDrawable(BORDER_GREEN)
+                pill.background = surfacePillDrawable(PILL_BG_RUN)
+                label.setTextColor(PILL_TEXT_RUN)
+                val progressText = when {
+                    state.activeTaskLabel.contains("刷理智") && state.maxRounds > 0 ->
+                        "${state.farmRound.coerceAtLeast(1)}/${state.maxRounds}"
+                    state.taskTotal > 0 ->
+                        "${(state.taskIndex + 1).coerceAtMost(state.taskTotal)}/${state.taskTotal}"
+                    state.statusGlyphCore.isNotBlank() -> state.statusGlyphCore
+                    else -> "除草"
+                }
+                label.text = progressText
+            }
+        }
+        pauseButton?.text = if (state.interactive) "▸" else "❚❚"
     }
 
-    /**
-     * 按状态给球挂动画：除草中轻微呼吸（活着但不抢戏），停机红环闪烁（唯一要
-     * 抢注意力的状态——它在喊"来看我"），其余静止。环色本身由 [refreshBall] 按
-     * state.border 上色，这里只管 alpha。
-     */
+    /** 仅对状态彩点做轻呼吸/停机闪烁，保持亮白胶囊本体稳重不刺眼。 */
     private fun startStateAnimation(mode: BorderMode) {
         breathAnimator?.cancel()
         breathAnimator = null
-        val ball = ballView ?: return
-        ball.alpha = 1f
+        val dot = statusDotView ?: return
+        dot.alpha = 1f
         val anim = when (mode) {
-            BorderMode.MOWING -> ValueAnimator.ofFloat(0.72f, 1f).apply {
-                duration = 1600L
+            BorderMode.MOWING -> ValueAnimator.ofFloat(0.35f, 1f).apply {
+                duration = 1300L
                 repeatMode = ValueAnimator.REVERSE
                 repeatCount = ValueAnimator.INFINITE
             }
-            BorderMode.FAIL_SAFE -> ValueAnimator.ofFloat(1f, 0.35f).apply {
-                duration = 700L
+            BorderMode.FAIL_SAFE -> ValueAnimator.ofFloat(1f, 0.25f).apply {
+                duration = 650L
                 repeatMode = ValueAnimator.REVERSE
                 repeatCount = ValueAnimator.INFINITE
             }
             else -> null
         } ?: return
         breathAnimator = anim
-        anim.addUpdateListener { ballView?.alpha = it.animatedValue as Float }
+        anim.addUpdateListener { statusDotView?.alpha = it.animatedValue as Float }
         anim.start()
     }
 
     fun setBorder(mode: BorderMode) {
-        // View 只能主线程改：调用方含捕获线程与显示监听线程，跨线程会抛
-        // CalledFromWrongThreadException。该异常若冒泡到 startCapture 的兜底
-        // catch，会把整个建流流程一起带走（真机实测：边框着色失败 → 捕获直接
-        // stopSelf）。此处统一归位，调用方不必各自关心线程。
         if (Looper.myLooper() != Looper.getMainLooper()) {
             mainHandler.post { setBorder(mode) }
             return
         }
-        // overlay View 可能因服务重连而失效（token 无效）——失效则重建，
-        // 否则后续 updateViewLayout 会抛 IllegalStateException 并杀死进程（真机踩坑）。
-        val ball = ballView
-        if (ball == null || !ball.isAttachedToWindow) {
+        val pill = pillContainer
+        if (pill == null || !pill.isAttachedToWindow) {
             if (controlsView != null) {
                 Log.w(TAG, "controls view detached → rebuild overlay")
                 removeOverlay()
@@ -596,16 +671,31 @@ class MowerAccessibilityService : AccessibilityService() {
     companion object {
         private const val TAG = "Mower"
         private const val TAP_DURATION_MS = 60L
-        /// 悬浮球直径（dp）：够大能拖到，够小不挡游戏操作
-        private const val BALL_DP = 46f
+        /// 悬浮微胶囊高度（dp）：36dp 轻盈明快、不挡游戏操作
+        private const val PILL_HEIGHT_DP = 36f
+        private const val EDGE_MARGIN_DP = 10f
         private const val PREFS = "mower_overlay"
-        private const val KEY_BALL_X = "ball_x"
+        private const val KEY_BALL_RIGHT = "ball_right"
         private const val KEY_BALL_Y = "ball_y"
         private const val LONG_PRESS_MS = 480L
-        private val BORDER_GREEN = Color.argb(255, 34, 197, 94)
-        private val BORDER_AMBER = Color.argb(255, 245, 158, 11)
-        private val BORDER_RED = Color.argb(255, 239, 68, 68)
-        private val BORDER_IDLE = Color.argb(200, 130, 140, 130)
+        private val BORDER_GREEN = Color.rgb(16, 185, 129)
+        private val BORDER_AMBER = Color.rgb(245, 158, 11)
+        private val BORDER_RED = Color.rgb(239, 68, 68)
+
+        private val PILL_BG_RUN = Color.argb(246, 255, 255, 255)
+        private val PILL_TEXT_RUN = Color.rgb(15, 23, 42)
+        private val PILL_BG_IDLE = Color.argb(190, 255, 255, 255)
+        private val PILL_TEXT_IDLE = Color.rgb(51, 65, 85)
+        private val PILL_BG_WARN = Color.argb(248, 255, 251, 235)
+        private val PILL_TEXT_WARN = Color.rgb(146, 64, 14)
+        private val PILL_BG_ERR = Color.argb(250, 254, 242, 242)
+        private val PILL_TEXT_ERR = Color.rgb(185, 28, 28)
+
+        private val BAR_BG_WHITE = Color.argb(248, 255, 255, 255)
+        private val BTN_BG_NEUTRAL = Color.rgb(241, 245, 249)
+        private val BTN_FG_DARK = Color.rgb(15, 23, 42)
+        private val BTN_BG_DANGER = Color.rgb(254, 226, 226)
+        private val BTN_FG_DANGER = Color.rgb(220, 38, 38)
 
         @Volatile
         var instance: MowerAccessibilityService? = null

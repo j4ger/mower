@@ -5,14 +5,22 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -32,47 +40,60 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * 调试页：真机联调工作台。三个固定段（手动动作 / 感知素材 / 事件流水），
- * 流水吃掉剩余高度——它是这一页的主角。
- *
- * 手动动作走**与生产同一条**无障碍通道，不另开调试旁路：调试时验到的行为就是生产行为。
+ * 调试与日志工作台（从「设置 → 调试与日志」进入，主屏零打扰）。
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun DebugScreen() {
+fun DebugScreen(onBack: () -> Unit) {
     val state by RuntimeBus.state.collectAsState()
     val fmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = Gap.l, vertical = Gap.m),
-        verticalArrangement = Arrangement.spacedBy(Gap.m),
-    ) {
-        ManualActionsCard(state)
-        PerceptionCard(state)
-        EventFeedCard(state.events, fmt, modifier = Modifier.weight(1f))
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                ),
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
+                    }
+                },
+                title = { Text("调试与日志", style = MaterialTheme.typography.titleLarge) },
+            )
+        },
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(horizontal = Gap.l, vertical = Gap.s),
+            verticalArrangement = Arrangement.spacedBy(Gap.m),
+        ) {
+            ManualActionsCard(state)
+            PerceptionCard(state)
+            EventFeedCard(state.events, fmt, modifier = Modifier.weight(1f))
+        }
     }
 }
 
 @Composable
 private fun ManualActionsCard(state: RuntimeState) {
-    SectionCard(
-        title = "手动动作",
-        subtitle = "与生产同一条无障碍通道；面板展开时帧流已停，动作仍可注入",
-    ) {
+    SectionCard(title = "手动动作") {
         Row(
             horizontalArrangement = Arrangement.spacedBy(Gap.s),
             modifier = Modifier.fillMaxWidth(),
         ) {
-            OutlinedButton(
+            FilledTonalButton(
                 onClick = { MowerAccessibilityService.instance?.globalBack() },
                 modifier = Modifier.weight(1f),
             ) { Text("返回键", fontSize = 13.sp) }
-            OutlinedButton(
+            FilledTonalButton(
                 onClick = { CaptureService.dumpNextFrame() },
                 modifier = Modifier.weight(1f),
             ) { Text("转储帧", fontSize = 13.sp) }
-            OutlinedButton(
+            FilledTonalButton(
                 onClick = { CaptureService.reloadFarm() },
                 modifier = Modifier.weight(1f),
             ) { Text("热更计划", fontSize = 13.sp) }
@@ -81,48 +102,40 @@ private fun ManualActionsCard(state: RuntimeState) {
             horizontalArrangement = Arrangement.spacedBy(Gap.s),
             modifier = Modifier.fillMaxWidth(),
         ) {
-            OutlinedButton(
+            FilledTonalButton(
                 onClick = { CaptureService.enterInteractive() },
                 enabled = state.capturing && !state.interactive,
                 modifier = Modifier.weight(1f),
             ) { Text("暂停", fontSize = 13.sp) }
-            OutlinedButton(
+            FilledTonalButton(
                 onClick = { CaptureService.resumeFromInteractive() },
                 enabled = state.interactive,
                 modifier = Modifier.weight(1f),
-            ) { Text("继续（重同步）", fontSize = 13.sp) }
+            ) { Text("继续", fontSize = 13.sp) }
         }
-        Text(
-            "最近动作：${state.lastAction}",
-            fontSize = 11.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        InfoRow("最近动作", state.lastAction)
     }
 }
 
-/** 感知引擎状态：v2 默认运行内置 MowerUIEncoder v1.1 + 异步 PP-OCRv4。 */
 @Composable
 private fun PerceptionCard(state: RuntimeState) {
-    SectionCard(title = "感知引擎 · v2", subtitle = "离线视觉编码器 + 后台异步 OCR") {
+    SectionCard(title = "感知引擎") {
         InfoRow(
             "推理后端",
-            state.assetSummary.ifEmpty { if (state.farmAvailable) "UiEncoder v1.1 + PP-OCRv4" else "未就绪" },
+            state.assetSummary.ifEmpty { if (state.farmAvailable) "UiEncoder v1.2 + PP-OCRv4" else "未就绪" },
             emphasized = true,
         )
         InfoRow("识别屏", state.lastScreen ?: "—")
         InfoRow("帧尺寸", state.frameSize.ifEmpty { "—" })
         if (state.lastDumpPath.isNotEmpty()) {
-            InfoRow("最近转储", state.lastDumpPath)
+            InfoRow("最近转储", state.lastDumpPath.substringAfterLast('/'))
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("影子模式（只识别不点屏）", fontSize = 13.sp)
-                Text(
-                    "开启后正常跑状态识别与高危检测并写日志，绝不注入点击",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+            Text(
+                "影子模式（只识别不点屏）",
+                fontSize = 13.sp,
+                modifier = Modifier.weight(1f),
+            )
             Switch(
                 checked = state.uiShadowMode,
                 onCheckedChange = { checked ->
@@ -131,28 +144,21 @@ private fun PerceptionCard(state: RuntimeState) {
                 },
             )
         }
-        Text(
-            "支持外部 overlay_prototypes.json 增量热覆盖与日常计划免重加载热更",
-            fontSize = 11.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
     }
 }
 
-/** 事件流水：倒序——最新一条永远在视线里。 */
 @Composable
 private fun EventFeedCard(events: List<LogLine>, fmt: SimpleDateFormat, modifier: Modifier) {
     SectionCard(
         title = "事件流水",
-        subtitle = "机内决策视角（CLI events 同源）；最多保留 ${RuntimeBus.MAX_EVENTS} 条",
         trailing = {
-            OutlinedButton(onClick = { RuntimeBus.clearEvents() }) { Text("清空", fontSize = 12.sp) }
+            TextButton(onClick = { RuntimeBus.clearEvents() }) { Text("清空", fontSize = 12.sp) }
         },
         modifier = modifier,
     ) {
         if (events.isEmpty()) {
             Text(
-                "（暂无事件）",
+                "暂无事件",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -160,7 +166,7 @@ private fun EventFeedCard(events: List<LogLine>, fmt: SimpleDateFormat, modifier
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(280.dp),
+                    .weight(1f),
                 verticalArrangement = Arrangement.spacedBy(Gap.xs),
             ) {
                 items(events.asReversed()) { line ->

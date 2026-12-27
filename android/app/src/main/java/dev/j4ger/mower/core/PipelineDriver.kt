@@ -181,7 +181,7 @@ class PipelineDriver(
                         .put("type", "recruit")
                         .put("enabled", true)
                         .put("max_slots", 4)
-                        .put("allow_refresh", true),
+                        .put("allow_refresh", s.allowRecruitRefresh),
                 )
             }
             if (s.enableBase) {
@@ -195,6 +195,14 @@ class PipelineDriver(
                         .put("use_drones", false),
                 )
             }
+            if (s.enableCreditMall) {
+                tasks.put(
+                    JSONObject()
+                        .put("type", "credit_mall")
+                        .put("enabled", true)
+                        .put("visit_friends", true),
+                )
+            }
             if (s.enableFarmSanity) {
                 val farmObj = JSONObject()
                     .put("type", "farm_sanity")
@@ -202,7 +210,7 @@ class PipelineDriver(
                     .put("max_rounds", s.maxRounds.coerceAtLeast(1))
                     .put("cost_per_round", 6)
                     .put("initial_sanity", s.sanityInput.coerceIn(0, 999))
-                    .put("allow_refill", false)
+                    .put("allow_refill", s.allowRefill)
                 val stage = s.targetStage.trim()
                 if (stage.isNotEmpty()) {
                     farmObj.put("target_stage", stage)

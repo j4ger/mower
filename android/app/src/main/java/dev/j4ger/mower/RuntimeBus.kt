@@ -26,6 +26,15 @@ data class AttentionUi(
     val detail: String,
 )
 
+/** 历史运行记录条目（持久化到 MowerPrefs，在「历史记录」抽屉中展示）。 */
+data class RunRecordUi(
+    val finishedAtMs: Long,
+    val title: String,
+    val detail: String,
+    val ok: Boolean,
+    val attentionCount: Int,
+)
+
 /** 帧回环运行状态：CaptureService / 无障碍服务写，面板读。 */
 data class RuntimeState(
     val capturing: Boolean = false,
@@ -48,8 +57,12 @@ data class RuntimeState(
     val enableCheckinMissions: Boolean = true,
     /** v2 日常计划开关：公开招募（高资/资深自动保留不消耗并记入待关注）。 */
     val enableRecruit: Boolean = true,
+    /** 公开招募是否允许自动刷新 3★ 词条。 */
+    val allowRecruitRefresh: Boolean = true,
     /** Phase 3 日常计划开关：基建收菜与换班（待办抽屉一键收取 + 疲劳巡检 + 线索）。 */
-    val enableBase: Boolean = false,
+    val enableBase: Boolean = true,
+    /** Phase 3 日常计划开关：好友访问与信用商店采购（零高危红线守护）。 */
+    val enableCreditMall: Boolean = true,
     /** v2 日常计划开关：刷理智（理智不足干净收工并继续后续任务）。 */
     val enableFarmSanity: Boolean = true,
     /** v2 指定刷取关卡号（留空 = 续刷上次作战；如 "1-7" / "CE-6" 走寻字选关）。 */
@@ -58,6 +71,14 @@ data class RuntimeState(
     val sanityInput: Int = 30,
     /** 最大轮数（UI / CLI rounds 可调，用于日常计划的刷理智任务）。 */
     val maxRounds: Int = 10,
+    /** 是否允许使用理智顶液（永不碎源石，源石页由双头高危红线永久熔断）。 */
+    val allowRefill: Boolean = false,
+    /** 外观模式：system / light / dark。 */
+    val themeMode: String = "system",
+    /** Android 12+ Material You 壁纸动态取色开关。 */
+    val dynamicColor: Boolean = true,
+    /** 本地持久化的历史运行记录（最新在前）。 */
+    val runHistory: List<RunRecordUi> = emptyList(),
     val farmPhase: String = "",
     val farmRound: Long = 0,
     val farmSanity: Long = -1,
