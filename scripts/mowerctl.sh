@@ -81,7 +81,7 @@ case "$cmd" in
     newest=$("${A[@]}" shell ls -t "$EXT/fail_"'*.txt' 2>/dev/null | head -1 | tr -d '\r')
     [ -n "$newest" ] || { echo "设备上没有失败现场（fail_*.txt）" >&2; exit 1; }
     base=$(basename "$newest" .txt)
-    for f in "$EXT/$base.txt" "$EXT/${base}_"*.png; do
+    for f in "$EXT/$base.txt" "$EXT/${base}_events.jsonl" "$EXT/${base}_"*.png; do
       "${A[@]}" pull "$f" "$local_dir/" >/dev/null 2>&1 || true
     done
     echo "失败现场 → $local_dir"

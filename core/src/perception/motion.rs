@@ -7,6 +7,8 @@
 //! - 遵守“恢复一律重同步”硬约束：分辨率变化或 `reset()` 立即清空基线，
 //!   绝不对暂停期间的世界做任何静止假设。
 
+use serde::{Deserialize, Serialize};
+
 /// 灰度缩略图宽度（16:9 比例，总像素 2304，L1 缓存常驻）。
 pub const THUMB_W: usize = 64;
 /// 灰度缩略图高度。
@@ -22,7 +24,7 @@ pub const STILL_RATIO_THRESH: f32 = 0.008;
 pub const DEFAULT_SETTLE_MS: u64 = 300;
 
 /// 单帧更新后输出的画面运动状态快照。
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MotionState {
     /// 亮度差超过 `PIXEL_DIFF_THRESH` 的缩略图像素占比，范围 `[0.0, 1.0]`。
     pub changed_ratio: f32,

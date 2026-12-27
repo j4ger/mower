@@ -205,16 +205,60 @@ impl Default for DailyPlan {
     }
 }
 
+/// 编排器在下一帧唤醒任务前注入的上一步执行回执（供 `CoroTask` 区分冷却、硬拦截与期望超时）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum LastStepFeedback {
+    #[default]
+    None,
+    /// 上一步 `TaskStep::Act` 满足了 `Expect` 条件。
+    PendingSatisfied,
+    /// 上一步 `TaskStep::Act` 超过 `timeout_ms` 仍未满足 `Expect`。
+    PendingTimedOut,
+    /// 上一步动作被 `ActionGuard` 冷却节流拦截（不应消耗业务重试计数）。
+    BlockedCooldown { remain_ms: u64 },
+    /// 上一步动作命中 `ActionGuard` 硬禁区或非法坐标（禁止静默重试）。
+    BlockedForbidden(String),
+}
+
 /// 所有强类型日常子状态机共享的统一接口。
 pub trait DailyTask: Send {
-    /// 稳定任务标识（如 `"recruit"`、`"farm_sanity"`）。
+    /// 稳定任务标识（如 `"recruit"`、`"farm_sanity"`、`"base"`）。
     fn id(&self) -> &'static str;
     /// 面向 UI 展示的中文任务名称。
     fn label(&self) -> &'static str;
+    /// 单字状态字（悬浮球与面板共用，如 `招`/`商`/`领`/`基`/`战`）。
+    fn status_glyph(&self) -> &'static str {
+        match self.id() {
+            "recruit" => "招",
+            "credit_mall" => "商",
+            "checkin_mail_missions" | "missions" | "mail" | "checkin" => "领",
+            "base" | "base_shift" => "基",
+            "farm_sanity" | "stage_select" => "战",
+            _ => "待",
+        }
+    }
     /// 启动或重跑本任务前重置局部状态与计时基线。
     fn reset(&mut self, now_ms: u64);
-    /// 遵守“恢复一律重同步”铁律：暂停/切后台恢复后丢弃瞬时计时与动作假设。
+    /// 外部重同步（切后台/展开面板/亮屏恢复）：丢弃瞬时计时与动作假设，不扣减业务漂移预算。
     fn on_resync(&mut self, now_ms: u64);
+    /// 运行期漂移重同步（例如 L1 关闭意外弹窗后发现被踢回主页）：默认等价于 `on_resync`，
+    /// 协程任务覆写为 `ResyncCause::Drift` 以受有界漂移预算约束。
+    fn on_drift_resync(&mut self, now_ms: u64) {
+        self.on_resync(now_ms);
+    }
+    /// 接收编排器对上一步动作的回执（冷却拦截 / 硬禁区 / `PendingAct` 超时或满足）。
+    fn on_step_feedback(&mut self, _feedback: LastStepFeedback) {}
+    /// 声明本任务主动接管的业务模态屏名（例如 `reward_popup`、`sanity_refill_potion`、`dialog_confirm`），
+    /// 供 L1 单帧未知模态框守卫精准放行，同时拦截未声明的未知弹窗。
+    fn allowed_modals(&self) -> &'static [&'static str] {
+        &[
+            "reward_popup",
+            "dialog_confirm",
+            "sanity_refill_potion",
+            "battle_proxy_mistake_dialog",
+            "mall_credit_buy_popup",
+        ]
+    }
     /// 基于只读世界快照与共享账号账本，输出本帧执行指令。
     fn tick(&mut self, world: &WorldState, ledger: &mut AccountLedger) -> TaskStep;
     /// 返回简短的当前进度摘要（供进度条与报告复用）。

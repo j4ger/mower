@@ -142,8 +142,11 @@ impl SafetyPreGate {
             };
         }
 
-        // 3. 过渡加载态：45s 内等待，超过 45s 独立触发 LoadingTimeout 防止断线转圈无限死等
-        if world.flags.loading_trans >= LOADING_FLAG_THRESHOLD {
+        // 3. 过渡加载态：45s 内等待，超过 45s 独立触发 LoadingTimeout 防止断线转圈无限死等。
+        //    例外：`recruit_skip` 是公招拉链跳过交互页（虽带过渡动效标志 `loading_trans`），
+        //    不会自动推进，必须放行给 L2 业务点击右上角 SKIP。
+        let is_interactive_skip = world.stable_screen.as_deref() == Some("recruit_skip");
+        if world.flags.loading_trans >= LOADING_FLAG_THRESHOLD && !is_interactive_skip {
             let since = match self.loading_since_ms {
                 Some(t) if world.now_ms >= t => t,
                 // 首次进入加载段，或时钟异常回退时重置起点
@@ -180,6 +183,17 @@ impl SafetyPreGate {
     }
 }
 
+/// 后置动作护栏拦截分类：区分正常节流冷却与不可重试的硬禁区/非法坐标拦截。
+///
+/// 为什么显式拆分两类拦截：
+/// - `Cooldown`（例如 `Back` 1.8s 冷却）属于预期节流，协程原语收到后只需原地等待下一帧，绝不消耗 `max_tries`；
+/// - `HardForbidden`（越界坐标、主页设置齿轮/源石条、受限屏禁发 `Back`）说明动作本身违背红线，应立即暴露而非静默空转。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockKind {
+    Cooldown { remain_ms: u64 },
+    HardForbidden,
+}
+
 /// 后置动作护栏的消毒输出。
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuardedAction {
@@ -189,6 +203,8 @@ pub struct GuardedAction {
     pub warning: Option<String>,
     /// 为 `true` 表示原动作被硬拦截并降级为 `Action::DoNothing`。
     pub blocked: bool,
+    /// 拦截分类；放行时为 `None`。
+    pub block_kind: Option<BlockKind>,
 }
 
 impl GuardedAction {
@@ -197,6 +213,7 @@ impl GuardedAction {
             action,
             warning: None,
             blocked: false,
+            block_kind: None,
         }
     }
 
@@ -205,14 +222,25 @@ impl GuardedAction {
             action,
             warning: Some(warning),
             blocked: false,
+            block_kind: None,
         }
     }
 
-    fn block(reason: impl Into<String>) -> Self {
+    fn block_forbidden(reason: impl Into<String>) -> Self {
         Self {
             action: Action::DoNothing,
             warning: Some(reason.into()),
             blocked: true,
+            block_kind: Some(BlockKind::HardForbidden),
+        }
+    }
+
+    fn block_cooldown(remain_ms: u64, reason: impl Into<String>) -> Self {
+        Self {
+            action: Action::DoNothing,
+            warning: Some(reason.into()),
+            blocked: true,
+            block_kind: Some(BlockKind::Cooldown { remain_ms }),
         }
     }
 }
@@ -265,13 +293,13 @@ impl ActionGuard {
         match action {
             Action::Tap { x, y } => {
                 let Some((cx, cy, clamped)) = sanitize_point(x, y) else {
-                    return GuardedAction::block(format!(
+                    return GuardedAction::block_forbidden(format!(
                         "ActionGuard 拒绝非法/越界点击坐标 ({x}, {y})"
                     ));
                 };
                 if screen == Some("home") {
                     if let Some(zone) = home_forbidden_zone(cx, cy) {
-                        return GuardedAction::block(format!(
+                        return GuardedAction::block_forbidden(format!(
                             "ActionGuard 硬拦截主页高危热区({zone}): ({cx:.3}, {cy:.3})"
                         ));
                     }
@@ -288,18 +316,18 @@ impl ActionGuard {
             }
             Action::Swipe { x0, y0, x1, y1, ms } => {
                 let Some((cx0, cy0, c0)) = sanitize_point(x0, y0) else {
-                    return GuardedAction::block(format!(
+                    return GuardedAction::block_forbidden(format!(
                         "ActionGuard 拒绝非法/越界滑动起点 ({x0}, {y0})"
                     ));
                 };
                 let Some((cx1, cy1, c1)) = sanitize_point(x1, y1) else {
-                    return GuardedAction::block(format!(
+                    return GuardedAction::block_forbidden(format!(
                         "ActionGuard 拒绝非法/越界滑动终点 ({x1}, {y1})"
                     ));
                 };
                 if screen == Some("home") {
                     if let Some(zone) = home_forbidden_zone(cx0, cy0) {
-                        return GuardedAction::block(format!(
+                        return GuardedAction::block_forbidden(format!(
                             "ActionGuard 硬拦截主页高危热区滑动({zone}): ({cx0:.3}, {cy0:.3})"
                         ));
                     }
@@ -324,7 +352,7 @@ impl ActionGuard {
             }
             Action::Back => {
                 if !allow_back_on_restricted && matches!(screen, Some("home" | "dialog_confirm")) {
-                    return GuardedAction::block(format!(
+                    return GuardedAction::block_forbidden(format!(
                         "ActionGuard 禁止在受限屏({})发送 Back",
                         screen.unwrap_or("unknown")
                     ));
@@ -332,9 +360,10 @@ impl ActionGuard {
                 if let Some(last) = self.last_back_ms {
                     if now_ms >= last && now_ms - last < self.back_cooldown_ms {
                         let remain = self.back_cooldown_ms - (now_ms - last);
-                        return GuardedAction::block(format!(
-                            "ActionGuard Back 全局冷却中（剩余 {remain}ms）"
-                        ));
+                        return GuardedAction::block_cooldown(
+                            remain,
+                            format!("ActionGuard Back 全局冷却中（剩余 {remain}ms）"),
+                        );
                     }
                 }
                 self.last_back_ms = Some(now_ms);
@@ -479,6 +508,14 @@ mod tests {
         let mut w_reload = w0;
         w_reload.now_ms = 57_000;
         assert!(matches!(gate.check(&w_reload), SafetyVerdict::Hold { .. }));
+
+        // `recruit_skip` 是公招拉链跳过交互页，即使带 loading_trans 也必须放行给 L2 点击 SKIP
+        let mut w_skip = base_world(58_000, Some("recruit_skip"));
+        w_skip.flags = UiFlags {
+            loading_trans: 0.97,
+            ..Default::default()
+        };
+        assert_eq!(gate.check(&w_skip), SafetyVerdict::Allow);
     }
 
     #[test]

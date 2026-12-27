@@ -1,116 +1,172 @@
-//! 签到、邮件与每日/周常任务领取子状态机（`CheckinMailMissionsTask`）。
+//! 签到、邮件与每日/周常任务领取（Phase 3 首个生产协程化日常任务：`CoroTask`）。
 //!
-//! 为什么把签到弹窗清理、邮件领取与任务领取整合为一条顺序前置日常：
-//! - 每日首次切回游戏常连续弹出登录公告、月历签到、活动签到与奖励遮罩，必须先安全清场回到 `home`；
-//! - 随后按配置依次经由 `ScreenGraph` 导航至 `mail` 与 `missions`，点击固定锚定的一键领取按钮并收起 `reward_popup`，
-//!   全链路零 OCR 依赖且坐标按 Unity `CanvasScaler` 跨宽高比稳定。
+//! 为什么优先把本任务迁移到 `CoroTask`：
+//! - 直线业务流程（清首页弹窗 → 邮件一键领取 → 每日/周常一键领取）天然契合 `async fn` 顺序表达，
+//!   同时涵盖 `goto` / `wait_settled` / `tap` / `dismiss_rewards` 与 `checkpoint` 持久/瞬时态分离；
+//! - 在 `PipelineEngine` 内运行时，系统级登录弹窗已由 L1 拦截清理；本任务仍保留轻量前置清理兜底，
+//!   既兼容独立单测直接驱动，又保证在 `checkpoint` 重同步后无缝跳过已领完的子项。
 
-use crate::engine::task::{DailyTask, Expect, TaskOutcome, TaskStep};
+use crate::engine::coro::{CoroResult, CoroTask, ResyncCause, StepErr, TaskCtx};
+use crate::engine::task::{
+    DailyTask, Expect, LastStepFeedback, TaskOutcome, TaskStep,
+};
 use crate::engine::world::{AccountLedger, WorldState};
-use crate::types::{FrameRateMode, Pos, NAV_BASE_H, NAV_BASE_W};
+use crate::types::{FrameRateMode, Pos, StopReason};
 use crate::Action;
 
 const NAV_TIMEOUT_MS: u64 = 20_000;
-/// 首页签到/公告最多连续关闭次数，防止异常弹窗导致无限循环。
 const MAX_POPUP_DISMISSES: u8 = 8;
-/// 单次领取后最多连续收起的奖励弹窗次数（兼容同时弹出奖励与升级/成就）。
-const MAX_REWARD_DISMISSES: u8 = 5;
+const MAX_REWARD_DISMISSES: u32 = 5;
+const MAX_DRIFT_RESYNCS: u32 = 5;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stage {
-    /// 清理登录公告/每日签到/活动签到/奖励弹窗直至回到干净界面。
-    ClearHomePopups,
-    /// 导航至邮件箱并点击左下「收取全部」。
-    ClaimMail,
-    /// 导航至任务页并点击右上「点击领取全部」。
-    ClaimMissions,
-    /// 全部子项处理完成。
-    Done,
+const MAIL_CLAIM_ALL: Pos = Pos::Rel {
+    anchor: "lb",
+    dx: 185,
+    dy: -75,
+};
+const MISSIONS_CLAIM_ALL: Pos = Pos::Rel {
+    anchor: "rt",
+    dx: -220,
+    dy: 165,
+};
+const TOP_SAFE_DISMISS: Pos = Pos::Rel {
+    anchor: "ct",
+    dx: 0,
+    dy: 120,
+};
+
+#[derive(Default)]
+struct DurableProgress {
+    popups_cleared: u8,
+    mail_claimed: bool,
+    missions_claimed: bool,
 }
 
-/// 签到、邮件与任务领取日常子状态机。
-pub struct CheckinMailMissionsTask {
-    claim_mail: bool,
-    claim_missions: bool,
+impl DurableProgress {
+    fn epoch(&self) -> u8 {
+        u8::from(self.mail_claimed) + u8::from(self.missions_claimed) * 2
+    }
+}
 
-    stage: Stage,
-    popups_cleared: u8,
-    mail_tapped: bool,
-    missions_tapped: bool,
-    reward_dismisses: u8,
+/// 签到、邮件与任务领取日常任务（内部由 `CoroTask` 零运行时协程驱动）。
+pub struct CheckinMailMissionsTask {
+    inner: CoroTask,
 }
 
 impl CheckinMailMissionsTask {
     /// 构造签到/邮件/任务领取任务。
     pub fn new(claim_mail: bool, claim_missions: bool) -> Self {
-        Self {
-            claim_mail,
-            claim_missions,
-            stage: Stage::ClearHomePopups,
-            popups_cleared: 0,
-            mail_tapped: false,
-            missions_tapped: false,
-            reward_dismisses: 0,
-        }
+        let inner = CoroTask::new(
+            "checkin_mail_missions",
+            "签到/邮件/任务",
+            "领",
+            move |ctx, _now_ms| run_checkin_mail_missions(ctx, claim_mail, claim_missions),
+        );
+        Self { inner }
+    }
+}
+
+impl DailyTask for CheckinMailMissionsTask {
+    fn id(&self) -> &'static str {
+        self.inner.id()
     }
 
-    fn safe_frame(world: &WorldState) -> (u32, u32) {
-        if world.frame_w == 0 || world.frame_h == 0 {
-            (NAV_BASE_W, NAV_BASE_H)
-        } else {
-            (world.frame_w, world.frame_h)
-        }
+    fn label(&self) -> &'static str {
+        self.inner.label()
     }
 
-    fn next_stage_after_popups(&self) -> Stage {
-        if self.claim_mail {
-            Stage::ClaimMail
-        } else if self.claim_missions {
-            Stage::ClaimMissions
-        } else {
-            Stage::Done
-        }
+    fn status_glyph(&self) -> &'static str {
+        self.inner.status_glyph()
     }
 
-    fn next_stage_after_mail(&self) -> Stage {
-        if self.claim_missions {
-            Stage::ClaimMissions
-        } else {
-            Stage::Done
-        }
+    fn allowed_modals(&self) -> &'static [&'static str] {
+        self.inner.allowed_modals()
     }
 
-    fn done_step(&mut self) -> TaskStep {
-        self.stage = Stage::Done;
-        TaskStep::Finish(TaskOutcome::Done {
-            summary: format!(
-                "已清弹窗 {} / 邮件={} / 任务={}",
-                self.popups_cleared,
-                if self.mail_tapped { "已领" } else { "跳过" },
-                if self.missions_tapped {
-                    "已领"
+    fn reset(&mut self, now_ms: u64) {
+        self.inner.reset(now_ms);
+    }
+
+    fn on_resync(&mut self, now_ms: u64) {
+        self.inner.on_resync(now_ms);
+    }
+
+    fn on_drift_resync(&mut self, now_ms: u64) {
+        self.inner.on_drift_resync(now_ms);
+    }
+
+    fn on_step_feedback(&mut self, feedback: LastStepFeedback) {
+        self.inner.on_step_feedback(feedback);
+    }
+
+    fn tick(&mut self, world: &WorldState, ledger: &mut AccountLedger) -> TaskStep {
+        self.inner.tick(world, ledger)
+    }
+
+    fn progress_summary(&self) -> String {
+        self.inner.progress_summary()
+    }
+
+    fn frame_rate_hint(&self) -> FrameRateMode {
+        self.inner.frame_rate_hint()
+    }
+}
+
+async fn run_checkin_mail_missions(
+    ctx: TaskCtx,
+    claim_mail: bool,
+    claim_missions: bool,
+) -> TaskOutcome {
+    let mut durable = DurableProgress::default();
+    let mut drift_budget = MAX_DRIFT_RESYNCS;
+
+    loop {
+        let prev_epoch = durable.epoch();
+        match run_from_checkpoint(&ctx, claim_mail, claim_missions, &mut durable).await {
+            Ok(outcome) => return outcome,
+            Err(StepErr::Resync(ResyncCause::External)) => {
+                // 外部切后台/开关面板：不扣漂移预算，原地从最近 checkpoint 对账续跑
+            }
+            Err(StepErr::Resync(ResyncCause::Drift)) => {
+                if durable.epoch() != prev_epoch {
+                    drift_budget = MAX_DRIFT_RESYNCS;
+                } else if drift_budget == 0 {
+                    return TaskOutcome::Failed {
+                        stop: StopReason::StepStuck,
+                        detail: "签到/邮件/任务连续非预期跳屏重同步超过上限".into(),
+                    };
                 } else {
-                    "跳过"
+                    drift_budget -= 1;
                 }
-            ),
-        })
-    }
-
-    fn handle_clear_popups(&mut self, world: &WorldState) -> TaskStep {
-        if self.popups_cleared >= MAX_POPUP_DISMISSES {
-            self.stage = self.next_stage_after_popups();
-            return self.dispatch_stage(world);
+            }
+            Err(StepErr::Fatal { stop, detail }) => {
+                return TaskOutcome::Failed { stop, detail };
+            }
         }
+    }
+}
 
-        let (fw, fh) = Self::safe_frame(world);
-        match world.stable_screen.as_deref() {
-            Some(
-                "announcement" | "daily_checkin_calendar" | "event_checkin" | "tutorial_popup",
-            ) => {
-                self.popups_cleared += 1;
-                TaskStep::Act {
-                    action: Action::Back,
-                    expect: Expect::ScreenIn(&[
+async fn run_from_checkpoint(
+    ctx: &TaskCtx,
+    claim_mail: bool,
+    claim_missions: bool,
+    durable: &mut DurableProgress,
+) -> CoroResult<TaskOutcome> {
+    // 1. 前置清理兜底（在 PipelineEngine 中由 L1 接管；独立调用或残留奖励弹窗时此处安全清场）
+    while durable.popups_cleared < MAX_POPUP_DISMISSES {
+        let Some(screen) = ctx.screen() else {
+            ctx.set_phase("等待首页或登录弹窗稳定识别");
+            ctx.wait_once("等待首页或登录弹窗稳定识别", FrameRateMode::Low)
+                .await?;
+            continue;
+        };
+        match screen.as_str() {
+            "announcement" | "daily_checkin_calendar" | "event_checkin" | "tutorial_popup" => {
+                durable.popups_cleared += 1;
+                ctx.set_phase(format!("清理登录弹窗 ({})", durable.popups_cleared));
+                ctx.act(
+                    Action::Back,
+                    Expect::ScreenIn(&[
                         "home",
                         "daily_checkin_reward",
                         "reward_popup",
@@ -118,202 +174,91 @@ impl CheckinMailMissionsTask {
                         "daily_checkin_calendar",
                         "event_checkin",
                     ]),
-                    timeout_ms: 3_000,
-                    label: "关闭首页公告/签到弹窗".into(),
-                }
+                    3_000,
+                    "关闭首页公告/签到弹窗",
+                )
+                .await?;
             }
-            Some("daily_checkin_reward" | "reward_popup") => {
-                self.popups_cleared += 1;
-                let (x, y) = Pos::Rel {
-                    anchor: "ct",
-                    dx: 0,
-                    dy: 120,
-                }
-                .resolve(fw, fh);
-                TaskStep::Act {
-                    action: Action::Tap { x, y },
-                    expect: Expect::ScreenIn(&[
+            "daily_checkin_reward" | "reward_popup" => {
+                durable.popups_cleared += 1;
+                ctx.set_phase(format!("清理登录弹窗 ({})", durable.popups_cleared));
+                ctx.tap(
+                    TOP_SAFE_DISMISS,
+                    Expect::ScreenIn(&[
                         "home",
                         "announcement",
                         "daily_checkin_calendar",
                         "event_checkin",
                     ]),
-                    timeout_ms: 3_000,
-                    label: "点击顶部安全区收起签到奖励弹窗".into(),
-                }
+                    3_000,
+                    "点击顶部安全区收起签到奖励弹窗",
+                )
+                .await?;
             }
-            None => TaskStep::Wait {
-                reason: "等待首页或登录弹窗稳定识别".into(),
-                rate: FrameRateMode::Low,
-            },
-            // 已到达 `home` 或其他非弹窗常规界面：进入邮件/任务阶段
-            Some(_) => {
-                self.stage = self.next_stage_after_popups();
-                self.dispatch_stage(world)
-            }
+            _ => break,
         }
     }
 
-    fn handle_claim_mail(&mut self, world: &WorldState) -> TaskStep {
-        let (fw, fh) = Self::safe_frame(world);
-        match world.stable_screen.as_deref() {
-            Some("reward_popup") if self.mail_tapped => {
-                if self.reward_dismisses >= MAX_REWARD_DISMISSES {
-                    self.reward_dismisses = 0;
-                    self.stage = self.next_stage_after_mail();
-                    return self.dispatch_stage(world);
-                }
-                self.reward_dismisses += 1;
-                let (x, y) = Pos::Rel {
-                    anchor: "ct",
-                    dx: 0,
-                    dy: 120,
-                }
-                .resolve(fw, fh);
-                TaskStep::Act {
-                    action: Action::Tap { x, y },
-                    expect: Expect::ScreenIn(&["mail", "home"]),
-                    timeout_ms: 3_000,
-                    label: "收起邮件领取奖励弹窗".into(),
-                }
+    // 2. 邮件一键收取
+    if claim_mail && !durable.mail_claimed {
+        ctx.set_phase("领取邮件中");
+        ctx.goto(&["mail"], NAV_TIMEOUT_MS).await?;
+        let _ = ctx.wait_settled(Some("mail"), 2_000).await?;
+        ctx.tap(
+            MAIL_CLAIM_ALL,
+            Expect::ScreenIn(&["reward_popup"]),
+            2_500,
+            "点击邮件左下「收取全部」",
+        )
+        .await?;
+        let _ = ctx
+            .dismiss_rewards(&["mail", "home"], MAX_REWARD_DISMISSES, "收起邮件领取奖励弹窗")
+            .await?;
+        durable.mail_claimed = true;
+    }
+
+    // 3. 每日/周常任务一键领取
+    if claim_missions && !durable.missions_claimed {
+        ctx.set_phase("领取任务奖励中");
+        ctx.goto(&["missions"], NAV_TIMEOUT_MS).await?;
+        let _ = ctx.wait_settled(Some("missions"), 2_000).await?;
+        ctx.tap(
+            MISSIONS_CLAIM_ALL,
+            Expect::ScreenIn(&["reward_popup"]),
+            2_500,
+            "点击任务右上「点击领取全部」",
+        )
+        .await?;
+        let _ = ctx
+            .dismiss_rewards(
+                &["missions", "home"],
+                MAX_REWARD_DISMISSES,
+                "收起任务领取奖励弹窗",
+            )
+            .await?;
+        durable.missions_claimed = true;
+    }
+
+    ctx.set_phase("签到/邮件/任务已完成");
+    Ok(TaskOutcome::Done {
+        summary: format!(
+            "已清弹窗 {} / 邮件={} / 任务={}",
+            durable.popups_cleared,
+            if durable.mail_claimed { "已领" } else { "跳过" },
+            if durable.missions_claimed {
+                "已领"
+            } else {
+                "跳过"
             }
-            Some("mail") => {
-                if self.mail_tapped {
-                    self.reward_dismisses = 0;
-                    self.stage = self.next_stage_after_mail();
-                    return self.dispatch_stage(world);
-                }
-                if !world.motion.is_settled {
-                    return TaskStep::Wait {
-                        reason: "等待邮件列表稳定".into(),
-                        rate: FrameRateMode::Low,
-                    };
-                }
-                self.mail_tapped = true;
-                self.reward_dismisses = 0;
-                let (x, y) = Pos::Rel {
-                    anchor: "lb",
-                    dx: 185,
-                    dy: -75,
-                }
-                .resolve(fw, fh);
-                TaskStep::Act {
-                    action: Action::Tap { x, y },
-                    expect: Expect::ScreenIn(&["reward_popup"]),
-                    timeout_ms: 2_500,
-                    label: "点击邮件左下「收取全部」".into(),
-                }
-            }
-            _ => TaskStep::NavigateTo {
-                goals: &["mail"],
-                timeout_ms: NAV_TIMEOUT_MS,
-            },
-        }
-    }
-
-    fn handle_claim_missions(&mut self, world: &WorldState) -> TaskStep {
-        let (fw, fh) = Self::safe_frame(world);
-        match world.stable_screen.as_deref() {
-            Some("reward_popup") if self.missions_tapped => {
-                if self.reward_dismisses >= MAX_REWARD_DISMISSES {
-                    return self.done_step();
-                }
-                self.reward_dismisses += 1;
-                let (x, y) = Pos::Rel {
-                    anchor: "ct",
-                    dx: 0,
-                    dy: 120,
-                }
-                .resolve(fw, fh);
-                TaskStep::Act {
-                    action: Action::Tap { x, y },
-                    expect: Expect::ScreenIn(&["missions", "home"]),
-                    timeout_ms: 3_000,
-                    label: "收起任务领取奖励弹窗".into(),
-                }
-            }
-            Some("missions") => {
-                if self.missions_tapped {
-                    return self.done_step();
-                }
-                if !world.motion.is_settled {
-                    return TaskStep::Wait {
-                        reason: "等待任务列表稳定".into(),
-                        rate: FrameRateMode::Low,
-                    };
-                }
-                self.missions_tapped = true;
-                self.reward_dismisses = 0;
-                let (x, y) = Pos::Rel {
-                    anchor: "rt",
-                    dx: -220,
-                    dy: 165,
-                }
-                .resolve(fw, fh);
-                TaskStep::Act {
-                    action: Action::Tap { x, y },
-                    expect: Expect::ScreenIn(&["reward_popup"]),
-                    timeout_ms: 2_500,
-                    label: "点击任务右上「点击领取全部」".into(),
-                }
-            }
-            _ => TaskStep::NavigateTo {
-                goals: &["missions"],
-                timeout_ms: NAV_TIMEOUT_MS,
-            },
-        }
-    }
-
-    fn dispatch_stage(&mut self, world: &WorldState) -> TaskStep {
-        match self.stage {
-            Stage::ClearHomePopups => self.handle_clear_popups(world),
-            Stage::ClaimMail => self.handle_claim_mail(world),
-            Stage::ClaimMissions => self.handle_claim_missions(world),
-            Stage::Done => self.done_step(),
-        }
-    }
-}
-
-impl DailyTask for CheckinMailMissionsTask {
-    fn id(&self) -> &'static str {
-        "checkin_mail_missions"
-    }
-
-    fn label(&self) -> &'static str {
-        "签到/邮件/任务"
-    }
-
-    fn reset(&mut self, _now_ms: u64) {
-        self.stage = Stage::ClearHomePopups;
-        self.popups_cleared = 0;
-        self.mail_tapped = false;
-        self.missions_tapped = false;
-        self.reward_dismisses = 0;
-    }
-
-    fn on_resync(&mut self, _now_ms: u64) {
-        // 遵守“恢复一律重同步”铁律：清零连续弹窗计数，保留已领邮件/任务事实。
-        self.reward_dismisses = 0;
-    }
-
-    fn tick(&mut self, world: &WorldState, _ledger: &mut AccountLedger) -> TaskStep {
-        self.dispatch_stage(world)
-    }
-
-    fn progress_summary(&self) -> String {
-        match self.stage {
-            Stage::ClearHomePopups => format!("清理登录弹窗 ({})", self.popups_cleared),
-            Stage::ClaimMail => "领取邮件中".into(),
-            Stage::ClaimMissions => "领取任务奖励中".into(),
-            Stage::Done => "签到/邮件/任务已完成".into(),
-        }
-    }
+        ),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::perception::motion::MotionState;
+    use crate::types::{NAV_BASE_H, NAV_BASE_W};
 
     fn settled_world(now_ms: u64, screen: &str, epoch: u64) -> WorldState {
         WorldState {
@@ -443,6 +388,34 @@ mod tests {
         assert!(matches!(
             task_none.tick(&home, &mut ledger),
             TaskStep::Finish(TaskOutcome::Done { .. })
+        ));
+    }
+
+    #[test]
+    fn external_resync_mid_missions_preserves_already_claimed_mail() {
+        let mut task = CheckinMailMissionsTask::new(true, true);
+        let mut ledger = AccountLedger::default();
+        task.reset(0);
+
+        // 完成邮件领取
+        assert!(matches!(
+            task.tick(&settled_world(1_000, "mail", 1), &mut ledger),
+            TaskStep::Act { ref label, .. } if label.contains("收取全部")
+        ));
+        assert!(matches!(
+            task.tick(&settled_world(2_000, "mail", 2), &mut ledger),
+            TaskStep::NavigateTo { goals: &["missions"], .. }
+        ));
+
+        // 切后台重同步后落回 home：不应回头重领邮件，应直接继续导航 missions
+        task.on_resync(3_000);
+        let resumed = task.tick(&settled_world(3_500, "home", 3), &mut ledger);
+        assert!(matches!(
+            resumed,
+            TaskStep::NavigateTo {
+                goals: &["missions"],
+                ..
+            }
         ));
     }
 }

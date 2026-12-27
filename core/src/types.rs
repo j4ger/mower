@@ -5,6 +5,8 @@
 //!   被 `ScreenGraph` 与全部 `DailyTask` 共用；
 //! - `FrameRateMode` 与 `StopReason` 直接跨 UniFFI 导出给 Kotlin 壳作为节流与停机单一真相源。
 
+use serde::{Deserialize, Serialize};
+
 /// 像素坐标基准分辨率（历史实测横屏全分辨率，供 `Pos::Px` 兜底使用）。
 pub const NAV_BASE_W: u32 = 2656;
 pub const NAV_BASE_H: u32 = 1220;
@@ -86,7 +88,7 @@ pub fn stage_detail_cost_roi(fw: u32, fh: u32) -> [f32; 4] {
 }
 
 /// 捕获帧率档位（plan §3.5）：导航/交互 `Low`（~4fps），战斗等待/收工 `Idle`（~1fps）。
-#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FrameRateMode {
     Low,
     Idle,
@@ -103,7 +105,7 @@ impl FrameRateMode {
 }
 
 /// 类型化停机原因（面向人的一句话提示全部收敛在 Rust 侧，Kotlin 不重复维护映射）。
-#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StopReason {
     /// 轮数跑满——正常收工
     RoundsDone,

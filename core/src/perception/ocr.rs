@@ -16,7 +16,7 @@ use std::time::Instant;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
 use ort::value::Tensor;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// `ch_PP-OCRv4_rec_mobile.onnx` 固定输入高度。
 pub const REC_HEIGHT: usize = 48;
@@ -62,7 +62,7 @@ impl std::fmt::Display for OcrError {
 }
 
 /// 单行 `rec-only` 识别结果（例如理智 ROI 读字）。
-#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OcrLine {
     pub text: String,
     pub score: f32,
@@ -70,7 +70,7 @@ pub struct OcrLine {
 }
 
 /// `det + rec` 检测并识别出的文本框（全部坐标归一化至 `[0.0, 1.0]`）。
-#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OcrBox {
     pub text: String,
     pub score: f32,

@@ -13,11 +13,13 @@ pub mod perception;
 pub mod tasks;
 pub mod types;
 
+use serde::{Deserialize, Serialize};
+
 /// 感知/决策核心输出的归一化动作契约。
 ///
 /// Tap/Swipe 坐标为归一化值 `[0, 1]`（相对屏幕宽高），与设备分辨率无关；
 /// 像素换算仅发生在 Android 无障碍注入边界。
-#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq)]
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Action {
     DoNothing,
     Tap { x: f64, y: f64 },

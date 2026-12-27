@@ -9,12 +9,12 @@
 //!   让每个 `DailyTask` 专注业务状态机本身而无需重复实现安全逻辑。
 
 use crate::engine::nav::ScreenGraph;
-use crate::engine::safety::{ActionGuard, SafetyPreGate, SafetyVerdict};
+use crate::engine::safety::{ActionGuard, BlockKind, SafetyPreGate, SafetyVerdict};
 use crate::engine::task::{
-    DailyTask, Expect, OcrRequest, TaskOutcome, TaskReport, TaskStatus, TaskStep,
+    DailyTask, Expect, LastStepFeedback, OcrRequest, TaskOutcome, TaskReport, TaskStatus, TaskStep,
 };
 use crate::engine::world::{AccountLedger, AttentionItem, WorldState};
-use crate::types::{FrameRateMode, StopReason};
+use crate::types::{FrameRateMode, Pos, StopReason, NAV_BASE_H, NAV_BASE_W};
 use crate::Action;
 
 /// 导航期间同一条边连续发出后仍无进展的最大容忍次数，达到即升级 `StopReason::StepStuck`。
@@ -25,6 +25,87 @@ const UNKNOWN_FIRST_BACK_MS: u64 = 8_000;
 const UNKNOWN_BACK_STEP_MS: u64 = 8_000;
 /// 导航期间未知屏最长观察上限（毫秒），超过即 `StopReason::UnknownScreen`。
 const UNKNOWN_FAILSAFE_MS: u64 = 24_000;
+
+/// L1 系统级白名单弹窗两次关闭动作之间的最小节流间隔（毫秒）。
+const L1_DISMISS_INTERVAL_MS: u64 = 1_200;
+/// L1 系统级白名单弹窗连续关闭最大尝试次数（被 Back 冷却拦截不计次），超过触发 `DismissTimeout`。
+const MAX_L1_DISMISS_TRIES: u32 = 6;
+/// L1 系统级白名单弹窗总处理超时上限（毫秒），超过触发 `DismissTimeout`。
+const L1_DISMISS_TIMEOUT_MS: u64 = 20_000;
+/// L1 未知模态框守卫最长挂起时间（毫秒），超时升级 `UnknownScreen` 防止静默死等。
+const L1_UNKNOWN_MODAL_TIMEOUT_MS: u64 = 12_000;
+/// Head B 模态弹窗覆盖概率阈值（用于单帧未知模态框防误点守卫）。
+const MODAL_OVERLAY_THRESHOLD: f32 = 0.5;
+
+/// L1 全局无害弹窗拦截器的运行期状态（冻结 L2 业务状态机并带节流与熔断）。
+#[derive(Clone, Debug, Default)]
+struct L1InterruptState {
+    active: bool,
+    started_ms: Option<u64>,
+    last_issued_ms: Option<u64>,
+    dismiss_tries: u32,
+    /// 未知模态框守卫连续挂起起点（超时升级 `UnknownScreen`）。
+    unknown_modal_since_ms: Option<u64>,
+    /// L2 业务最近一次运行时的稳定屏（用于在 L1 关闭弹窗后检测是否被踢回 `home`）。
+    last_l2_screen: Option<String>,
+}
+
+impl L1InterruptState {
+    fn reset_interrupt(&mut self) {
+        self.active = false;
+        self.started_ms = None;
+        self.last_issued_ms = None;
+        self.dismiss_tries = 0;
+        self.unknown_modal_since_ms = None;
+    }
+
+    fn reset_all(&mut self) {
+        self.reset_interrupt();
+        self.last_l2_screen = None;
+    }
+}
+
+/// 判断给定屏名是否属于 L1 系统/登录级无害白名单弹窗（严格对齐 82 屏 `model_meta.json`）。
+///
+/// 为什么不包含 `reward_popup` / `sanity_refill_potion` / `dialog_confirm` 等屏：
+/// 那些属于业务动作直接触发的交互回执或决策框，必须透传给 L2 业务任务/协程显式处理。
+fn is_l1_system_popup(screen: &str) -> bool {
+    matches!(
+        screen,
+        "announcement"
+            | "daily_checkin_calendar"
+            | "event_checkin"
+            | "tutorial_popup"
+            | "nav_menu"
+            | "daily_checkin_reward"
+    )
+}
+
+/// 根据 L1 系统级白名单弹窗类型生成对应的安全关闭动作。
+fn l1_popup_dismiss_action(screen: &str, fw: u32, fh: u32) -> Option<Action> {
+    let (w, h) = if fw == 0 || fh == 0 {
+        (NAV_BASE_W, NAV_BASE_H)
+    } else {
+        (fw, fh)
+    };
+    match screen {
+        "announcement"
+        | "daily_checkin_calendar"
+        | "event_checkin"
+        | "tutorial_popup"
+        | "nav_menu" => Some(Action::Back),
+        "daily_checkin_reward" => {
+            let (x, y) = Pos::Rel {
+                anchor: "ct",
+                dx: 0,
+                dy: 120,
+            }
+            .resolve(w, h);
+            Some(Action::Tap { x, y })
+        }
+        _ => None,
+    }
+}
 
 /// 编排器每帧输出的完整决策与诊断快照（单一真相源）。
 #[derive(Clone, Debug)]
@@ -138,6 +219,9 @@ pub struct PipelineEngine {
     fail_fast_on_task_error: bool,
     nav: NavTracker,
     pending_act: Option<PendingAct>,
+    l1: L1InterruptState,
+    /// 待在下一帧唤醒当前任务前交付的执行回执（冷却拦截 / 硬禁区 / `PendingAct` 结果）。
+    deferred_feedback: Option<LastStepFeedback>,
 }
 
 impl PipelineEngine {
@@ -173,6 +257,8 @@ impl PipelineEngine {
             fail_fast_on_task_error: true,
             nav: NavTracker::default(),
             pending_act: None,
+            l1: L1InterruptState::default(),
+            deferred_feedback: None,
         }
     }
 
@@ -207,12 +293,14 @@ impl PipelineEngine {
         self.state != EngineState::Running
     }
 
-    /// 遵守“恢复一律重同步”硬约束：清空安全计时、动作冷却、导航边与在途动作期望，并通知当前任务。
+    /// 遵守“恢复一律重同步”硬约束：清空安全计时、动作冷却、导航边、L1 弹窗计时与在途动作期望，并通知当前任务。
     pub fn on_resync(&mut self, now_ms: u64) {
         self.safety.reset();
         self.guard.reset();
         self.nav.reset();
         self.pending_act = None;
+        self.l1.reset_all();
+        self.deferred_feedback = None;
         if self.state == EngineState::Running
             && self.current_started
             && self.current_index < self.tasks.len()
@@ -290,10 +378,19 @@ impl PipelineEngine {
             return self.enter_done("计划中无可执行任务，直接收工".into());
         }
 
+        // 1.5 L1 全局无害弹窗拦截 + 单帧未知模态框守卫（处理期间冻结 L2 业务任务，且必经 L3 ActionGuard）
+        if let Some(l1_tick) = self.check_l1_interrupts(world) {
+            return l1_tick;
+        }
+
         // 2. 检查上一个 `TaskStep::Act` 的期望条件：未满足且未超时则节流等待，避免同帧狂点
         if let Some(pending) = self.pending_act.as_ref() {
-            if pending.is_satisfied(world) || pending.is_timed_out(world.now_ms) {
+            if pending.is_satisfied(world) {
                 self.pending_act = None;
+                self.deferred_feedback = Some(LastStepFeedback::PendingSatisfied);
+            } else if pending.is_timed_out(world.now_ms) {
+                self.pending_act = None;
+                self.deferred_feedback = Some(LastStepFeedback::PendingTimedOut);
             } else {
                 let label = pending.label.clone();
                 let glyph = self.glyph_for_world(world, false);
@@ -321,7 +418,18 @@ impl PipelineEngine {
             if !self.current_started {
                 self.tasks[self.current_index].reset(world.now_ms);
                 self.current_started = true;
+                self.deferred_feedback = None;
                 self.reports[self.current_index].status = TaskStatus::Running;
+            }
+
+            if let Some(fb) = self.deferred_feedback.take() {
+                self.tasks[self.current_index].on_step_feedback(fb);
+            }
+
+            if let Some(screen) = world.stable_screen.as_deref() {
+                if !is_l1_system_popup(screen) {
+                    self.l1.last_l2_screen = Some(screen.to_string());
+                }
             }
 
             let step = self.tasks[self.current_index].tick(world, &mut self.ledger);
@@ -364,7 +472,35 @@ impl PipelineEngine {
                         Some(w) => format!("{label}（{w}）"),
                         None => label.clone(),
                     };
-                    if !guarded.blocked && !matches!(guarded.action, Action::DoNothing) {
+                    if let Some(kind) = guarded.block_kind {
+                        match kind {
+                            BlockKind::Cooldown { remain_ms } => {
+                                self.deferred_feedback =
+                                    Some(LastStepFeedback::BlockedCooldown { remain_ms });
+                                let glyph = self.glyph_for_world(world, false);
+                                return self.build_tick(
+                                    Action::Wait {
+                                        ms: remain_ms.clamp(100, 400) as u32,
+                                    },
+                                    note,
+                                    FrameRateMode::Low,
+                                    false,
+                                    glyph,
+                                    None,
+                                    None,
+                                    false,
+                                );
+                            }
+                            BlockKind::HardForbidden => {
+                                self.deferred_feedback = Some(LastStepFeedback::BlockedForbidden(
+                                    guarded
+                                        .warning
+                                        .clone()
+                                        .unwrap_or_else(|| "命中 ActionGuard 硬禁区".into()),
+                                ));
+                            }
+                        }
+                    } else if !matches!(guarded.action, Action::DoNothing) {
                         self.pending_act = Some(PendingAct {
                             issued_ms: world.now_ms,
                             expect,
@@ -404,6 +540,7 @@ impl PipelineEngine {
                 TaskStep::Finish(outcome) => {
                     self.nav.reset();
                     self.pending_act = None;
+                    self.deferred_feedback = None;
                     match outcome {
                         TaskOutcome::Done { summary } => {
                             self.reports[self.current_index].status = TaskStatus::Done;
@@ -436,6 +573,189 @@ impl PipelineEngine {
         }
 
         self.enter_done("全部日常任务已完成".into())
+    }
+
+    /// L1 全局无害弹窗拦截与单帧未知模态框防误点守卫。
+    ///
+    /// 返回 `Some(PipelineTick)` 时本帧冻结 L2 业务任务；返回 `None` 时放行给 L2。
+    fn check_l1_interrupts(&mut self, world: &WorldState) -> Option<PipelineTick> {
+        let stable = world.stable_screen.as_deref();
+        let raw = world.raw_screen.as_deref();
+
+        // 1) 稳定屏命中系统/登录级白名单弹窗：节流关闭 + 必经 ActionGuard + 超限熔断
+        if let Some(screen) = stable.filter(|s| is_l1_system_popup(s)) {
+            self.pending_act = None;
+            self.nav.clear_edge();
+            self.l1.active = true;
+            let started = match self.l1.started_ms {
+                Some(t) if world.now_ms >= t => t,
+                _ => {
+                    self.l1.started_ms = Some(world.now_ms);
+                    world.now_ms
+                }
+            };
+            if world.now_ms.saturating_sub(started) > L1_DISMISS_TIMEOUT_MS {
+                return Some(self.enter_failsafe(
+                    StopReason::DismissTimeout,
+                    format!(
+                        "L1 系统弹窗({screen})清理超过 {}s 仍未退出 → FAIL_SAFE",
+                        L1_DISMISS_TIMEOUT_MS / 1_000
+                    ),
+                    true,
+                ));
+            }
+            if let Some(last) = self.l1.last_issued_ms {
+                if world.now_ms >= last
+                    && world.now_ms.saturating_sub(last) < L1_DISMISS_INTERVAL_MS
+                {
+                    return Some(self.build_tick(
+                        Action::Wait { ms: 250 },
+                        format!("L1 等待弹窗关闭生效({screen})"),
+                        FrameRateMode::Low,
+                        false,
+                        "待",
+                        None,
+                        None,
+                        false,
+                    ));
+                }
+            }
+            if self.l1.dismiss_tries >= MAX_L1_DISMISS_TRIES {
+                return Some(self.enter_failsafe(
+                    StopReason::DismissTimeout,
+                    format!(
+                        "L1 系统弹窗({screen})连续尝试 {} 次仍未退出 → FAIL_SAFE",
+                        self.l1.dismiss_tries
+                    ),
+                    true,
+                ));
+            }
+            let raw_action = l1_popup_dismiss_action(screen, world.frame_w, world.frame_h)?;
+            let guarded = self.guard.guard(raw_action, Some(screen), world.now_ms);
+            if let Some(kind) = guarded.block_kind {
+                return match kind {
+                    BlockKind::Cooldown { remain_ms } => Some(self.build_tick(
+                        Action::Wait {
+                            ms: remain_ms.clamp(100, 400) as u32,
+                        },
+                        format!(
+                            "L1 弹窗({screen})等待护栏冷却（剩余 {remain_ms}ms）"
+                        ),
+                        FrameRateMode::Low,
+                        false,
+                        "待",
+                        None,
+                        None,
+                        false,
+                    )),
+                    BlockKind::HardForbidden => Some(self.enter_failsafe(
+                        StopReason::RouterError,
+                        guarded
+                            .warning
+                            .unwrap_or_else(|| format!("L1 弹窗({screen})关闭动作被硬拦截")),
+                        true,
+                    )),
+                };
+            }
+            self.l1.dismiss_tries += 1;
+            self.l1.last_issued_ms = Some(world.now_ms);
+            return Some(self.build_tick(
+                guarded.action,
+                format!(
+                    "L1 关闭系统弹窗({screen}) ({}/{})",
+                    self.l1.dismiss_tries, MAX_L1_DISMISS_TRIES
+                ),
+                FrameRateMode::Low,
+                false,
+                "待",
+                None,
+                None,
+                false,
+            ));
+        }
+
+        // 2) 刚刚退出 L1 系统弹窗：若发现页面被踢回主页且 L2 原本不在主页，注入漂移重同步
+        if self.l1.active {
+            self.l1.reset_interrupt();
+            if stable == Some("home")
+                && self
+                    .l1
+                    .last_l2_screen
+                    .as_deref()
+                    .is_some_and(|prev| prev != "home")
+                && self.current_started
+                && self.current_index < self.tasks.len()
+            {
+                self.pending_act = None;
+                self.nav.reset();
+                self.tasks[self.current_index].on_drift_resync(world.now_ms);
+            }
+        }
+
+        // 3) 单帧新弹窗防误点守卫（消除 2-of-3 平滑滞后窗内的 TOCTOU 盲点）
+        //    3a) 原始单帧已看到 L1 系统弹窗但防抖尚未切过去：先 Hold 1 帧让 L1 接管，禁止 L2 误点
+        if let Some(r) = raw {
+            if is_l1_system_popup(r) && stable != Some(r) {
+                return Some(self.build_tick(
+                    Action::Wait { ms: 250 },
+                    format!("L1 检测到新系统弹窗({r})淡入，暂缓动作等待稳定"),
+                    FrameRateMode::Low,
+                    false,
+                    "待",
+                    None,
+                    None,
+                    false,
+                ));
+            }
+        }
+        //    3b) Head B 单帧 `modal_overlay >= 0.5` 且既非 L1 白名单、也非当前任务显式允许的业务模态框：
+        //        先 Hold 防盲点，持续超 12s 升级 `UnknownScreen` 停机并触发故障落盘（含 events.jsonl），绝不静默死等。
+        if world.flags.modal_overlay >= MODAL_OVERLAY_THRESHOLD {
+            let allowed = self
+                .tasks
+                .get(self.current_index)
+                .map(|t| t.allowed_modals())
+                .unwrap_or(&[]);
+            let candidate = raw.or(stable);
+            let permitted = candidate
+                .is_some_and(|s| is_l1_system_popup(s) || allowed.contains(&s));
+            if !permitted {
+                let since = match self.l1.unknown_modal_since_ms {
+                    Some(t) if world.now_ms >= t => t,
+                    _ => {
+                        self.l1.unknown_modal_since_ms = Some(world.now_ms);
+                        world.now_ms
+                    }
+                };
+                if world.now_ms.saturating_sub(since) > L1_UNKNOWN_MODAL_TIMEOUT_MS {
+                    return Some(self.enter_failsafe(
+                        StopReason::UnknownScreen,
+                        format!(
+                            "未知模态框({})持续超过 {}s → FAIL_SAFE（宁停不乱点，可补 overlay 原型）",
+                            candidate.unwrap_or("UNKNOWN"),
+                            L1_UNKNOWN_MODAL_TIMEOUT_MS / 1_000
+                        ),
+                        true,
+                    ));
+                }
+                return Some(self.build_tick(
+                    Action::Wait { ms: 250 },
+                    format!(
+                        "L1 未知模态框守卫(raw={}) → 暂缓动作拒盲点",
+                        candidate.unwrap_or("UNKNOWN")
+                    ),
+                    FrameRateMode::Low,
+                    false,
+                    "待",
+                    None,
+                    None,
+                    false,
+                ));
+            }
+        }
+
+        self.l1.unknown_modal_since_ms = None;
+        None
     }
 
     /// 处理 `TaskStep::NavigateTo`：全局 BFS 导航 + 到达即推进 + 同边卡死 3 次升级 + 未知屏安全降级链。
@@ -652,6 +972,8 @@ impl PipelineEngine {
         self.stop_detail = Some(detail.clone());
         self.nav.reset();
         self.pending_act = None;
+        self.l1.reset_all();
+        self.deferred_feedback = None;
         self.build_tick(
             Action::DoNothing,
             detail,
@@ -675,6 +997,8 @@ impl PipelineEngine {
         self.stop_detail = Some(detail.clone());
         self.nav.reset();
         self.pending_act = None;
+        self.l1.reset_all();
+        self.deferred_feedback = None;
         self.build_tick(
             Action::PauseCapture,
             detail,
@@ -707,14 +1031,10 @@ impl PipelineEngine {
         if navigating {
             return "导";
         }
-        match self.tasks.get(self.current_index).map(|t| t.id()) {
-            Some("recruit") => "招",
-            Some("credit_mall") => "商",
-            Some("checkin_mail_missions" | "missions" | "mail" | "checkin") => "领",
-            Some("base") => "基",
-            Some("farm_sanity" | "stage_select") => "战",
-            _ => "待",
-        }
+        self.tasks
+            .get(self.current_index)
+            .map(|t| t.status_glyph())
+            .unwrap_or("待")
     }
 
     fn glyph_for_wait(&self, world: &WorldState) -> &'static str {
@@ -1123,5 +1443,136 @@ mod tests {
         let resumed = engine.tick(&world_at(601_000, Some("home")));
         assert!(matches!(resumed.action, Action::Tap { .. }));
         assert_eq!(resumed.stop, None);
+    }
+
+    #[test]
+    fn l1_dismisses_system_popups_throttled_and_failsafes_after_limit() {
+        let mut engine = make_three_task_pipeline();
+
+        // 1) announcement 发 Back 关闭
+        let t1 = engine.tick(&world_at(1_000, Some("announcement")));
+        assert_eq!(t1.action, Action::Back);
+        assert!(t1.note.contains("L1"));
+
+        // 2) 1200ms 节流窗内不重复狂发
+        let t2 = engine.tick(&world_at(1_500, Some("announcement")));
+        assert!(matches!(t2.action, Action::Wait { .. }));
+
+        // 3) 超过 1200ms 但在 1800ms Back 冷却内：被 ActionGuard 冷却拦截，不计入重试次数
+        let t3 = engine.tick(&world_at(2_400, Some("announcement")));
+        assert!(matches!(t3.action, Action::Wait { .. }));
+        assert!(t3.note.contains("冷却"));
+
+        // 4) daily_checkin_reward 走顶部点击关闭
+        let t4 = engine.tick(&world_at(3_000, Some("daily_checkin_reward")));
+        assert!(matches!(t4.action, Action::Tap { .. }));
+
+        // 5) 连续关闭至上限（共 6 次）后第 7 次触发 DismissTimeout 熔断
+        for i in 2..MAX_L1_DISMISS_TRIES {
+            let t = engine.tick(&world_at(3_000 + (i as u64) * 2_000, Some("daily_checkin_reward")));
+            assert!(matches!(t.action, Action::Tap { .. }));
+            assert_eq!(t.stop, None);
+        }
+        let fs = engine.tick(&world_at(16_000, Some("daily_checkin_reward")));
+        assert_eq!(fs.stop, Some(StopReason::DismissTimeout));
+        assert_eq!(fs.action, Action::PauseCapture);
+        assert!(fs.cancel_pending);
+    }
+
+    #[test]
+    fn l1_holds_single_frame_unknown_modal_without_passing_clicks_to_l2() {
+        let mut engine = PipelineEngine::new(
+            vec![Box::new(MockMissionsTask::new())],
+            ScreenGraph::arknights_default(),
+            SafetyPreGate::new(),
+            ActionGuard::new(),
+            AccountLedger::default(),
+        );
+
+        // 稳定屏仍停留在 missions（2-of-3 滞后窗），但单帧 Head B modal_overlay 已亮起且 raw_screen 未知
+        let mut w = world_at(1_000, Some("missions"));
+        w.raw_screen = None;
+        w.flags.modal_overlay = 0.85;
+        let held = engine.tick(&w);
+        assert!(matches!(held.action, Action::Wait { .. }));
+        assert!(held.note.contains("未知模态框守卫"));
+
+        // 持续超过 12s 仍为未知模态框：必须升级 UnknownScreen FAIL_SAFE，绝不无限挂起
+        let mut w_timeout = w.clone();
+        w_timeout.now_ms = 13_500;
+        let fs = engine.tick(&w_timeout);
+        assert_eq!(fs.stop, Some(StopReason::UnknownScreen));
+        assert_eq!(fs.action, Action::PauseCapture);
+        assert!(fs.cancel_pending);
+
+        // 若单帧 modal_overlay 是任务声明允许的 reward_popup，则放行给 L2
+        let mut engine2 = PipelineEngine::new(
+            vec![Box::new(MockMissionsTask::new())],
+            ScreenGraph::arknights_default(),
+            SafetyPreGate::new(),
+            ActionGuard::new(),
+            AccountLedger::default(),
+        );
+        let mut w_allowed = world_at(1_500, Some("missions"));
+        w_allowed.raw_screen = Some("reward_popup".into());
+        w_allowed.flags.modal_overlay = 0.90;
+        let allowed = engine2.tick(&w_allowed);
+        assert!(matches!(allowed.action, Action::Tap { .. }));
+    }
+
+    #[test]
+    fn l1_triggers_drift_resync_when_popup_kicks_user_back_to_home() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        struct SpyTask {
+            drift_count: Arc<AtomicUsize>,
+        }
+        impl DailyTask for SpyTask {
+            fn id(&self) -> &'static str {
+                "spy"
+            }
+            fn label(&self) -> &'static str {
+                "观测任务"
+            }
+            fn reset(&mut self, _now_ms: u64) {}
+            fn on_resync(&mut self, _now_ms: u64) {}
+            fn on_drift_resync(&mut self, _now_ms: u64) {
+                self.drift_count.fetch_add(1, Ordering::SeqCst);
+            }
+            fn tick(&mut self, _world: &WorldState, _ledger: &mut AccountLedger) -> TaskStep {
+                TaskStep::Wait {
+                    reason: "spy".into(),
+                    rate: FrameRateMode::Low,
+                }
+            }
+            fn progress_summary(&self) -> String {
+                "spy".into()
+            }
+        }
+
+        let drift_count = Arc::new(AtomicUsize::new(0));
+        let mut engine = PipelineEngine::new(
+            vec![Box::new(SpyTask {
+                drift_count: Arc::clone(&drift_count),
+            })],
+            ScreenGraph::arknights_default(),
+            SafetyPreGate::new(),
+            ActionGuard::new(),
+            AccountLedger::default(),
+        );
+
+        // 任务在 recruit 中运行
+        let _ = engine.tick(&world_at(1_000, Some("recruit")));
+        // 突然弹出 announcement，L1 接管关闭
+        let p = engine.tick(&world_at(2_000, Some("announcement")));
+        assert_eq!(p.action, Action::Back);
+        assert_eq!(drift_count.load(Ordering::SeqCst), 0);
+
+        // 弹窗关完被踢回 home（原在 recruit）→ 注入 on_drift_resync
+        let _ = engine.tick(&world_at(4_000, Some("home")));
+        assert_eq!(drift_count.load(Ordering::SeqCst), 1);
     }
 }

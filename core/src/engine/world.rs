@@ -14,7 +14,7 @@ use crate::perception::ocr::{OcrBox, OcrLine};
 use crate::perception::ui_encoder::UiPrediction;
 
 /// Head B 四维正交界面状态标志（值域 `[0.0, 1.0]`）。
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UiFlags {
     /// 全屏/半屏模态弹窗覆盖概率。
     pub modal_overlay: f32,
@@ -61,7 +61,7 @@ pub struct AttentionItem {
 }
 
 /// 跨日常任务共享的账号运行期账本。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountLedger {
     /// 最近一次可信读取的 `(当前理智, 理智上限)`。
     pub sanity: Option<(u32, u32)>,
@@ -97,14 +97,14 @@ impl AccountLedger {
 }
 
 /// 异步 OCR 返回载荷类型：区分快速单行 ROI 识别与全屏检字。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum OcrResultKind {
     Line(OcrLine),
     Boxes(Vec<OcrBox>),
 }
 
 /// 绑定了 `screen_epoch` 的单次 OCR 结果快照。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OcrSnapshot {
     pub request_id: u64,
     pub screen_epoch: u64,
@@ -158,8 +158,6 @@ pub struct WorldState {
     pub motion: MotionState,
     /// 当前 `screen_epoch` 内已回填的 OCR 快照（按逻辑 `key` 索引，使用有序表保证遍历确定性）。
     pub ocr: BTreeMap<String, OcrSnapshot>,
-    /// 跨任务共享账号账本。
-    pub ledger: AccountLedger,
 }
 
 impl WorldState {

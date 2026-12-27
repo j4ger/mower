@@ -10,18 +10,19 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::perception::motion::FrameDiff;
+use crate::engine::event_log::{EventLog, LogEntry};
 use crate::engine::nav::ScreenGraph;
-use crate::perception::ocr_worker::OcrWorker;
 use crate::engine::pipeline::PipelineEngine;
 use crate::engine::safety::{ActionGuard, SafetyPreGate};
-use crate::perception::smoother::TemporalSmoother;
 use crate::engine::task::{DailyPlan, TaskReport};
 use crate::engine::world::{AccountLedger, AttentionItem, UiFlags, WorldState};
-use crate::types::{FrameRateMode, StopReason};
+use crate::perception::motion::FrameDiff;
 use crate::perception::ocr::OcrEngine;
-use crate::tasks::build_tasks;
+use crate::perception::ocr_worker::OcrWorker;
+use crate::perception::smoother::TemporalSmoother;
 use crate::perception::ui_encoder::UiEncoder;
+use crate::tasks::build_tasks;
+use crate::types::{FrameRateMode, StopReason};
 use crate::Action;
 
 #[derive(uniffi::Error, Debug)]
@@ -71,6 +72,8 @@ struct EngineInner {
     smoother: TemporalSmoother,
     world: WorldState,
     pipeline: PipelineEngine,
+    event_log: EventLog,
+    last_logged_task_index: usize,
     shadow_mode: bool,
     last_notify_key: String,
 }
@@ -92,6 +95,7 @@ impl EngineInner {
                 break;
             }
         }
+        let event_log = EventLog::new(plan.clone(), ledger.clone(), now_ms);
         let tasks = build_tasks(plan);
         let pipeline = PipelineEngine::new(
             tasks,
@@ -107,6 +111,8 @@ impl EngineInner {
             smoother: TemporalSmoother::new(),
             world,
             pipeline,
+            event_log,
+            last_logged_task_index: 0,
             shadow_mode: plan.shadow_mode,
             last_notify_key: String::new(),
         }
@@ -180,11 +186,13 @@ impl MowerEngine {
 
     /// 通知目标游戏前后台切换（切后台时立即挂起并取消在途手势，回前台前请调用 `resync`）。
     pub fn set_foreground(&self, in_foreground: bool) {
-        self.inner
-            .lock()
-            .unwrap()
-            .pipeline
-            .set_target_in_foreground(in_foreground);
+        let mut inner = self.inner.lock().unwrap();
+        let now_ms = inner.world.now_ms;
+        inner.pipeline.set_target_in_foreground(in_foreground);
+        inner.event_log.push(LogEntry::SetForeground {
+            now_ms,
+            in_foreground,
+        });
     }
 
     /// 恢复一律重同步：清空运动基线与防抖窗口、递增 `screen_epoch` 作废旧 OCR、平移全部超时基线。
@@ -197,9 +205,15 @@ impl MowerEngine {
         inner.world.stable_screen = None;
         inner.world.prune_stale_ocr();
         inner.pipeline.on_resync(now_ms);
+        inner.event_log.push(LogEntry::Resync { now_ms });
         if let Some(worker) = &self.ocr_worker {
             worker.on_epoch_changed(ep);
         }
+    }
+
+    /// 导出环形决策事件日志（JSONL，无像素，供 `FAIL_SAFE` 落盘与开发机 100% 离线复现）。
+    pub fn export_event_log_jsonl(&self) -> String {
+        self.inner.lock().unwrap().event_log.export_jsonl()
     }
 
     /// 返回当前已加载模型与配置摘要（供调试页与日志显示）。
@@ -273,8 +287,10 @@ impl MowerEngine {
         inner.world.motion = motion;
         inner.world.prune_stale_ocr();
 
+        let mut drained_ocr = Vec::new();
         if let Some(worker) = &self.ocr_worker {
             for snap in worker.drain_valid(smooth.screen_epoch) {
+                drained_ocr.push(snap.clone());
                 inner.world.insert_ocr(snap);
             }
         }
@@ -317,6 +333,37 @@ impl MowerEngine {
 
         let world_snapshot = inner.world.clone();
         let ptick = inner.pipeline.tick(&world_snapshot);
+
+        // 记录帧事件摘要（含本帧回填的完整 OCR 快照，无像素）供故障离线回放
+        if ptick.task_index != inner.last_logged_task_index {
+            inner.last_logged_task_index = ptick.task_index;
+            let ledger_snap = inner.pipeline.ledger().clone();
+            inner.event_log.push(LogEntry::TaskCheckpoint {
+                now_ms,
+                task_index: ptick.task_index,
+                ledger: ledger_snap,
+            });
+        }
+        inner.event_log.push(LogEntry::Frame {
+            now_ms,
+            frame_w: width,
+            frame_h: height,
+            stable_screen: world_snapshot.stable_screen.clone(),
+            screen_epoch: world_snapshot.screen_epoch,
+            screen_entered_ms: world_snapshot.screen_entered_ms,
+            raw_screen: world_snapshot.raw_screen.clone(),
+            raw_similarity: world_snapshot.raw_similarity,
+            danger_now: world_snapshot.danger_now,
+            flags: world_snapshot.flags,
+            motion: world_snapshot.motion,
+            drained_ocr,
+            task_id: ptick.task_id.clone(),
+            task_index: ptick.task_index,
+            status_glyph: ptick.status_glyph.clone(),
+            action: ptick.action,
+            stop: ptick.stop,
+            note: ptick.note.clone(),
+        });
 
         // 若当前任务声明 NeedOcr 且 OCR 工人就绪，投递异步作业（绝不阻塞主帧循环）
         if let (Some(req), Some(worker)) = (ptick.ocr_request.as_ref(), self.ocr_worker.as_ref()) {

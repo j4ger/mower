@@ -76,6 +76,9 @@ class PipelineDriver(
         RuntimeBus.log("v2 引擎已重同步（screen_epoch 递增 + 计时平移）")
     }
 
+    /** 导出 Rust 环形决策事件日志（JSONL，无像素），供 FAIL_SAFE 落盘与离线复现。 */
+    fun exportEventLogJsonl(): String = engine?.exportEventLogJsonl().orEmpty()
+
     /** 热更新日常计划（不重新加载 ONNX 模型，重置终态标记）。 */
     fun updatePlan(planJson: String): Boolean {
         val eng = engine ?: return false

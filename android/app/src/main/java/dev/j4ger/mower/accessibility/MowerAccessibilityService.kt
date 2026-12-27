@@ -523,13 +523,15 @@ class MowerAccessibilityService : AccessibilityService() {
         CaptureService.stop(this)
     }
 
-    /** 球的颜色与文字随状态走：颜色沿用四态语义，文字给出"现在在做什么"的一个字。 */
+    /** 球的颜色与文字随状态走：颜色沿用四态语义，文字直接消费 Rust 单一真相源 statusGlyphCore。 */
     private fun refreshBall(state: RuntimeState) {
         val ball = ballView ?: return
+        val coreGlyph = state.statusGlyphCore.takeIf { it.isNotBlank() }
         val (color, glyph) = when {
-            state.border == BorderMode.FAIL_SAFE -> BORDER_RED to "停"
+            state.border == BorderMode.FAIL_SAFE -> BORDER_RED to (coreGlyph ?: "停")
             state.interactive -> BORDER_AMBER to "缓"
             !state.capturing -> BORDER_IDLE to "待"
+            coreGlyph != null -> BORDER_GREEN to coreGlyph
             state.farmPhase == "wait" -> BORDER_GREEN to "战"
             state.farmPhase == "dismiss" -> BORDER_GREEN to "结"
             state.farmPhase == "done" -> BORDER_GREEN to "完"

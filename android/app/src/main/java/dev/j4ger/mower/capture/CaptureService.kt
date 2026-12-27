@@ -749,8 +749,12 @@ class CaptureService : Service() {
                     appendLine("frames=$n (最近 $FAIL_RING_FRAMES 帧)")
                 },
             )
-            Log.i(TAG, "v2 失败现场已落盘 → ${txt.absolutePath}（$n 帧）")
-            RuntimeBus.log("失败现场已落盘：fail_$stamp.txt + $n 帧")
+            val eventJsonl = pipeline?.exportEventLogJsonl().orEmpty()
+            if (eventJsonl.isNotEmpty()) {
+                java.io.File(dir, "fail_${stamp}_events.jsonl").writeText(eventJsonl)
+            }
+            Log.i(TAG, "v2 失败现场已落盘 → ${txt.absolutePath}（$n 帧 + events.jsonl）")
+            RuntimeBus.log("失败现场已落盘：fail_$stamp.txt + $n 帧 + events.jsonl")
             RuntimeBus.update { it.copy(lastDumpPath = txt.absolutePath) }
         }.onFailure { Log.w(TAG, "dumpPipelineFailureContext failed: ${it.message}") }
     }
