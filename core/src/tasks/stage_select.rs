@@ -222,6 +222,29 @@ pub async fn select_stage(ctx: &TaskCtx, stage_code: &str) -> CoroResult<StageSe
 
         if let Some(ref s) = snap {
             if let Some(boxes) = s.as_boxes() {
+                // 若当前画面被视觉编码器误判为 stage_map，但 OCR 明确检出「前往章节」按钮，
+                // 直接点击该按钮进入真实关卡地图并重置指纹（兼容未见过的新章节封面）。
+                if entry_taps < MAX_ENTRY_TAPS {
+                    if let Some(enter_btn) = boxes
+                        .iter()
+                        .find(|b| b.score >= 0.85 && b.text.contains("前往章节"))
+                    {
+                        entry_taps += 1;
+                        prev_fingerprint = None;
+                        ctx.set_phase(format!("点击前往章节进入 {code} 地图"));
+                        ctx.act(
+                            Action::Tap {
+                                x: enter_btn.cx as f64,
+                                y: enter_btn.cy as f64,
+                            },
+                            Expect::UiSettled { min_wait_ms: 1_500 },
+                            4_000,
+                            format!("OCR 检出前往章节，点击进入 {code} 地图"),
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
                 if let Some(matched) = select_best_text_match(boxes, code) {
                     stage_taps += 1;
                     ctx.set_phase(format!("已点选 {code}"));
@@ -739,6 +762,54 @@ mod tests {
         ));
 
         let detail = settled_world(4_500, "stage_detail", 5);
+        assert!(matches!(
+            task.tick(&detail, &mut ledger),
+            TaskStep::Finish(TaskOutcome::Done { .. })
+        ));
+    }
+
+    #[test]
+    fn ocr_enter_chapter_button_self_heals_misclassified_chapter_cover() {
+        let mut task = StageSelectTask::new("0-1");
+        let mut ledger = AccountLedger::default();
+        task.reset(0);
+
+        // 视觉编码器把未见过的章节封面误判为 stage_map，但 OCR 检出「前往章节」按钮
+        let mut world = settled_world(1_000, "stage_map", 2);
+        assert!(matches!(task.tick(&world, &mut ledger), TaskStep::NeedOcr(_)));
+        world.insert_ocr(OcrSnapshot {
+            request_id: 1,
+            screen_epoch: 2,
+            key: STAGE_MAP_OCR_KEY.into(),
+            result: OcrResultKind::Boxes(vec![make_box("前往章节", 0.909, 0.858)]),
+            collected_at_ms: 1_200,
+        });
+        assert!(matches!(
+            task.tick(&world, &mut ledger),
+            TaskStep::Act {
+                action: Action::Tap { x, y },
+                ..
+            } if (x - 0.909).abs() < 1e-6 && (y - 0.858).abs() < 1e-6
+        ));
+
+        // 点入真实关卡地图后正常 OCR 找到 0-1 并打开详情
+        let mut map = settled_world(3_000, "stage_map", 2);
+        assert!(matches!(task.tick(&map, &mut ledger), TaskStep::NeedOcr(_)));
+        map.insert_ocr(OcrSnapshot {
+            request_id: 2,
+            screen_epoch: 2,
+            key: STAGE_MAP_OCR_KEY.into(),
+            result: OcrResultKind::Boxes(vec![make_box("0-1", 0.500, 0.477)]),
+            collected_at_ms: 3_200,
+        });
+        assert!(matches!(
+            task.tick(&map, &mut ledger),
+            TaskStep::Act {
+                action: Action::Tap { x, y },
+                ..
+            } if (x - 0.500).abs() < 1e-6 && (y - 0.477).abs() < 1e-6
+        ));
+        let detail = settled_world(4_000, "stage_detail", 3);
         assert!(matches!(
             task.tick(&detail, &mut ledger),
             TaskStep::Finish(TaskOutcome::Done { .. })

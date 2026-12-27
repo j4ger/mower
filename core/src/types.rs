@@ -11,14 +11,16 @@ use serde::{Deserialize, Serialize};
 pub const NAV_BASE_W: u32 = 2656;
 pub const NAV_BASE_H: u32 = 1220;
 
-/// 动作坐标的两种写法。
+/// 动作坐标的三种写法。
 ///
 /// * [`Pos::Px`]：按基准分辨率宽高各自归一化，适用于地图内容节点。
+/// * [`Pos::Norm`]：直接相对当前帧宽高的归一化比例 `[0, 1]`，适用于全宽等分 `HorizontalLayoutGroup`（如终端底部 7 列页签栏）。
 /// * [`Pos::Rel`]：锚点 + Unity 基准短边 `S` 千分比偏移，适用于贴边或居中锚定的 UI 框体按钮，
 ///   在 4:3 / 16:9 / 20:9 挖孔 / 21:9 宽屏上均稳定命中中心。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pos {
     Px { x: u32, y: u32 },
+    Norm(f64, f64),
     /// `anchor`: `lt`/`tc`/`rt`/`lc`/`c`/`rc`/`lb`/`bc`/`rb`（含 `l`/`r` 定横向，含 `t`/`b` 定纵向，否则居中）
     Rel {
         anchor: &'static str,
@@ -32,6 +34,7 @@ impl Pos {
     pub fn resolve(&self, fw: u32, fh: u32) -> (f64, f64) {
         match self {
             Pos::Px { x, y } => (*x as f64 / NAV_BASE_W as f64, *y as f64 / NAV_BASE_H as f64),
+            Pos::Norm(x, y) => (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)),
             Pos::Rel { anchor, dx, dy } => {
                 // 横屏匹配 Unity CanvasScaler(Expand, 16:9)：宽屏（>=16:9）退化为 fh，
                 // 窄横屏（如 4:3 平板）按宽 * 9/16 等比缩放，使按钮框体跨宽高比命中中心。

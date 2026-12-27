@@ -234,10 +234,14 @@ impl ScreenGraph {
                 settle_ms: 2_000,
                 label: "终端→主页",
             },
+            // 终端底部 7 列等宽页签栏（HorizontalLayoutGroup 铺满全宽，4:3/16:9/20:9/21:9 实测对齐
+            // x = (i + 0.5) / 7，y = 0.930）：
+            //   1=终端(0.071) / 2=曲谱·主题曲(0.214) / 3=资源收集(0.357) /
+            //   4=常态事务(0.500) / 5=长期探索(0.643) / 6=常驻活动(0.786) / 7=高难挑战(0.929)
             NavEdge {
                 from: "terminal",
                 to: "terminal_main_theme",
-                kind: NavEdgeKind::Tap(rel("cb", -500, -70)),
+                kind: NavEdgeKind::Tap(Pos::Norm(0.214, 0.930)),
                 require_back_bar: false,
                 settle_ms: 2_000,
                 label: "终端→主题曲",
@@ -245,23 +249,15 @@ impl ScreenGraph {
             NavEdge {
                 from: "terminal",
                 to: "terminal_side_story",
-                kind: NavEdgeKind::Tap(rel("cb", -250, -70)),
+                kind: NavEdgeKind::Tap(Pos::Norm(0.214, 0.930)),
                 require_back_bar: false,
                 settle_ms: 2_000,
-                label: "终端→别传/插曲",
-            },
-            NavEdge {
-                from: "terminal",
-                to: "terminal_permanent",
-                kind: NavEdgeKind::Tap(rel("cb", 0, -70)),
-                require_back_bar: false,
-                settle_ms: 2_000,
-                label: "终端→常驻玩法",
+                label: "终端→曲谱(别传/插曲)",
             },
             NavEdge {
                 from: "terminal",
                 to: "terminal_resources",
-                kind: NavEdgeKind::Tap(rel("cb", 250, -70)),
+                kind: NavEdgeKind::Tap(Pos::Norm(0.357, 0.930)),
                 require_back_bar: false,
                 settle_ms: 2_000,
                 label: "终端→资源收集",
@@ -269,10 +265,18 @@ impl ScreenGraph {
             NavEdge {
                 from: "terminal",
                 to: "terminal_routine",
-                kind: NavEdgeKind::Tap(rel("cb", 500, -70)),
+                kind: NavEdgeKind::Tap(Pos::Norm(0.500, 0.930)),
                 require_back_bar: false,
                 settle_ms: 2_000,
                 label: "终端→常态事务",
+            },
+            NavEdge {
+                from: "terminal",
+                to: "terminal_permanent",
+                kind: NavEdgeKind::Tap(Pos::Norm(0.643, 0.930)),
+                require_back_bar: false,
+                settle_ms: 2_000,
+                label: "终端→长期探索",
             },
             NavEdge {
                 from: "terminal",
