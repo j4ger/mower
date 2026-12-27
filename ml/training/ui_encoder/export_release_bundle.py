@@ -98,7 +98,13 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="导出端侧 ONNX + prototypes.bin + model_meta.json")
     ap.add_argument("--run-dir", type=Path, required=True)
     ap.add_argument("--out-dir", type=Path, required=True)
-    ap.add_argument("--model-version", type=str, default="v1.1")
+    ap.add_argument("--model-version", type=str, default="v1.2")
+    ap.add_argument(
+        "--calibration-json",
+        type=Path,
+        default=None,
+        help="可选标定结果 JSON（默认自动检测 <run-dir>/calibration_thresholds.json 并合入 thresholds / state_thresholds）",
+    )
     args = ap.parse_args()
 
     onnx_src = args.run_dir / "mower_ui_encoder_fp32.onnx"
@@ -117,13 +123,43 @@ def main() -> None:
     meta_dst = args.out_dir / "model_meta.json"
 
     shutil.copy2(onnx_src, onnx_dst)
-    proto_bank = json.loads(proto_src.read_text(encoding="utf-8"))
+    raw_proto = json.loads(proto_src.read_text(encoding="utf-8"))
+    proto_bank = (
+        raw_proto["prototypes"]
+        if isinstance(raw_proto, dict) and "prototypes" in raw_proto and isinstance(raw_proto["prototypes"], dict)
+        else raw_proto
+    )
     summary = json.loads(summary_src.read_text(encoding="utf-8"))
 
     states, dim, total_protos = pack_prototypes_bin(proto_bank, proto_dst)
     danger_states = [st for st in states if st.startswith("danger_")]
 
-    meta = {
+    # 默认阈值（与 core/src/perception/ui_encoder.rs 100% 字段对齐）
+    thresholds: dict = {
+        "min_sim_accept": 0.74,
+        "danger_prob_veto": 0.50,
+        "domain_shift_min_sim": 0.63,
+        "domain_shift_min_margin": 0.18,
+        "domain_shift_max_danger_prob": 0.25,
+        "note": "默认基线阈值（未加载 calibration_thresholds.json）",
+    }
+    state_thresholds: dict = {}
+
+    calib_path = args.calibration_json
+    if calib_path is None:
+        auto_calib = args.run_dir / "calibration_thresholds.json"
+        if auto_calib.exists():
+            calib_path = auto_calib
+    if calib_path is not None:
+        if not calib_path.exists():
+            raise FileNotFoundError(f"Missing calibration JSON: {calib_path}")
+        calib = json.loads(calib_path.read_text(encoding="utf-8"))
+        if isinstance(calib.get("thresholds"), dict):
+            thresholds.update(calib["thresholds"])
+        if isinstance(calib.get("state_thresholds"), dict):
+            state_thresholds = calib["state_thresholds"]
+
+    meta: dict = {
         "schema_version": 1,
         "model_version": args.model_version,
         "backbone": summary.get("backbone", "mobilenetv4_conv_small"),
@@ -152,11 +188,7 @@ def main() -> None:
                 ],
             },
         },
-        "thresholds": {
-            "min_sim_accept": 0.74,
-            "danger_prob_veto": 0.50,
-            "note": "暂定 Waydroid 域内基线阈值（core_sim_p05=0.7902, wrong_sim_p95=0.6998），真机 610x1328 + OOD 盲测后再最终锁定",
-        },
+        "thresholds": thresholds,
         "files": {
             "onnx": {
                 "filename": onnx_dst.name,
@@ -175,12 +207,15 @@ def main() -> None:
         "states": states,
         "danger_states": danger_states,
     }
+    if state_thresholds:
+        meta["state_thresholds"] = state_thresholds
+
     meta_dst.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     print(f"Exported release bundle -> {args.out_dir}")
     print(f"  ONNX:       {onnx_dst.stat().st_size / (1024 * 1024):.2f} MB (sha256={meta['files']['onnx']['sha256'][:12]})")
     print(f"  Prototypes: {proto_dst.stat().st_size / 1024:.1f} KB ({len(states)} states, {total_protos} protos, dim={dim})")
-    print(f"  Meta:       {meta_dst}")
+    print(f"  Meta:       {meta_dst} (state_thresholds={len(state_thresholds)})")
 
 
 if __name__ == "__main__":

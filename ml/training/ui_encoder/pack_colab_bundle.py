@@ -24,7 +24,7 @@ from PIL import Image
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DATA_ROOT = REPO_ROOT / "ml" / "data" / "arknights_data"
 UI_DIR = REPO_ROOT / "ml" / "training" / "ui_encoder"
-DEFAULT_OUT = REPO_ROOT / "ml" / "data" / "mower_ui_v1_bundle.tar.gz"
+DEFAULT_OUT = REPO_ROOT / "ml" / "data" / "mower_ui_v1_2_bundle.tar.gz"
 MAX_SIDE = 512
 JPEG_QUALITY = 92
 
@@ -46,8 +46,15 @@ def main() -> None:
         code_dst.mkdir(parents=True)
         data_dst.mkdir(parents=True)
 
-        # 拷贝训练代码
-        for fn in ("augment.py", "model.py", "train.py", "build_manifest.py"):
+        # 拷贝完整训练、标定与端侧导出代码
+        for fn in (
+            "augment.py",
+            "model.py",
+            "train.py",
+            "build_manifest.py",
+            "calibrate_thresholds.py",
+            "export_release_bundle.py",
+        ):
             (code_dst / fn).write_bytes((UI_DIR / fn).read_bytes())
 
         # 按长边 768px 等比缩放为 q=95 JPEG 并同步 manifest 的 img_path / size / sha256

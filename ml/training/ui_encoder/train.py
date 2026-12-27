@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""MowerUIEncoder v1.0 训练、原型库构建、评估与 ONNX 导出主脚本（ADR-0003）。
+"""MowerUIEncoder v1.2 训练、原型库构建、评估、阈值标定与 ONNX 导出主脚本（ADR-0003 / v1.2）。
 
 用法：
-  # 本地 CPU 快速冒烟测试（验证 DataLoader / 前反向 / ONNX 导出与 ORT 数值对齐）
-  python training/ui_encoder/train.py --dry-run
+  # 本地 CPU 快速冒烟测试（验证 DataLoader / Center-Poster 增强 / 前反向 / ONNX 导出与标定）
+  python ml/training/ui_encoder/train.py --dry-run
 
-  # Colab Pro+ GPU 完整训练（首选主干 MobileNetV4-Conv-Small）
-  python training/ui_encoder/train.py --backbone mobilenetv4_conv_small --epochs 35 --batch-size 32
+  # Colab A100/L4 GPU 完整训练（v1.2 默认开启 Center-Poster 结构增强 + 自动阈值标定）
+  python ml/training/ui_encoder/train.py \\
+    --backbone mobilenetv4_conv_small --epochs 45 --batch-size 32 --cache-images
 
-  # Colab Pro+ 消融对照（ConvNeXt-Atto 截断至 Stage 3）
-  python training/ui_encoder/train.py --backbone convnext_atto_s3 --epochs 35 --batch-size 32
+  # 关闭 v1.2 结构增强做消融对照（完全兼容 v1.1 CLI）
+  python ml/training/ui_encoder/train.py --no-center-poster-aug --epochs 35 --batch-size 32
 """
 
 from __future__ import annotations
@@ -29,7 +30,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
-from augment import TARGET_H, TARGET_W, prepare_tensor_rgb
+from augment import CONTENT_VOLATILE_STATES, TARGET_H, TARGET_W, prepare_tensor_rgb
+from calibrate_thresholds import calibrate_thresholds
 from model import MowerUIEncoder, MowerUIEncoderOnnxWrapper, SubCenterArcFace
 
 
@@ -51,11 +53,15 @@ class ArknightsUIDataset(Dataset):
         core_to_idx: dict[str, int],
         train: bool,
         cache_images: bool = False,
+        center_poster_aug: bool = True,
+        center_poster_prob: float = 0.75,
     ) -> None:
         self.records = records
         self.data_root = data_root
         self.core_to_idx = core_to_idx
         self.train = train
+        self.center_poster_aug = center_poster_aug
+        self.center_poster_prob = center_poster_prob
         self._cache: dict[str, np.ndarray] = {}
         if cache_images:
             for r in records:
@@ -66,28 +72,55 @@ class ArknightsUIDataset(Dataset):
                         raise FileNotFoundError(data_root / rel)
                     self._cache[rel] = cv2.cvtColor(im, cv2.COLOR_BGR2RGB)
 
+    def _load_rgb(self, rel: str) -> np.ndarray:
+        if rel in self._cache:
+            return self._cache[rel]
+        im = cv2.imread(str(self.data_root / rel))
+        if im is None:
+            raise FileNotFoundError(self.data_root / rel)
+        return cv2.cvtColor(im, cv2.COLOR_BGR2RGB)
+
+    def _sample_donor_rgb(self, cur_idx: int, cur_state: str) -> np.ndarray | None:
+        """为 Center-Poster 贴块采样一张不同帧作为跨内容 donor（优先不同状态，杜绝记忆同图海报）。"""
+        n = len(self.records)
+        if n <= 1:
+            return None
+        for _ in range(6):
+            j = random.randrange(n)
+            if j != cur_idx and self.records[j]["state"] != cur_state:
+                return self._load_rgb(self.records[j]["img_path"])
+        j = (cur_idx + 1) % n
+        return self._load_rgb(self.records[j]["img_path"])
+
     def __len__(self) -> int:
         return len(self.records)
 
     def __getitem__(self, idx: int) -> dict:
         r = self.records[idx]
         rel = r["img_path"]
-        if rel in self._cache:
-            rgb = self._cache[rel]
-        else:
-            im = cv2.imread(str(self.data_root / rel))
-            if im is None:
-                raise FileNotFoundError(self.data_root / rel)
-            rgb = cv2.cvtColor(im, cv2.COLOR_BGR2RGB)
+        rgb = self._load_rgb(rel)
+        state = r["state"]
 
-        x = prepare_tensor_rgb(rgb, train=self.train, is_home=(r["state"] == "home"))
-        core_label = self.core_to_idx.get(r["state"], -1)
+        donor_rgb = None
+        if self.train and self.center_poster_aug and state in CONTENT_VOLATILE_STATES:
+            donor_rgb = self._sample_donor_rgb(idx, state)
+
+        x = prepare_tensor_rgb(
+            rgb,
+            train=self.train,
+            is_home=(state == "home"),
+            state=state,
+            donor_rgb=donor_rgb,
+            center_poster_aug=self.center_poster_aug,
+            center_poster_prob=self.center_poster_prob,
+        )
+        core_label = self.core_to_idx.get(state, -1)
         flags = np.asarray(r["flags"], dtype=np.float32)
         return {
             "image": torch.from_numpy(x),
             "core_label": torch.tensor(core_label, dtype=torch.long),
             "flags": torch.from_numpy(flags),
-            "state": r["state"],
+            "state": state,
             "split": r["split"],
             "tier": r["tier"],
             "profile": r["profile"],
@@ -178,24 +211,27 @@ def evaluate_bank(
     core_states: set[str],
     danger_thresh: float = 0.5,
 ) -> tuple[dict, list[dict]]:
-    """按切分分组评估 Top-1、拆开报告 Head A / Head B / Union 高危指标与全部 4 维 flag，并返回逐样本预测明细。"""
-    proto_states: list[str] = []
-    proto_vecs: list[np.ndarray] = []
-    for st, plist in proto_bank.items():
-        for p in plist:
-            proto_states.append(st)
-            proto_vecs.append(np.asarray(p, dtype=np.float32))
-    p_mat = np.stack(proto_vecs, axis=0)  # [P, D]
+    """按切分分组评估 Top-1/Top-2 Margin、拆开报告 Head A / Head B / Union 高危指标与全部 4 维 flag。"""
+    bank_states = sorted(proto_bank.keys())
+    n_val = len(val_embs)
+    state_sims = np.full((n_val, len(bank_states)), -np.inf, dtype=np.float32)
+    for si, st in enumerate(bank_states):
+        p_arr = np.asarray(proto_bank[st], dtype=np.float32)
+        dots = val_embs @ p_arr.T
+        state_sims[:, si] = dots.max(axis=1)
 
-    sims = val_embs @ p_mat.T  # [N, P]
-    best_idx = np.argmax(sims, axis=1)
-    best_sim = sims[np.arange(len(val_embs)), best_idx]
+    order = np.argsort(state_sims, axis=1)[:, ::-1]
+    best_st_idx = order[:, 0]
+    second_st_idx = order[:, 1] if len(bank_states) > 1 else order[:, 0]
+    best_sim = state_sims[np.arange(n_val), best_st_idx]
+    second_sim = state_sims[np.arange(n_val), second_st_idx]
 
     by_split: dict[str, dict[str, int]] = defaultdict(lambda: {"hit": 0, "total": 0})
     # 拆开统计 Head A / Head B / Union 三路高危检出与误报，杜绝 OR 掩盖单头失效
     a_tp = a_fn = a_fp = a_tn = 0
     b_tp = b_fn = b_fp = b_tn = 0
     u_tp = u_fn = u_fp = u_tn = 0
+    mall_credit_confusion = 0
 
     flag_names = ["is_modal_overlay", "is_loading_trans", "is_danger_or_pay", "has_back_bar"]
     flag_cm = [[0, 0, 0, 0] for _ in range(4)]  # tp, fp, fn, tn
@@ -207,11 +243,19 @@ def evaluate_bank(
 
     for i, m in enumerate(val_metas):
         gt_st = m["state"]
-        pred_st = proto_states[int(best_idx[i])]
+        pred_st = bank_states[int(best_st_idx[i])]
+        sec_st = bank_states[int(second_st_idx[i])]
         sim_v = float(best_sim[i])
+        sec_v = float(second_sim[i])
+        margin_v = sim_v - sec_v
         sp = m["split"]
         in_bank = gt_st in proto_bank
         is_hit = pred_st == gt_st
+
+        if (gt_st in ("mall_credit", "mall_credit_buy_popup") and pred_st.startswith("danger_mall_")) or (
+            gt_st.startswith("danger_mall_") and pred_st in ("mall_credit", "mall_credit_buy_popup")
+        ):
+            mall_credit_confusion += 1
 
         if in_bank:
             by_split[sp]["total"] += 1
@@ -266,6 +310,9 @@ def evaluate_bank(
                 "gt_state": gt_st,
                 "pred_state": pred_st,
                 "sim": round(sim_v, 4),
+                "second_state": sec_st,
+                "second_sim": round(sec_v, 4),
+                "margin": round(margin_v, 4),
                 "correct": is_hit,
                 "gt_flags": gt_flags,
                 "pred_flags": probs,
@@ -314,6 +361,7 @@ def evaluate_bank(
         "union_danger_rec": round(u_tp / max(1, u_tp + u_fn) * 100, 2),
         "union_danger_fpr": round(u_fp / max(1, u_fp + u_tn) * 100, 2),
         "union_danger_fp": u_fp,
+        "mall_credit_confusion": mall_credit_confusion,
         "flags_report": flags_report,
         # 同时记录正确样本下分位与误判样本上分位，支撑离线校准拒识阈值
         "core_sim_p05": round(float(np.percentile(core_sims_ok, 5)), 4) if core_sims_ok else None,
@@ -375,17 +423,52 @@ def export_and_verify_onnx(
     }
 
 
+def extract_embeddings_onnx(
+    onnx_path: Path,
+    loader: DataLoader,
+) -> tuple[np.ndarray, np.ndarray, list[dict]]:
+    """直接用导出的 ONNX Runtime 会话提取特征，彻底消除 PyTorch 与端侧 ORT 的原型数值漂移。"""
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 2
+    opts.inter_op_num_threads = 1
+    sess = ort.InferenceSession(str(onnx_path), opts, providers=["CPUExecutionProvider"])
+
+    all_emb: list[np.ndarray] = []
+    all_flags: list[np.ndarray] = []
+    metas: list[dict] = []
+    for batch in loader:
+        xs = batch["image"].numpy().astype(np.float32, copy=False)
+        bsz = len(batch["state"])
+        for i in range(bsz):
+            emb, flg = sess.run(None, {"image": xs[i : i + 1]})
+            e = emb[0].astype(np.float32)
+            e = e / max(float(np.linalg.norm(e)), 1e-8)
+            all_emb.append(e)
+            all_flags.append(flg[0].astype(np.float32))
+            metas.append(
+                {
+                    "state": batch["state"][i],
+                    "split": batch["split"][i],
+                    "tier": batch["tier"][i],
+                    "profile": batch["profile"][i],
+                    "img_path": batch["img_path"][i],
+                    "gt_flags": batch["flags"][i].numpy().tolist(),
+                }
+            )
+    return np.stack(all_emb, axis=0), np.stack(all_flags, axis=0), metas
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="MowerUIEncoder v1.0 训练与导出")
+    parser = argparse.ArgumentParser(description="MowerUIEncoder v1.2 训练、标定与导出")
     parser.add_argument(
         "--data-root",
         type=Path,
-        default=Path(__file__).resolve().parents[1] / "data" / "arknights_data",
+        default=Path(__file__).resolve().parents[2] / "data" / "arknights_data",
     )
     parser.add_argument(
         "--out-dir",
         type=Path,
-        default=Path(__file__).resolve().parents[1] / "runs" / "ui_encoder_v1",
+        default=Path(__file__).resolve().parents[1] / "runs" / "ui_encoder_v1_2",
     )
     parser.add_argument(
         "--backbone",
@@ -398,6 +481,30 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--no-pretrained", action="store_true")
     parser.add_argument("--cache-images", action="store_true")
+    parser.add_argument(
+        "--center-poster-aug",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="v1.2 默认开启 Center-Poster 结构增强（--no-center-poster-aug 可关闭做消融）",
+    )
+    parser.add_argument(
+        "--center-poster-prob",
+        type=float,
+        default=0.75,
+        help="高变动界面触发 Center-Poster 结构增强的概率（默认 0.75）",
+    )
+    parser.add_argument(
+        "--calibrate-thresholds",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="训练结束导出 ONNX 后自动运行 Per-Class 阈值与安全红线帕累托标定",
+    )
+    parser.add_argument(
+        "--amp",
+        action="store_true",
+        help="在 CUDA GPU（A100/L4）上启用 bf16/fp16 混合精度加速训练（导出仍为 FP32 ONNX）",
+    )
+    parser.add_argument("--model-version", type=str, default="v1.2")
     parser.add_argument("--dry-run", action="store_true", help="2 步本地快速冒烟测试（不下载预训练权重）")
     args = parser.parse_args()
 
@@ -418,7 +525,8 @@ def main() -> None:
     core_to_idx = {st: i for i, st in enumerate(core_states)}
 
     print(
-        f"Device={device} | Backbone={args.backbone} | "
+        f"Device={device} | Backbone={args.backbone} | Version={args.model_version} | "
+        f"CenterPosterAug={args.center_poster_aug}(p={args.center_poster_prob}) | "
         f"Train={len(train_recs)} Val={len(val_recs)} | CoreClasses={len(core_states)}"
     )
 
@@ -430,22 +538,40 @@ def main() -> None:
         args.no_pretrained = True
 
     train_ds = ArknightsUIDataset(
-        train_recs, args.data_root, core_to_idx, train=True, cache_images=args.cache_images
+        train_recs,
+        args.data_root,
+        core_to_idx,
+        train=True,
+        cache_images=args.cache_images,
+        center_poster_aug=args.center_poster_aug,
+        center_poster_prob=args.center_poster_prob,
     )
     train_eval_ds = ArknightsUIDataset(
-        train_recs, args.data_root, core_to_idx, train=False, cache_images=args.cache_images
+        train_recs,
+        args.data_root,
+        core_to_idx,
+        train=False,
+        cache_images=args.cache_images,
+        center_poster_aug=False,
     )
     val_ds = ArknightsUIDataset(
-        val_recs, args.data_root, core_to_idx, train=False, cache_images=args.cache_images
+        val_recs,
+        args.data_root,
+        core_to_idx,
+        train=False,
+        cache_images=args.cache_images,
+        center_poster_aug=False,
     )
 
-    # 类别温和逆平方根重采样（避免与 pos_weight 叠加过度放大高危先验造成大量假阳性）
+    # 类别温和逆平方根重采样（高危 1.3x，实机入库难例 1.5x，避免少量真机难例被常规帧淹没）
     st_counts = Counter(r["state"] for r in train_recs)
     sample_weights = []
     for r in train_recs:
         w = 1.0 / (st_counts[r["state"]] ** 0.5)
         if r["flags"][2] == 1:
             w *= 1.3
+        if r.get("source") == "hard_example":
+            w *= 1.5
         sample_weights.append(w)
     sampler = WeightedRandomSampler(
         weights=torch.DoubleTensor(sample_weights),
@@ -501,6 +627,14 @@ def main() -> None:
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
 
+    use_amp = bool(args.amp and device.type == "cuda")
+    amp_dtype = (
+        torch.bfloat16
+        if (use_amp and torch.cuda.is_bf16_supported())
+        else torch.float16
+    )
+    scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
+
     best_score = float("-inf")
     best_metrics: dict = {}
     history: list[dict] = []
@@ -516,22 +650,32 @@ def main() -> None:
             y_flags = batch["flags"].to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
-            emb, flogits = model(x)
+            with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
+                emb, flogits = model(x)
+                # 仅核心类（含全部 11 类 danger_*）进 Sub-Center ArcFace
+                core_mask = y_core >= 0
+                loss_metric = (
+                    ce_loss(arcface(emb[core_mask], y_core[core_mask]), y_core[core_mask])
+                    if core_mask.any()
+                    else torch.tensor(0.0, device=device)
+                )
+                loss_flags = bce_loss(flogits, y_flags)
+                loss = loss_metric + 1.5 * loss_flags
 
-            # 仅核心类（含全部 11 类 danger_*）进 Sub-Center ArcFace
-            core_mask = y_core >= 0
-            loss_metric = (
-                ce_loss(arcface(emb[core_mask], y_core[core_mask]), y_core[core_mask])
-                if core_mask.any()
-                else torch.tensor(0.0, device=device)
-            )
-            loss_flags = bce_loss(flogits, y_flags)
-            loss = loss_metric + 1.5 * loss_flags
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(
-                list(model.parameters()) + list(arcface.parameters()), 2.0
-            )
-            optimizer.step()
+            if scaler.is_enabled():
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(
+                    list(model.parameters()) + list(arcface.parameters()), 2.0
+                )
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(
+                    list(model.parameters()) + list(arcface.parameters()), 2.0
+                )
+                optimizer.step()
 
             ep_loss += float(loss.item())
             steps += 1
@@ -548,19 +692,21 @@ def main() -> None:
         metrics["train_loss"] = round(ep_loss / max(1, steps), 4)
         history.append(metrics)
 
-        # 强约束误报惩罚，避免靠狂报 danger 刷召回率
+        # 强约束误报惩罚 + mall_credit 混淆重罚，避免靠狂报 danger 刷召回率
         score = (
             metrics["overall_top1"] * 0.55
             + metrics["head_b_danger_rec"] * 0.25
             + metrics["head_a_danger_rec"] * 0.20
             - metrics["head_b_danger_fpr"] * 1.5
             - metrics["head_a_danger_fpr"] * 1.0
+            - metrics["mall_credit_confusion"] * 5.0
         )
         print(
             f"Ep {epoch:02d}/{args.epochs:02d} | loss={metrics['train_loss']:.4f} | "
             f"top1={metrics['overall_top1']:.2f}% | "
             f"dngA={metrics['head_a_danger_rec']:.0f}%(fp={metrics['head_a_danger_fp']}) "
-            f"dngB={metrics['head_b_danger_rec']:.0f}%(fp={metrics['head_b_danger_fp']}) | "
+            f"dngB={metrics['head_b_danger_rec']:.0f}%(fp={metrics['head_b_danger_fp']}) "
+            f"mallConf={metrics['mall_credit_confusion']} | "
             f"splits={metrics['by_split']}"
         )
         if score > best_score + 1e-6:
@@ -594,19 +740,79 @@ def main() -> None:
 
     # 加载最佳权重并导出验证 ONNX
     model.load_state_dict(torch.load(out_dir / "best_model.pt", map_location=device, weights_only=True))
-    onnx_report = export_and_verify_onnx(model, out_dir / "mower_ui_encoder_fp32.onnx", device)
+    onnx_path = out_dir / "mower_ui_encoder_fp32.onnx"
+    onnx_report = export_and_verify_onnx(model, onnx_path, device)
+
+    # 直接用导出的 ONNX 模型重建无损原型库（prototypes_onnx_lossless.json），确保端侧零漂移
+    ort_tr_emb, _, ort_tr_meta = extract_embeddings_onnx(onnx_path, train_eval_loader)
+    ort_va_emb, ort_va_flags, ort_va_meta = extract_embeddings_onnx(onnx_path, val_loader)
+    ort_proto_bank = build_multi_prototypes(ort_tr_emb, ort_tr_meta, max_protos_per_class=4)
+    (out_dir / "prototypes_onnx_lossless.json").write_text(
+        json.dumps(ort_proto_bank, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    calibration_summary: dict | None = None
+    if args.calibrate_thresholds:
+        th_payload, calib_report, calib_md = calibrate_thresholds(
+            ort_va_emb,
+            ort_va_flags,
+            ort_va_meta,
+            ort_proto_bank,
+        )
+        (out_dir / "calibration_thresholds.json").write_text(
+            json.dumps(th_payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        (out_dir / "calibration_report.json").write_text(
+            json.dumps(calib_report, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        (out_dir / "calibration_report.md").write_text(calib_md, encoding="utf-8")
+        calibration_summary = {
+            "safety_constraints": calib_report["safety_constraints"],
+            "thresholds": th_payload["thresholds"],
+            "num_state_overrides": len(th_payload["state_thresholds"]),
+            "per_class_eval": {
+                k: calib_report["calibrated_per_class_eval"][k]
+                for k in (
+                    "safe_accept_recall",
+                    "safe_wrong_accept_rate",
+                    "safe_unknown_rate",
+                    "union_danger_recall",
+                    "union_danger_fn",
+                    "union_danger_fpr",
+                    "mall_credit_vs_danger_mall_confusion",
+                )
+            },
+        }
+
     final_summary = {
+        "model_version": args.model_version,
         "backbone": args.backbone,
         "params_m": round(n_params / 1e6, 2),
+        "center_poster_aug": args.center_poster_aug,
+        "center_poster_prob": args.center_poster_prob,
         "best_metrics": best_metrics,
         "onnx": onnx_report,
+        "calibration": calibration_summary,
         "history": history,
     }
     (out_dir / "summary.json").write_text(
         json.dumps(final_summary, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     print("\n=== Export & Verification Summary ===")
-    print(json.dumps({"best_metrics": best_metrics, "onnx": onnx_report}, ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            {
+                "best_metrics": best_metrics,
+                "onnx": onnx_report,
+                "calibration": calibration_summary,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
 
 
 if __name__ == "__main__":
