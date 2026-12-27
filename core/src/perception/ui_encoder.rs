@@ -1,11 +1,12 @@
-//! MowerUIEncoder v1.1 离线 ONNX 视觉感知模块（ADR-0005）。
+//! MowerUIEncoder v1.2 离线 ONNX 视觉感知模块（ADR-0005）。
 //!
 //! 为什么把预处理、ONNX 推理、原型余弦匹配与高危正交熔断全部放在 Rust：
 //! - 遵守帧铁律：直接消费 ImageReader 的 RGBA_8888 字节，不经过 Java Bitmap；
 //! - `ort` 使用 `load-dynamic`，Android 侧直接复用 `onnxruntime-android` AAR 内置的
 //!   16 KB 对齐 `libonnxruntime.so`，桌面端直接复用本机 `libonnxruntime.so`，零 C++ 交叉编译复杂度；
-//! - `prototypes.bin`（MWPR v1 裸 FP32 小端，~234 KB）冷启动线性读入，免去 MB 级 JSON 解析开销。
+//! - `prototypes.bin`（MWPR v1 裸 FP32 小端，~235 KB）冷启动线性读入，免去 MB 级 JSON 解析开销。
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -75,6 +76,20 @@ struct ModelMetaJson {
     thresholds: ThresholdsJson,
     files: FilesJson,
     states: Vec<String>,
+    /// 可选 Per-Class 阈值覆写表（v1.2+ 帕累托标定产物，兼容旧版无此字段）
+    #[serde(default)]
+    state_thresholds: HashMap<String, StateThresholdOverride>,
+}
+
+/// 单个状态的阈值覆写（与 `ml/training/ui_encoder/calibrate_thresholds.py` 逐分支对齐）。
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct StateThresholdOverride {
+    pub min_sim_accept: Option<f32>,
+    pub domain_shift_min_sim: Option<f32>,
+    pub domain_shift_min_margin: Option<f32>,
+    pub domain_shift_max_danger_prob: Option<f32>,
+    /// 邻近高危态的安全上限：即便常规相似度达标，只要 Head B 高危概率 >= 此值仍拒识为 UNKNOWN
+    pub max_danger_prob: Option<f32>,
 }
 
 fn default_domain_shift_min_sim() -> f32 {
@@ -124,6 +139,7 @@ pub struct PrototypeBank {
     pub domain_shift_min_sim: f32,
     pub domain_shift_min_margin: f32,
     pub domain_shift_max_danger_prob: f32,
+    pub state_thresholds: HashMap<String, StateThresholdOverride>,
 }
 
 impl PrototypeBank {
@@ -192,6 +208,7 @@ impl PrototypeBank {
             domain_shift_min_sim: meta.thresholds.domain_shift_min_sim,
             domain_shift_min_margin: meta.thresholds.domain_shift_min_margin,
             domain_shift_max_danger_prob: meta.thresholds.domain_shift_max_danger_prob,
+            state_thresholds: meta.state_thresholds,
         };
         // 若同目录存在 `overlay_prototypes.json`，自动叠加增量原型（零重训支持新活动/新主题，ADR-0006）
         if let Some(dir) = proto_path.parent() {
@@ -286,6 +303,58 @@ impl PrototypeBank {
             self.states[second_i].clone(),
             second_s,
         )
+    }
+
+    /// 结合全局阈值与 `state_thresholds` 覆写表，执行与 Python 标定器完全等价的双头门控判定。
+    pub fn decide_screen(
+        &self,
+        raw_state: &str,
+        similarity: f32,
+        second_similarity: f32,
+        is_danger_or_pay: f32,
+    ) -> (Option<String>, bool) {
+        let ov = self.state_thresholds.get(raw_state);
+        let min_sim = ov.and_then(|o| o.min_sim_accept).unwrap_or(self.min_sim_accept);
+        let ds_min_sim = ov
+            .and_then(|o| o.domain_shift_min_sim)
+            .unwrap_or(self.domain_shift_min_sim);
+        let ds_min_margin = ov
+            .and_then(|o| o.domain_shift_min_margin)
+            .unwrap_or(self.domain_shift_min_margin);
+        let ds_max_dng = ov
+            .and_then(|o| o.domain_shift_max_danger_prob.or(o.max_danger_prob))
+            .unwrap_or(self.domain_shift_max_danger_prob);
+
+        // 双头正交高危熔断（ADR-0005）：任一头报警即熔断；
+        // Head A 高危与域偏移放行共用同一匹配口径，防止 4:3/新主题高危页漏打 is_danger。
+        let margin = similarity - second_similarity;
+        let danger_by_a = raw_state.starts_with("danger_")
+            && (similarity >= min_sim
+                || (similarity >= ds_min_sim && margin >= ds_min_margin));
+        let danger_by_b = is_danger_or_pay >= self.danger_prob_veto;
+        let is_danger = danger_by_a || danger_by_b;
+
+        // 邻近高危的安全页（如 mall_credit / sanity_refill_potion）若配置了 max_danger_prob，
+        // 即使常规相似度达标，只要高危概率偏高仍拒识为 UNKNOWN（宁停不乱点）。
+        if !is_danger {
+            if let Some(strict_cap) = ov.and_then(|o| o.max_danger_prob) {
+                if is_danger_or_pay >= strict_cap {
+                    return (None, false);
+                }
+            }
+        }
+
+        let accepted = should_accept_prediction_with_thresholds(
+            similarity,
+            second_similarity,
+            min_sim,
+            ds_min_sim,
+            ds_min_margin,
+            ds_max_dng,
+            is_danger,
+            is_danger_or_pay,
+        );
+        (accepted.then(|| raw_state.to_string()), is_danger)
     }
 }
 
@@ -503,30 +572,9 @@ impl UiEncoder {
         let is_danger_or_pay = flg_slice[2];
         let has_back_bar = flg_slice[3];
 
-        // 双头正交高危熔断（ADR-0005）：任一头报警即熔断；
-        // Head A 高危与域偏移放行共用同一匹配口径，防止 4:3/新主题高危页漏打 is_danger。
-        let margin = similarity - second_similarity;
-        let danger_by_a = raw_state.starts_with("danger_")
-            && (similarity >= self.bank.min_sim_accept
-                || (similarity >= self.bank.domain_shift_min_sim
-                    && margin >= self.bank.domain_shift_min_margin));
-        let danger_by_b = is_danger_or_pay >= self.bank.danger_prob_veto;
-        let is_danger = danger_by_a || danger_by_b;
-
-        let screen = if should_accept_prediction_with_thresholds(
-            similarity,
-            second_similarity,
-            self.bank.min_sim_accept,
-            self.bank.domain_shift_min_sim,
-            self.bank.domain_shift_min_margin,
-            self.bank.domain_shift_max_danger_prob,
-            is_danger,
-            is_danger_or_pay,
-        ) {
-            Some(raw_state.clone())
-        } else {
-            None
-        };
+        let (screen, is_danger) =
+            self.bank
+                .decide_screen(&raw_state, similarity, second_similarity, is_danger_or_pay);
 
         let infer_ms = t0.elapsed().as_secs_f32() * 1000.0;
         Ok(UiPrediction {
@@ -617,12 +665,45 @@ mod tests {
         let (bank, onnx_name) =
             PrototypeBank::load(&dir.join("model_meta.json"), &dir.join("prototypes.bin"))
                 .expect("release prototypes.bin 应能正常加载");
-        assert_eq!(bank.model_version, "v1.1");
+        assert_eq!(bank.model_version, "v1.2");
         assert_eq!(bank.dim, 256);
         assert_eq!(bank.states.len(), 82);
-        assert_eq!(bank.proto_state_idx.len(), 233);
+        assert_eq!(bank.proto_state_idx.len(), 234);
+        assert_eq!(bank.state_thresholds.len(), 4);
         assert_eq!(onnx_name, "mower_ui_encoder_fp32.onnx");
         assert!(dir.join(onnx_name).exists());
+    }
+
+    #[test]
+    fn per_class_state_thresholds_enforce_home_and_danger_adjacent_guards() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../android/app/src/main/assets/models/ui_encoder");
+        let (bank, _) =
+            PrototypeBank::load(&dir.join("model_meta.json"), &dir.join("prototypes.bin"))
+                .expect("v1.2 prototypes 应能加载");
+
+        // home 放宽至 min_sim_accept=0.644：新主题/新助理 sim=0.68 应直接放行
+        let (scr, dng) = bank.decide_screen("home", 0.68, 0.45, 0.01);
+        assert_eq!(scr.as_deref(), Some("home"));
+        assert!(!dng);
+
+        // mall_credit 收紧至 min_sim_accept=0.82 且 max_danger_prob=0.15：
+        // 1) sim=0.80 虽高于全局 0.78，但低于覆写 0.82 且 margin 不足 -> 拒识
+        let (scr, dng) = bank.decide_screen("mall_credit", 0.80, 0.70, 0.02);
+        assert_eq!(scr, None);
+        assert!(!dng);
+        // 2) 即使 sim=0.90 达标，若 Head B 高危概率 >= 0.15 -> 仍拒识（严防高危采购页穿透）
+        let (scr, dng) = bank.decide_screen("mall_credit", 0.90, 0.30, 0.20);
+        assert_eq!(scr, None);
+        assert!(!dng);
+        // 3) 干净的信用商店高置信度帧 -> 正常放行
+        let (scr, dng) = bank.decide_screen("mall_credit", 0.88, 0.40, 0.03);
+        assert_eq!(scr.as_deref(), Some("mall_credit"));
+        assert!(!dng);
+        // 4) 真正的高危采购页依然触发双头熔断
+        let (scr, dng) = bank.decide_screen("danger_mall_packs", 0.93, 0.45, 0.99);
+        assert_eq!(scr.as_deref(), Some("danger_mall_packs"));
+        assert!(dng);
     }
 
     #[test]

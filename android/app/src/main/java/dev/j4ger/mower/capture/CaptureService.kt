@@ -661,6 +661,15 @@ class CaptureService : Service() {
                     }
                 }
             }
+            // 同步外部增量原型 overlay_prototypes.json（mowerctl.sh sync 仅推送该单文件，
+            // 需复制到内部私有目录与 APK 内置三件套同目录共存，Rust 侧才能零重训合并）。
+            val dstOverlay = java.io.File(dstDir, "overlay_prototypes.json")
+            val extOverlay = extDir?.resolve("overlay_prototypes.json")
+            if (extOverlay != null && extOverlay.isFile && extOverlay.length() > 0L) {
+                extOverlay.copyTo(dstOverlay, overwrite = true)
+            } else if (dstOverlay.isFile) {
+                dstOverlay.delete()
+            }
             dstDir
         }.onFailure {
             Log.e(TAG, "解压模型资源($subDir)失败: ${it.message}")
@@ -944,8 +953,10 @@ class CaptureService : Service() {
         attentionNotified = false
         val planJson = dev.j4ger.mower.core.PipelineDriver.buildPlanJson(RuntimeBus.state.value)
         if (v2.updatePlan(planJson)) {
+            val summary = v2.summary()
             RuntimeBus.update {
                 it.copy(
+                    assetSummary = summary,
                     stopReason = null,
                     stopHint = null,
                     border = BorderMode.MOWING,

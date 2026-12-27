@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "model_version": "v1.1",
+  "model_version": "v1.2",
   "backbone": "mobilenetv4_conv_small",
   "params_m": 3.11,
   "input": {
@@ -39,26 +39,26 @@
     }
   },
   "thresholds": {
-    "min_sim_accept": 0.74,
-    "danger_prob_veto": 0.5,
-    "domain_shift_min_sim": 0.63,
-    "domain_shift_min_margin": 0.18,
+    "min_sim_accept": 0.78,
+    "danger_prob_veto": 0.45,
+    "domain_shift_min_sim": 0.56,
+    "domain_shift_min_margin": 0.12,
     "domain_shift_max_danger_prob": 0.25,
-    "note": "Waydroid 四档宽高比实测基线阈值（core_sim_p05=0.7902, wrong_sim_p95=0.6998, wrong_max_margin=0.014）；支持外置热更新"
+    "note": "v1.2 自动帕累托标定（val+hard n=222, danger_FN=0, mall_confusion=0, safe_accept=95.24%, wrong_accept=0.0%, per_class_overrides=4）"
   },
   "files": {
     "onnx": {
       "filename": "mower_ui_encoder_fp32.onnx",
       "bytes": 7492097,
-      "sha256": "d8548a53350168947a3d8cb4f6a2602a891276936a1c58d689e422d073064ba5"
+      "sha256": "482e76b317b5e7f0b76b6c0e325cd482af44750fe1471842104b3be11a960b2f"
     },
     "prototypes": {
       "filename": "prototypes.bin",
       "format": "MWPR_v1_le_f32",
-      "bytes": 239544,
-      "sha256": "57330d35272958ea84fb81dbeb784c5d4d2d71a3f917e6c083c4b0de334e6276",
+      "bytes": 240572,
+      "sha256": "83723b6463fe4e1336946269c09c03e9a05316c251560697554fc27373134ee8",
       "num_states": 82,
-      "total_protos": 233
+      "total_protos": 234
     }
   },
   "states": [
@@ -157,5 +157,34 @@
     "danger_sanity_refill_originium",
     "danger_settings_account",
     "danger_settings_game"
-  ]
+  ],
+  "state_thresholds": {
+    "home": {
+      "min_sim_accept": 0.644,
+      "domain_shift_min_sim": 0.604,
+      "domain_shift_min_margin": 0.169,
+      "reason": "content_volatile_domain_shift"
+    },
+    "mall_credit": {
+      "min_sim_accept": 0.82,
+      "domain_shift_min_sim": 0.642,
+      "domain_shift_min_margin": 0.16,
+      "max_danger_prob": 0.15,
+      "reason": "danger_adjacent_strict_guard"
+    },
+    "mall_credit_buy_popup": {
+      "min_sim_accept": 0.82,
+      "domain_shift_min_sim": 0.642,
+      "domain_shift_min_margin": 0.16,
+      "max_danger_prob": 0.15,
+      "reason": "danger_adjacent_strict_guard"
+    },
+    "sanity_refill_potion": {
+      "min_sim_accept": 0.82,
+      "domain_shift_min_sim": 0.62,
+      "domain_shift_min_margin": 0.16,
+      "max_danger_prob": 0.15,
+      "reason": "danger_adjacent_strict_guard"
+    }
+  }
 }
