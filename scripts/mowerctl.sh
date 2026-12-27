@@ -95,6 +95,8 @@ case "$cmd" in
         --stage)      args+=(--es stage "${2:?缺少关卡号}"); shift 2 ;;
         --recruit)    args+=(--ez recruit true); shift ;;
         --no-recruit) args+=(--ez recruit false); shift ;;
+        --base)       args+=(--ez base true); shift ;;
+        --no-base)    args+=(--ez base false); shift ;;
         --checkin)    args+=(--ez checkin true); shift ;;
         --no-checkin) args+=(--ez checkin false); shift ;;
         --farm)       args+=(--ez farm true); shift ;;

@@ -123,6 +123,10 @@ pub struct TaskReport {
     pub summary: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// 单项日常任务的配置（带标签 JSON，便于前后端扩展与向后兼容）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -140,6 +144,18 @@ pub enum TaskConfig {
         enabled: bool,
         max_slots: u8,
         allow_refresh: bool,
+    },
+    /// 基建收菜、疲劳巡检换班与线索收发（Phase 3 协程任务）。
+    Base {
+        enabled: bool,
+        #[serde(default = "default_true")]
+        collect_notifications: bool,
+        #[serde(default = "default_true")]
+        shift_tired_operators: bool,
+        #[serde(default = "default_true")]
+        visit_clues: bool,
+        #[serde(default)]
+        use_drones: bool,
     },
     /// 刷理智作战（续刷上次作战或寻字选关；理智不足仅结束本任务）。
     FarmSanity {
@@ -159,6 +175,7 @@ impl TaskConfig {
             TaskConfig::CheckinMailMissions { enabled, .. }
             | TaskConfig::CreditMall { enabled, .. }
             | TaskConfig::Recruit { enabled, .. }
+            | TaskConfig::Base { enabled, .. }
             | TaskConfig::FarmSanity { enabled, .. } => enabled,
         }
     }

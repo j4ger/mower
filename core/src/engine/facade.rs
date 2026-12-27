@@ -19,6 +19,7 @@ use crate::engine::world::{AccountLedger, AttentionItem, UiFlags, WorldState};
 use crate::perception::motion::FrameDiff;
 use crate::perception::ocr::OcrEngine;
 use crate::perception::ocr_worker::OcrWorker;
+use crate::perception::probes::extract_local_probes;
 use crate::perception::smoother::TemporalSmoother;
 use crate::perception::ui_encoder::UiEncoder;
 use crate::tasks::build_tasks;
@@ -285,6 +286,8 @@ impl MowerEngine {
         inner.world.screen_epoch = smooth.screen_epoch;
         inner.world.screen_entered_ms = smooth.screen_entered_ms;
         inner.world.motion = motion;
+        inner.world.probes =
+            extract_local_probes(&frame, width, height, smooth.stable_screen.as_deref());
         inner.world.prune_stale_ocr();
 
         let mut drained_ocr = Vec::new();
@@ -356,6 +359,7 @@ impl MowerEngine {
             danger_now: world_snapshot.danger_now,
             flags: world_snapshot.flags,
             motion: world_snapshot.motion,
+            probes: world_snapshot.probes,
             drained_ocr,
             task_id: ptick.task_id.clone(),
             task_index: ptick.task_index,

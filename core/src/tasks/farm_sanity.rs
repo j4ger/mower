@@ -1,22 +1,26 @@
-//! 刷理智作战子状态机（`FarmSanityTask`）。
+//! 刷理智作战日常任务（`FarmSanityTask`，基于 `CoroTask` 零运行时协程）。
 //!
-//! 为什么重写为强类型 `DailyTask` 而不是继续堆叠扁平边表：
-//! - 支持「续刷上次作战」与「组合 `StageSelectTask` 寻字选关」双模式，复用同一套战斗/结算状态机；
-//! - 在 `stage_detail` 画面稳定后通过异步 `NeedOcr` 实时校准当前理智与本关真实消耗（`-6/-18/-21/-36`），
-//!   彻底告别硬编码 6 理智的误判；
-//! - 理智不足或出现 `sanity_refill_potion`（且 `!allow_refill`）时返回 `TaskOutcome::Done`，
-//!   让 `PipelineEngine` 继续执行后续不耗理智的日常任务（领任务/公招/信用商店），绝不阻塞整条日常计划；
-//! - 结算期间严守“绝不盲点非预期屏”铁律，遇到 `dialog_confirm` 等未知弹窗立即 `Failed` 停机。
+//! 为什么迁至 `CoroTask` 并直接 `.await?` 组合 `select_stage`：
+//! - 零 `CoroTask` 套娃：指定关卡时在同一个 `TaskCtx` 下直接 `select_stage(&ctx, code).await?`，
+//!   与外层 `checkpoint` + `DurableProgress` 共享重同步退栈与账本；
+//! - 在 `stage_detail` 稳定后按序异步 OCR 校准当前理智与真实消耗（`-6/-18/-21/-36`），
+//!   并借助 `world.probes.proxy_auto_checked` 强校验右下角「代理指挥」勾选框，未勾选时自动尝试勾选并复核，
+//!   2 次仍未生效立即 `BattleFailed` 停机，严守“宁停不手打”；
+//! - 理智不足或出现 `sanity_refill_potion`（且 `!allow_refill`）时干净返回 `TaskOutcome::Done`，
+//!   实现任务级理智隔离，绝不阻塞后续日常任务；
+//! - 结算期间严守“绝不盲点非预期屏”铁律，遇到 `dialog_confirm` 等未知弹窗立即 `UnknownScreen` 停机。
 
-use crate::engine::task::{DailyTask, Expect, OcrRequest, TaskOutcome, TaskStep};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
+use crate::engine::coro::{CoroResult, CoroTask, ResyncCause, StepErr, TaskCtx};
+use crate::engine::task::{DailyTask, Expect, LastStepFeedback, OcrRequest, TaskOutcome, TaskStep};
 use crate::engine::world::{AccountLedger, AttentionItem, AttentionLevel, WorldState};
-use crate::types::{
-    stage_detail_cost_roi, stage_detail_sanity_roi, FrameRateMode, Pos, StopReason, NAV_BASE_H,
-    NAV_BASE_W,
-};
 use crate::perception::ocr::{parse_sanity_text, parse_stage_cost_text};
-use crate::tasks::stage_select::StageSelectTask;
-use crate::Action;
+use crate::tasks::stage_select::{select_stage, StageSelectOutcome};
+use crate::types::{
+    stage_detail_cost_roi, stage_detail_sanity_roi, FrameRateMode, Pos, StopReason,
+};
 
 /// 续刷上次作战时的多跳导航目标屏集合。
 const RESUME_NAV_GOALS: &[&str] = &[
@@ -46,45 +50,91 @@ const DISMISS_TAP_INTERVAL_MS: u64 = 1_500;
 const DISMISS_TIMEOUT_MS: u64 = 90_000;
 /// 导航总超时（毫秒）。
 const NAV_TIMEOUT_MS: u64 = 30_000;
+/// 勾选「代理指挥」最多尝试次数（每次等待 `>= 500ms` 复核）。
+const MAX_PROXY_CHECK_TRIES: u32 = 2;
+/// 勾选「代理指挥」点击后的最小复核等待窗（毫秒）。
+const PROXY_CHECK_WAIT_MS: u64 = 500;
+/// 最大允许非预期漂移重同步次数。
+const MAX_DRIFT_RESYNCS: u32 = 5;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FarmPhase {
-    /// 导航/选关/详情校准/战前编队。
-    Prepare,
-    /// 战斗进行中（低频 `FrameRateMode::Idle` 省电守望）。
-    Battle,
-    /// 战斗胜利结算与掉落弹窗退出期。
-    Dismiss,
-}
+const PROXY_AUTO_CHECKBOX: Pos = Pos::Rel {
+    anchor: "rb",
+    dx: -220,
+    dy: -175,
+};
+const STAGE_DETAIL_START_BTN: Pos = Pos::Rel {
+    anchor: "rb",
+    dx: -194,
+    dy: -86,
+};
+const SQUAD_START_BTN: Pos = Pos::Rel {
+    anchor: "cc",
+    dx: 644,
+    dy: 203,
+};
+const TERMINAL_LAST_STAGE_BTN: Pos = Pos::Rel {
+    anchor: "cb",
+    dx: 656,
+    dy: -199,
+};
+const DISMISS_SAFE_TOP: Pos = Pos::Rel {
+    anchor: "ct",
+    dx: 0,
+    dy: 180,
+};
 
-/// 刷理智作战任务。
-pub struct FarmSanityTask {
+#[derive(Clone)]
+struct FarmConfig {
     target_stage: Option<String>,
     max_rounds: u32,
     default_cost_per_round: u32,
-    cost_per_round: u32,
     initial_sanity: Option<u32>,
     allow_refill: bool,
+}
 
-    phase: FarmPhase,
+#[derive(Clone)]
+struct FarmMetrics {
+    rounds_done: Arc<AtomicU32>,
+    cost_per_round: Arc<AtomicU32>,
+}
+
+/// 跨 `Resync` 持久保留的业务进度（与瞬时计时/等待态彻底隔离）。
+struct DurableProgress {
     rounds_done: u32,
     estimated_sanity: Option<u32>,
-    spent_this_battle: bool,
-
-    stage_selector: Option<StageSelectTask>,
+    cost_per_round: u32,
     stage_selected: bool,
+    spent_this_battle: bool,
+    /// 已进入战斗或结算期，尚未回到 `stage_detail`/`stage_map`/`home` 计入完成轮数。
+    active_battle: bool,
+}
 
-    sanity_checked_epoch: Option<u64>,
-    cost_checked_epoch: Option<u64>,
-    ocr_wait_since_ms: Option<u64>,
+impl DurableProgress {
+    fn new(cfg: &FarmConfig) -> Self {
+        Self {
+            rounds_done: 0,
+            estimated_sanity: cfg.initial_sanity,
+            cost_per_round: cfg.default_cost_per_round,
+            stage_selected: false,
+            spent_this_battle: false,
+            active_battle: false,
+        }
+    }
 
-    battle_since_ms: Option<u64>,
-    dismiss_since_ms: Option<u64>,
-    last_dismiss_tap_ms: Option<u64>,
+    fn epoch(&self) -> (u32, bool, bool) {
+        (self.rounds_done, self.stage_selected, self.active_battle)
+    }
+}
+
+/// 刷理智作战任务（内部由 `CoroTask` 零运行时协程驱动）。
+pub struct FarmSanityTask {
+    inner: CoroTask,
+    metrics: FarmMetrics,
+    default_cost_per_round: u32,
 }
 
 impl FarmSanityTask {
-    /// 构造刷理智任务。`target_stage` 为 `None` 时走「续刷上次作战」，为 `Some(code)` 时组合 `StageSelectTask`。
+    /// 构造刷理智任务。`target_stage` 为 `None` 时走「续刷上次作战」，为 `Some(code)` 时组合 `select_stage`。
     pub fn new(
         target_stage: Option<String>,
         max_rounds: u32,
@@ -95,218 +145,382 @@ impl FarmSanityTask {
         let normalized_stage = target_stage
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let stage_selector = normalized_stage.as_ref().map(StageSelectTask::new);
         let safe_cost = cost_per_round.max(1);
-        Self {
+        let cfg = FarmConfig {
             target_stage: normalized_stage,
             max_rounds,
             default_cost_per_round: safe_cost,
-            cost_per_round: safe_cost,
             initial_sanity,
             allow_refill,
-            phase: FarmPhase::Prepare,
-            rounds_done: 0,
-            estimated_sanity: initial_sanity,
-            spent_this_battle: false,
-            stage_selector,
-            stage_selected: false,
-            sanity_checked_epoch: None,
-            cost_checked_epoch: None,
-            ocr_wait_since_ms: None,
-            battle_since_ms: None,
-            dismiss_since_ms: None,
-            last_dismiss_tap_ms: None,
+        };
+        let metrics = FarmMetrics {
+            rounds_done: Arc::new(AtomicU32::new(0)),
+            cost_per_round: Arc::new(AtomicU32::new(safe_cost)),
+        };
+        let metrics_for_coro = metrics.clone();
+        let inner = CoroTask::new("farm_sanity", "刷理智作战", "战", move |ctx, _now_ms| {
+            let cfg = cfg.clone();
+            let metrics = metrics_for_coro.clone();
+            async move { run_farm_sanity(ctx, cfg, metrics).await }
+        });
+        Self {
+            inner,
+            metrics,
+            default_cost_per_round: safe_cost,
         }
     }
 
     /// 已完成的完整作战轮数。
     pub fn rounds_done(&self) -> u32 {
-        self.rounds_done
+        self.metrics.rounds_done.load(Ordering::Relaxed)
     }
 
     /// 当前采用的本关单轮理智消耗。
     pub fn current_cost_per_round(&self) -> u32 {
-        self.cost_per_round
+        self.metrics.cost_per_round.load(Ordering::Relaxed)
     }
+}
 
-    fn safe_frame(world: &WorldState) -> (u32, u32) {
-        if world.frame_w == 0 || world.frame_h == 0 {
-            (NAV_BASE_W, NAV_BASE_H)
-        } else {
-            (world.frame_w, world.frame_h)
+async fn run_farm_sanity(ctx: TaskCtx, cfg: FarmConfig, metrics: FarmMetrics) -> TaskOutcome {
+    metrics.rounds_done.store(0, Ordering::Relaxed);
+    metrics
+        .cost_per_round
+        .store(cfg.default_cost_per_round, Ordering::Relaxed);
+
+    let mut durable = DurableProgress::new(&cfg);
+    let mut drift_budget = MAX_DRIFT_RESYNCS;
+
+    loop {
+        let prev_epoch = durable.epoch();
+        match run_from_checkpoint(&ctx, &cfg, &mut durable, &metrics).await {
+            Ok(outcome) => return outcome,
+            Err(StepErr::Resync(ResyncCause::External)) => {
+                // 外部切后台/亮屏恢复：保留已刷轮数与理智估算，不扣漂移预算
+                ctx.set_frame_rate(FrameRateMode::Low);
+            }
+            Err(StepErr::Resync(ResyncCause::Drift)) => {
+                ctx.set_frame_rate(FrameRateMode::Low);
+                if durable.epoch() != prev_epoch {
+                    drift_budget = MAX_DRIFT_RESYNCS;
+                } else if drift_budget == 0 {
+                    return TaskOutcome::Failed {
+                        stop: StopReason::StepStuck,
+                        detail: "刷理智作战连续非预期跳屏重同步超过上限".into(),
+                    };
+                } else {
+                    drift_budget -= 1;
+                }
+            }
+            Err(StepErr::Fatal { stop, detail }) => {
+                ctx.set_frame_rate(FrameRateMode::Low);
+                return TaskOutcome::Failed { stop, detail };
+            }
         }
     }
+}
 
-    fn effective_sanity(&self, ledger: &AccountLedger) -> Option<u32> {
-        ledger.sanity.map(|(cur, _)| cur).or(self.estimated_sanity)
-    }
+async fn run_from_checkpoint(
+    ctx: &TaskCtx,
+    cfg: &FarmConfig,
+    durable: &mut DurableProgress,
+    metrics: &FarmMetrics,
+) -> CoroResult<TaskOutcome> {
+    loop {
+        ctx.set_frame_rate(FrameRateMode::Low);
+        update_phase(ctx, cfg, durable);
 
-    fn effective_cost(&self, ledger: &AccountLedger) -> u32 {
-        ledger.stage_cost.unwrap_or(self.cost_per_round).max(1)
-    }
-
-    fn sanity_exhausted_done() -> TaskStep {
-        TaskStep::Finish(TaskOutcome::Done {
-            summary: "理智不足，已收工".into(),
-        })
-    }
-
-    fn handle_battle_failure(
-        &self,
-        screen: &str,
-        world: &WorldState,
-        ledger: &mut AccountLedger,
-    ) -> TaskStep {
-        let detail = format!("检测到 {screen}，代理指挥失误或作战失败，已立即停机保护");
-        ledger.push_attention(AttentionItem {
-            task_id: self.id().to_string(),
-            level: AttentionLevel::Warning,
-            title: "代理指挥失误或作战失败".into(),
-            detail: detail.clone(),
-            created_at_ms: world.now_ms,
-        });
-        TaskStep::Finish(TaskOutcome::Failed {
-            stop: StopReason::BattleFailed,
-            detail,
-        })
-    }
-
-    fn enter_battle(&mut self, now_ms: u64, ledger: &mut AccountLedger) {
-        self.phase = FarmPhase::Battle;
-        self.battle_since_ms.get_or_insert(now_ms);
-        self.dismiss_since_ms = None;
-        self.last_dismiss_tap_ms = None;
-        if !self.spent_this_battle {
-            let cost = self.effective_cost(ledger);
-            if let Some(est) = self.estimated_sanity.as_mut() {
-                *est = est.saturating_sub(cost);
-            }
-            if let Some((cur, _)) = ledger.sanity.as_mut() {
-                *cur = cur.saturating_sub(cost);
-            }
-            self.spent_this_battle = true;
-        }
-    }
-
-    fn finish_one_round(&mut self, return_screen: &str) -> Option<TaskStep> {
-        self.rounds_done += 1;
-        self.phase = FarmPhase::Prepare;
-        self.spent_this_battle = false;
-        self.battle_since_ms = None;
-        self.dismiss_since_ms = None;
-        self.last_dismiss_tap_ms = None;
-        self.ocr_wait_since_ms = None;
-
-        // 指定关卡模式下，若结算后退到了地图或主页，需要重新经由 `StageSelectTask` 打开目标关；
-        // 若直接回到 `stage_detail`，仍停留在同一目标关，可直接进入下一轮校准。
-        if self.stage_selector.is_some() && return_screen != "stage_detail" {
-            self.stage_selected = false;
-            if let Some(selector) = self.stage_selector.as_mut() {
-                selector.reset(0);
+        // 同步配置初始理智到空账本，但不覆盖上游更精确的 OCR 读数
+        if ctx.with_ledger(|l| l.sanity.is_none()) {
+            if let Some(init) = cfg.initial_sanity {
+                durable.estimated_sanity.get_or_insert(init);
             }
         }
 
-        if self.rounds_done >= self.max_rounds {
-            return Some(TaskStep::Finish(TaskOutcome::Done {
-                summary: format!("已完成 {} 轮作战", self.rounds_done),
-            }));
+        if let Some(done) = check_global_guards(ctx, cfg)? {
+            return Ok(done);
         }
-        None
-    }
 
-    fn handle_stage_detail(&mut self, world: &WorldState, ledger: &mut AccountLedger) -> TaskStep {
-        if self.rounds_done >= self.max_rounds {
-            return TaskStep::Finish(TaskOutcome::Done {
-                summary: format!("已完成 {} 轮作战", self.rounds_done),
+        if durable.rounds_done >= cfg.max_rounds {
+            return Ok(TaskOutcome::Done {
+                summary: format!("已完成 {} 轮作战", durable.rounds_done),
             });
         }
 
-        // 详情抽屉滑入动画期间不发起 OCR 与点击，确保读数完整且不点偏。
-        if !world.motion.is_settled {
-            return TaskStep::Wait {
-                reason: "等待关卡详情抽屉稳定".into(),
-                rate: FrameRateMode::Low,
-            };
+        // 若已在战斗/结算/战前编队，直接顺势接管，避免无意义退出重进
+        match ctx.screen().as_deref() {
+            Some("battle_running") => {
+                if let Some(done) = run_battle_and_dismiss(ctx, cfg, durable, metrics).await? {
+                    return Ok(done);
+                }
+                continue;
+            }
+            Some("battle_result_win") => {
+                if let Some(done) = run_dismiss_loop(ctx, cfg, durable, metrics).await? {
+                    return Ok(done);
+                }
+                continue;
+            }
+            Some("reward_popup") if durable.active_battle => {
+                if let Some(done) = run_dismiss_loop(ctx, cfg, durable, metrics).await? {
+                    return Ok(done);
+                }
+                continue;
+            }
+            Some("stage_detail" | "stage_map" | "home") if durable.active_battle => {
+                let screen = ctx.screen().unwrap_or_else(|| "stage_detail".into());
+                finish_one_round(cfg, durable, metrics, &screen);
+                continue;
+            }
+            Some("squad_prebattle") => {
+                if let Some(done) = run_squad_prebattle(ctx, cfg, durable).await? {
+                    return Ok(done);
+                }
+                continue;
+            }
+            _ => {}
         }
 
-        let (fw, fh) = Self::safe_frame(world);
-
-        // 1. 每个 `screen_epoch` 校准一次当前理智
-        if self.sanity_checked_epoch != Some(world.screen_epoch) {
-            if let Some(line) = world.ocr_line(OCR_KEY_STAGE_SANITY) {
-                self.sanity_checked_epoch = Some(world.screen_epoch);
-                self.ocr_wait_since_ms = None;
-                if line.score >= SANITY_OCR_MIN_SCORE {
-                    if let Some((cur, max)) = parse_sanity_text(&line.text) {
-                        ledger.sanity = Some((cur, max));
-                        self.estimated_sanity = Some(cur);
+        // 指定关卡模式：同一 TaskCtx 内直接组合 `select_stage`（零 CoroTask 套娃）
+        if let Some(code) = cfg.target_stage.as_deref() {
+            if !durable.stage_selected {
+                ctx.set_phase(format!("寻字选关 {code}"));
+                match select_stage(ctx, code).await? {
+                    StageSelectOutcome::Selected => {
+                        durable.stage_selected = true;
+                    }
+                    StageSelectOutcome::NotFound { reason } => {
+                        return Ok(TaskOutcome::Skipped { reason });
                     }
                 }
-            } else {
-                let since = *self.ocr_wait_since_ms.get_or_insert(world.now_ms);
-                if world.now_ms.saturating_sub(since) < OCR_WAIT_TIMEOUT_MS {
-                    return TaskStep::NeedOcr(OcrRequest::rec_roi(
-                        OCR_KEY_STAGE_SANITY,
-                        stage_detail_sanity_roi(fw, fh),
-                    ));
-                }
-                // 超时降级：不再阻塞，沿用已有账本或估算值
-                self.sanity_checked_epoch = Some(world.screen_epoch);
-                self.ocr_wait_since_ms = None;
+                continue;
             }
         }
 
-        // 2. 每个 `screen_epoch` 校准一次本关真实消耗（覆盖默认的 6 理智）
-        if self.cost_checked_epoch != Some(world.screen_epoch) {
-            if let Some(line) = world.ocr_line(OCR_KEY_STAGE_COST) {
-                self.cost_checked_epoch = Some(world.screen_epoch);
-                self.ocr_wait_since_ms = None;
-                if line.score >= COST_OCR_MIN_SCORE {
-                    if let Some(cost) = parse_stage_cost_text(&line.text) {
-                        ledger.stage_cost = Some(cost);
-                        self.cost_per_round = cost;
-                    }
+        match ctx.screen().as_deref() {
+            Some("stage_detail") => {
+                if let Some(done) = run_stage_detail(ctx, cfg, durable, metrics).await? {
+                    return Ok(done);
                 }
-            } else {
-                let since = *self.ocr_wait_since_ms.get_or_insert(world.now_ms);
-                if world.now_ms.saturating_sub(since) < OCR_WAIT_TIMEOUT_MS {
-                    return TaskStep::NeedOcr(OcrRequest::rec_roi(
-                        OCR_KEY_STAGE_COST,
-                        stage_detail_cost_roi(fw, fh),
-                    ));
+            }
+            Some("terminal") if cfg.target_stage.is_none() => {
+                ctx.set_phase("前往上一次作战");
+                ctx.tap(
+                    TERMINAL_LAST_STAGE_BTN,
+                    Expect::ScreenIn(&["stage_detail"]),
+                    4_000,
+                    "点击终端「前往上一次作战」",
+                )
+                .await?;
+            }
+            _ => {
+                if cfg.target_stage.is_some() {
+                    // 离开目标关详情后重走寻字选关，避免在未知屏停滞
+                    durable.stage_selected = false;
+                } else {
+                    ctx.goto(RESUME_NAV_GOALS, NAV_TIMEOUT_MS).await?;
                 }
-                self.cost_checked_epoch = Some(world.screen_epoch);
-                self.ocr_wait_since_ms = None;
             }
         }
+    }
+}
 
-        // 3. 预算闸：理智不足且不允许碎石/吃药时干净收工，绝不阻断后续日常任务
-        let cost = self.effective_cost(ledger);
-        if !self.allow_refill && self.effective_sanity(ledger).is_some_and(|cur| cur < cost) {
-            return Self::sanity_exhausted_done();
+/// 最高优先级业务拦截：代理失误/战斗失败立即致命停机；理智药弹窗在未开代充时干净收工。
+fn check_global_guards(ctx: &TaskCtx, cfg: &FarmConfig) -> CoroResult<Option<TaskOutcome>> {
+    match ctx.screen().as_deref() {
+        Some(screen @ ("battle_proxy_mistake_dialog" | "battle_result_fail")) => {
+            let detail = format!("检测到 {screen}，代理指挥失误或作战失败，已立即停机保护");
+            ctx.push_attention(AttentionItem {
+                task_id: "farm_sanity".into(),
+                level: AttentionLevel::Warning,
+                title: "代理指挥失误或作战失败".into(),
+                detail: detail.clone(),
+                created_at_ms: ctx.now_ms(),
+            });
+            Err(StepErr::Fatal {
+                stop: StopReason::BattleFailed,
+                detail,
+            })
         }
+        Some("sanity_refill_potion") if !cfg.allow_refill => Ok(Some(sanity_exhausted_done())),
+        _ => Ok(None),
+    }
+}
 
-        // 4. 点击右下角蓝色「开始行动」进入编队确认页
-        let (x, y) = Pos::Rel {
-            anchor: "rb",
-            dx: -194,
-            dy: -86,
-        }
-        .resolve(fw, fh);
-        TaskStep::Act {
-            action: Action::Tap { x, y },
-            expect: Expect::ScreenIn(&["squad_prebattle", "sanity_refill_potion"]),
-            timeout_ms: 4_000,
-            label: format!("点击关卡开始行动（消耗 {cost} 理智）"),
+async fn run_stage_detail(
+    ctx: &TaskCtx,
+    cfg: &FarmConfig,
+    durable: &mut DurableProgress,
+    metrics: &FarmMetrics,
+) -> CoroResult<Option<TaskOutcome>> {
+    // 详情抽屉滑入动画期间不发起 OCR 与点击，确保读数完整且不点偏。
+    let _ = ctx.wait_settled(Some("stage_detail"), 2_000).await?;
+
+    let (fw, fh) = ctx.frame_size();
+
+    // 1. 异步 OCR 校准当前理智（允许直接复用当帧同 epoch 已就绪读数）
+    let sanity_line = match ctx.with_world(|w| w.ocr_line(OCR_KEY_STAGE_SANITY).cloned()) {
+        Some(line) => Some(line),
+        None => ctx
+            .ocr(
+                OcrRequest::rec_roi(OCR_KEY_STAGE_SANITY, stage_detail_sanity_roi(fw, fh)),
+                OCR_WAIT_TIMEOUT_MS,
+            )
+            .await?
+            .and_then(|s| s.as_line().cloned()),
+    };
+    if let Some(line) = sanity_line {
+        if line.score >= SANITY_OCR_MIN_SCORE {
+            if let Some((cur, max)) = parse_sanity_text(&line.text) {
+                ctx.with_ledger_mut(|l| {
+                    l.sanity = Some((cur, max));
+                });
+                durable.estimated_sanity = Some(cur);
+            }
         }
     }
 
-    fn handle_battle(&mut self, world: &WorldState, ledger: &mut AccountLedger) -> TaskStep {
-        match world.stable_screen.as_deref() {
+    // 2. 异步 OCR 校准本关真实理智消耗（覆盖默认值）
+    let cost_line = match ctx.with_world(|w| w.ocr_line(OCR_KEY_STAGE_COST).cloned()) {
+        Some(line) => Some(line),
+        None => ctx
+            .ocr(
+                OcrRequest::rec_roi(OCR_KEY_STAGE_COST, stage_detail_cost_roi(fw, fh)),
+                OCR_WAIT_TIMEOUT_MS,
+            )
+            .await?
+            .and_then(|s| s.as_line().cloned()),
+    };
+    if let Some(line) = cost_line {
+        if line.score >= COST_OCR_MIN_SCORE {
+            if let Some(cost) = parse_stage_cost_text(&line.text) {
+                ctx.with_ledger_mut(|l| {
+                    l.stage_cost = Some(cost);
+                });
+                durable.cost_per_round = cost;
+                metrics.cost_per_round.store(cost, Ordering::Relaxed);
+            }
+        }
+    }
+
+    // 3. 预算闸：理智不足且不允许代充时干净收工，绝不阻断后续日常任务
+    let cost = effective_cost(ctx, durable);
+    if !cfg.allow_refill && effective_sanity(ctx, durable).is_some_and(|cur| cur < cost) {
+        return Ok(Some(sanity_exhausted_done()));
+    }
+
+    // 4. 代理指挥勾选框强校验：明确探测到未勾选时自动尝试勾选并复核，失败即停机拒手打
+    match ctx.with_world(|w| w.probes.proxy_auto_checked) {
+        Some(true) => {
+            ctx.with_ledger_mut(|l| {
+                l.proxy_auto_enabled = Some(true);
+            });
+        }
+        Some(false) => {
+            ctx.set_phase("勾选代理指挥");
+            let checked = ctx
+                .tap_inplace_verified(
+                    PROXY_AUTO_CHECKBOX,
+                    "stage_detail",
+                    PROXY_CHECK_WAIT_MS,
+                    |w| w.probes.proxy_auto_checked == Some(true),
+                    MAX_PROXY_CHECK_TRIES,
+                    "点击勾选右下角「代理指挥」",
+                )
+                .await?;
+            if checked {
+                ctx.with_ledger_mut(|l| {
+                    l.proxy_auto_enabled = Some(true);
+                });
+            } else if ctx.with_world(|w| w.probes.proxy_auto_checked) == Some(false) {
+                ctx.with_ledger_mut(|l| {
+                    l.proxy_auto_enabled = Some(false);
+                });
+                let detail = format!(
+                    "尝试勾选「代理指挥」{MAX_PROXY_CHECK_TRIES} 次后仍未生效，已停机防止无代理手打"
+                );
+                ctx.push_attention(AttentionItem {
+                    task_id: "farm_sanity".into(),
+                    level: AttentionLevel::Warning,
+                    title: "代理指挥未开启".into(),
+                    detail: detail.clone(),
+                    created_at_ms: ctx.now_ms(),
+                });
+                return Err(StepErr::Fatal {
+                    stop: StopReason::BattleFailed,
+                    detail,
+                });
+            }
+        }
+        None => {
+            // 未启用或当前帧无局部探针（含向后兼容单测）：保持放行
+        }
+    }
+
+    // 5. 点击右下角蓝色「开始行动」进入编队确认页
+    update_phase(ctx, cfg, durable);
+    ctx.tap(
+        STAGE_DETAIL_START_BTN,
+        Expect::ScreenIn(&["squad_prebattle", "sanity_refill_potion"]),
+        4_000,
+        format!("点击关卡开始行动（消耗 {cost} 理智）"),
+    )
+    .await?;
+
+    Ok(None)
+}
+
+async fn run_squad_prebattle(
+    ctx: &TaskCtx,
+    cfg: &FarmConfig,
+    durable: &DurableProgress,
+) -> CoroResult<Option<TaskOutcome>> {
+    let cost = effective_cost(ctx, durable);
+    if !cfg.allow_refill && effective_sanity(ctx, durable).is_some_and(|cur| cur < cost) {
+        return Ok(Some(sanity_exhausted_done()));
+    }
+    ctx.tap(
+        SQUAD_START_BTN,
+        Expect::ScreenIn(&["battle_running"]),
+        5_000,
+        "点击编队界面开始行动",
+    )
+    .await?;
+    Ok(None)
+}
+
+async fn run_battle_and_dismiss(
+    ctx: &TaskCtx,
+    cfg: &FarmConfig,
+    durable: &mut DurableProgress,
+    metrics: &FarmMetrics,
+) -> CoroResult<Option<TaskOutcome>> {
+    durable.active_battle = true;
+    if !durable.spent_this_battle {
+        let cost = effective_cost(ctx, durable);
+        if let Some(est) = durable.estimated_sanity.as_mut() {
+            *est = est.saturating_sub(cost);
+        }
+        ctx.with_ledger_mut(|l| {
+            if let Some((cur, _)) = l.sanity.as_mut() {
+                *cur = cur.saturating_sub(cost);
+            }
+        });
+        durable.spent_this_battle = true;
+    }
+
+    let battle_since_ms = ctx.now_ms();
+    ctx.set_frame_rate(FrameRateMode::Idle);
+
+    loop {
+        if let Some(done) = check_global_guards(ctx, cfg)? {
+            ctx.set_frame_rate(FrameRateMode::Low);
+            return Ok(Some(done));
+        }
+
+        match ctx.screen().as_deref() {
             Some("battle_running") => {
-                let since = *self.battle_since_ms.get_or_insert(world.now_ms);
-                if world.now_ms.saturating_sub(since) > BATTLE_TIMEOUT_MS {
-                    return TaskStep::Finish(TaskOutcome::Failed {
+                if ctx.now_ms().saturating_sub(battle_since_ms) > BATTLE_TIMEOUT_MS {
+                    return Err(StepErr::Fatal {
                         stop: StopReason::BattleTimeout,
                         detail: format!(
                             "作战持续超过 {} 秒仍未结算，已安全停机",
@@ -314,277 +528,211 @@ impl FarmSanityTask {
                         ),
                     });
                 }
-                TaskStep::Wait {
-                    reason: "作战进行中".into(),
-                    rate: FrameRateMode::Idle,
-                }
+                ctx.set_frame_rate(FrameRateMode::Idle);
+                ctx.wait_once("作战进行中", FrameRateMode::Idle).await?;
             }
             Some("battle_result_win" | "reward_popup") => {
-                self.phase = FarmPhase::Dismiss;
-                self.dismiss_since_ms = Some(world.now_ms);
-                self.handle_dismiss(world, ledger)
+                ctx.set_frame_rate(FrameRateMode::Low);
+                return run_dismiss_loop(ctx, cfg, durable, metrics).await;
             }
             Some("stage_detail" | "stage_map" | "home") => {
-                let screen = world.stable_screen.as_deref().unwrap_or("stage_detail");
-                if let Some(done) = self.finish_one_round(screen) {
-                    return done;
-                }
-                self.handle_prepare(world, ledger)
+                let screen = ctx.screen().unwrap_or_else(|| "stage_detail".into());
+                ctx.set_frame_rate(FrameRateMode::Low);
+                finish_one_round(cfg, durable, metrics, &screen);
+                return Ok(None);
             }
             None => {
                 // 战斗切结算期间常出现短暂黑屏/过渡，沿用战斗超时守望而不盲点。
-                let since = *self.battle_since_ms.get_or_insert(world.now_ms);
-                if world.now_ms.saturating_sub(since) > BATTLE_TIMEOUT_MS {
-                    return TaskStep::Finish(TaskOutcome::Failed {
+                if ctx.now_ms().saturating_sub(battle_since_ms) > BATTLE_TIMEOUT_MS {
+                    return Err(StepErr::Fatal {
                         stop: StopReason::BattleTimeout,
                         detail: "作战过渡画面持续超时，已安全停机".into(),
                     });
                 }
-                TaskStep::Wait {
-                    reason: "等待作战画面恢复".into(),
-                    rate: FrameRateMode::Idle,
-                }
-            }
-            Some(unexpected) => TaskStep::Finish(TaskOutcome::Failed {
-                stop: StopReason::UnknownScreen,
-                detail: format!("作战期出现非预期界面({unexpected})，禁止盲点"),
-            }),
-        }
-    }
-
-    fn handle_dismiss(&mut self, world: &WorldState, ledger: &mut AccountLedger) -> TaskStep {
-        let dismiss_since = *self.dismiss_since_ms.get_or_insert(world.now_ms);
-        match world.stable_screen.as_deref() {
-            Some("battle_result_win" | "reward_popup") => {
-                if world.now_ms.saturating_sub(dismiss_since) > DISMISS_TIMEOUT_MS {
-                    return TaskStep::Finish(TaskOutcome::Failed {
-                        stop: StopReason::DismissTimeout,
-                        detail: "结算页超时未能退出，已安全停机".into(),
-                    });
-                }
-                if let Some(last_tap) = self.last_dismiss_tap_ms {
-                    if world.now_ms.saturating_sub(last_tap) < DISMISS_TAP_INTERVAL_MS {
-                        return TaskStep::Wait {
-                            reason: "结算点击节流等待中".into(),
-                            rate: FrameRateMode::Low,
-                        };
-                    }
-                }
-                let (fw, fh) = Self::safe_frame(world);
-                let (x, y) = Pos::Rel {
-                    anchor: "ct",
-                    dx: 0,
-                    dy: 180,
-                }
-                .resolve(fw, fh);
-                self.last_dismiss_tap_ms = Some(world.now_ms);
-                TaskStep::Act {
-                    action: Action::Tap { x, y },
-                    expect: Expect::ElapsedMs(DISMISS_TAP_INTERVAL_MS),
-                    timeout_ms: 2_500,
-                    label: "点击顶部安全区关闭结算/掉落弹窗".into(),
-                }
-            }
-            Some("stage_detail" | "stage_map" | "home") => {
-                let screen = world.stable_screen.as_deref().unwrap_or("stage_detail");
-                if let Some(done) = self.finish_one_round(screen) {
-                    return done;
-                }
-                self.handle_prepare(world, ledger)
-            }
-            None => {
-                // 多页掉落之间偶发短暂无识别帧：绝不盲点，仅观察等待至超时停机。
-                if world.now_ms.saturating_sub(dismiss_since) > DISMISS_TIMEOUT_MS {
-                    return TaskStep::Finish(TaskOutcome::Failed {
-                        stop: StopReason::DismissTimeout,
-                        detail: "结算过渡未知屏超时，已安全停机".into(),
-                    });
-                }
-                TaskStep::Wait {
-                    reason: "结算过渡观察中".into(),
-                    rate: FrameRateMode::Low,
-                }
+                ctx.set_frame_rate(FrameRateMode::Idle);
+                ctx.wait_once("等待作战画面恢复", FrameRateMode::Idle)
+                    .await?;
             }
             Some(unexpected) => {
-                // 严守安全红线：结算期若跳出 `dialog_confirm` 等非预期已知屏，禁止继续点结算位。
-                TaskStep::Finish(TaskOutcome::Failed {
+                return Err(StepErr::Fatal {
                     stop: StopReason::UnknownScreen,
-                    detail: format!("结算期出现非预期界面({unexpected})，禁止盲点"),
-                })
+                    detail: format!("作战期出现非预期界面({unexpected})，禁止盲点"),
+                });
             }
-        }
-    }
-
-    fn handle_prepare(&mut self, world: &WorldState, ledger: &mut AccountLedger) -> TaskStep {
-        if self.rounds_done >= self.max_rounds {
-            return TaskStep::Finish(TaskOutcome::Done {
-                summary: format!("已完成 {} 轮作战", self.rounds_done),
-            });
-        }
-
-        // 若已在战前编队、战斗或结算屏，直接顺势接管，避免无意义退出重进。
-        match world.stable_screen.as_deref() {
-            Some("battle_running") => {
-                self.enter_battle(world.now_ms, ledger);
-                return self.handle_battle(world, ledger);
-            }
-            Some("battle_result_win") => {
-                self.phase = FarmPhase::Dismiss;
-                self.dismiss_since_ms = Some(world.now_ms);
-                return self.handle_dismiss(world, ledger);
-            }
-            Some("squad_prebattle") => {
-                let cost = self.effective_cost(ledger);
-                if !self.allow_refill && self.effective_sanity(ledger).is_some_and(|cur| cur < cost)
-                {
-                    return Self::sanity_exhausted_done();
-                }
-                let (fw, fh) = Self::safe_frame(world);
-                let (x, y) = Pos::Rel {
-                    anchor: "cc",
-                    dx: 644,
-                    dy: 203,
-                }
-                .resolve(fw, fh);
-                return TaskStep::Act {
-                    action: Action::Tap { x, y },
-                    expect: Expect::ScreenIn(&["battle_running"]),
-                    timeout_ms: 5_000,
-                    label: "点击编队界面开始行动".into(),
-                };
-            }
-            _ => {}
-        }
-
-        // 指定关卡模式：先委托内部 `StageSelectTask` 打开目标关 `stage_detail`。
-        if !self.stage_selected {
-            if let Some(selector) = self.stage_selector.as_mut() {
-                match selector.tick(world, ledger) {
-                    TaskStep::Finish(TaskOutcome::Done { .. }) => {
-                        self.stage_selected = true;
-                        // 选关完成当天即处于 `stage_detail`，直接进入详情校准。
-                    }
-                    other => return other,
-                }
-            }
-        }
-
-        match world.stable_screen.as_deref() {
-            Some("stage_detail") => self.handle_stage_detail(world, ledger),
-            Some("terminal") if self.stage_selector.is_none() => {
-                let (fw, fh) = Self::safe_frame(world);
-                let (x, y) = Pos::Rel {
-                    anchor: "cb",
-                    dx: 656,
-                    dy: -199,
-                }
-                .resolve(fw, fh);
-                TaskStep::Act {
-                    action: Action::Tap { x, y },
-                    expect: Expect::ScreenIn(&["stage_detail"]),
-                    timeout_ms: 4_000,
-                    label: "点击终端「前往上一次作战」".into(),
-                }
-            }
-            _ => TaskStep::NavigateTo {
-                goals: RESUME_NAV_GOALS,
-                timeout_ms: NAV_TIMEOUT_MS,
-            },
         }
     }
 }
 
+async fn run_dismiss_loop(
+    ctx: &TaskCtx,
+    cfg: &FarmConfig,
+    durable: &mut DurableProgress,
+    metrics: &FarmMetrics,
+) -> CoroResult<Option<TaskOutcome>> {
+    ctx.set_frame_rate(FrameRateMode::Low);
+    durable.active_battle = true;
+    let dismiss_since_ms = ctx.now_ms();
+    let mut last_tap_ms: Option<u64> = None;
+
+    loop {
+        if let Some(done) = check_global_guards(ctx, cfg)? {
+            return Ok(Some(done));
+        }
+
+        match ctx.screen().as_deref() {
+            Some("battle_result_win" | "reward_popup") => {
+                if ctx.now_ms().saturating_sub(dismiss_since_ms) > DISMISS_TIMEOUT_MS {
+                    return Err(StepErr::Fatal {
+                        stop: StopReason::DismissTimeout,
+                        detail: "结算页超时未能退出，已安全停机".into(),
+                    });
+                }
+                if let Some(last) = last_tap_ms {
+                    if ctx.now_ms().saturating_sub(last) < DISMISS_TAP_INTERVAL_MS {
+                        ctx.wait_once("结算点击节流等待中", FrameRateMode::Low)
+                            .await?;
+                        continue;
+                    }
+                }
+                last_tap_ms = Some(ctx.now_ms());
+                ctx.tap(
+                    DISMISS_SAFE_TOP,
+                    Expect::ElapsedMs(DISMISS_TAP_INTERVAL_MS),
+                    2_500,
+                    "点击顶部安全区关闭结算/掉落弹窗",
+                )
+                .await?;
+            }
+            Some("stage_detail" | "stage_map" | "home") => {
+                let screen = ctx.screen().unwrap_or_else(|| "stage_detail".into());
+                finish_one_round(cfg, durable, metrics, &screen);
+                return Ok(None);
+            }
+            None => {
+                // 多页掉落之间偶发短暂无识别帧：绝不盲点，仅观察等待至超时停机。
+                if ctx.now_ms().saturating_sub(dismiss_since_ms) > DISMISS_TIMEOUT_MS {
+                    return Err(StepErr::Fatal {
+                        stop: StopReason::DismissTimeout,
+                        detail: "结算过渡未知屏超时，已安全停机".into(),
+                    });
+                }
+                ctx.wait_once("结算过渡观察中", FrameRateMode::Low).await?;
+            }
+            Some(unexpected) => {
+                // 严守安全红线：结算期若跳出 `dialog_confirm` 等非预期已知屏，禁止继续点结算位。
+                return Err(StepErr::Fatal {
+                    stop: StopReason::UnknownScreen,
+                    detail: format!("结算期出现非预期界面({unexpected})，禁止盲点"),
+                });
+            }
+        }
+    }
+}
+
+fn finish_one_round(
+    cfg: &FarmConfig,
+    durable: &mut DurableProgress,
+    metrics: &FarmMetrics,
+    return_screen: &str,
+) {
+    durable.rounds_done += 1;
+    durable.spent_this_battle = false;
+    durable.active_battle = false;
+    metrics
+        .rounds_done
+        .store(durable.rounds_done, Ordering::Relaxed);
+
+    // 指定关卡模式下，若结算后退到了地图或主页，需要重新经由 `select_stage` 打开目标关；
+    // 若直接回到 `stage_detail`，仍停留在同一目标关，可直接进入下一轮校准。
+    if cfg.target_stage.is_some() && return_screen != "stage_detail" {
+        durable.stage_selected = false;
+    }
+}
+
+fn effective_sanity(ctx: &TaskCtx, durable: &DurableProgress) -> Option<u32> {
+    ctx.with_ledger(|l| l.sanity.map(|(cur, _)| cur))
+        .or(durable.estimated_sanity)
+}
+
+fn effective_cost(ctx: &TaskCtx, durable: &DurableProgress) -> u32 {
+    ctx.with_ledger(|l| l.stage_cost)
+        .unwrap_or(durable.cost_per_round)
+        .max(1)
+}
+
+fn sanity_exhausted_done() -> TaskOutcome {
+    TaskOutcome::Done {
+        summary: "理智不足，已收工".into(),
+    }
+}
+
+fn update_phase(ctx: &TaskCtx, cfg: &FarmConfig, durable: &DurableProgress) {
+    let stage_tag = cfg.target_stage.as_deref().unwrap_or("上次作战");
+    ctx.set_phase(format!(
+        "{stage_tag} {}/{} 轮 (-{}理智)",
+        durable.rounds_done, cfg.max_rounds, durable.cost_per_round
+    ));
+}
+
 impl DailyTask for FarmSanityTask {
     fn id(&self) -> &'static str {
-        "farm_sanity"
+        self.inner.id()
     }
 
     fn label(&self) -> &'static str {
-        "刷理智作战"
+        self.inner.label()
+    }
+
+    fn status_glyph(&self) -> &'static str {
+        self.inner.status_glyph()
+    }
+
+    fn allowed_modals(&self) -> &'static [&'static str] {
+        self.inner.allowed_modals()
     }
 
     fn reset(&mut self, now_ms: u64) {
-        self.cost_per_round = self.default_cost_per_round;
-        self.phase = FarmPhase::Prepare;
-        self.rounds_done = 0;
-        self.estimated_sanity = self.initial_sanity;
-        self.spent_this_battle = false;
-        self.stage_selected = false;
-        self.sanity_checked_epoch = None;
-        self.cost_checked_epoch = None;
-        self.ocr_wait_since_ms = None;
-        self.battle_since_ms = None;
-        self.dismiss_since_ms = None;
-        self.last_dismiss_tap_ms = None;
-        if let Some(selector) = self.stage_selector.as_mut() {
-            selector.reset(now_ms);
-        }
+        self.metrics.rounds_done.store(0, Ordering::Relaxed);
+        self.metrics
+            .cost_per_round
+            .store(self.default_cost_per_round, Ordering::Relaxed);
+        self.inner.reset(now_ms);
     }
 
     fn on_resync(&mut self, now_ms: u64) {
-        // 遵守“恢复一律重同步”铁律：平移全部超时基线并清零瞬时 OCR/节流计时，保留已刷轮数。
-        if self.battle_since_ms.is_some() {
-            self.battle_since_ms = Some(now_ms);
-        }
-        if self.dismiss_since_ms.is_some() {
-            self.dismiss_since_ms = Some(now_ms);
-        }
-        self.last_dismiss_tap_ms = None;
-        self.ocr_wait_since_ms = None;
-        self.sanity_checked_epoch = None;
-        self.cost_checked_epoch = None;
-        if let Some(selector) = self.stage_selector.as_mut() {
-            selector.on_resync(now_ms);
-        }
+        self.inner.on_resync(now_ms);
+    }
+
+    fn on_drift_resync(&mut self, now_ms: u64) {
+        self.inner.on_drift_resync(now_ms);
+    }
+
+    fn on_step_feedback(&mut self, feedback: LastStepFeedback) {
+        self.inner.on_step_feedback(feedback);
     }
 
     fn tick(&mut self, world: &WorldState, ledger: &mut AccountLedger) -> TaskStep {
-        // 同步配置初始理智到空账本，但不覆盖上游更精确的 OCR 读数
-        if ledger.sanity.is_none() {
-            if let Some(init) = self.initial_sanity {
-                self.estimated_sanity.get_or_insert(init);
-            }
-        }
-
-        // 最高优先级业务拦截：代理失误/战斗失败立即停机；理智药弹窗在未开代充时干净收工。
-        if let Some(screen) = world.stable_screen.as_deref() {
-            if matches!(screen, "battle_proxy_mistake_dialog" | "battle_result_fail") {
-                return self.handle_battle_failure(screen, world, ledger);
-            }
-            if screen == "sanity_refill_potion" && !self.allow_refill {
-                return Self::sanity_exhausted_done();
-            }
-        }
-
-        match self.phase {
-            FarmPhase::Prepare => self.handle_prepare(world, ledger),
-            FarmPhase::Battle => self.handle_battle(world, ledger),
-            FarmPhase::Dismiss => self.handle_dismiss(world, ledger),
-        }
+        self.inner.tick(world, ledger)
     }
 
     fn progress_summary(&self) -> String {
-        let stage_tag = self.target_stage.as_deref().unwrap_or("上次作战");
-        format!(
-            "{stage_tag} {}/{} 轮 (-{}理智)",
-            self.rounds_done, self.max_rounds, self.cost_per_round
-        )
+        self.inner.progress_summary()
     }
 
     fn frame_rate_hint(&self) -> FrameRateMode {
-        match self.phase {
-            FarmPhase::Battle => FrameRateMode::Idle,
-            FarmPhase::Prepare | FarmPhase::Dismiss => FrameRateMode::Low,
-        }
+        self.inner.frame_rate_hint()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::perception::motion::MotionState;
     use crate::engine::world::{OcrResultKind, OcrSnapshot};
-    use crate::perception::ocr::OcrLine;
+    use crate::perception::motion::MotionState;
+    use crate::perception::ocr::{OcrBox, OcrLine};
+    use crate::tasks::stage_select::STAGE_MAP_OCR_KEY;
+    use crate::types::{NAV_BASE_H, NAV_BASE_W};
+    use crate::Action;
 
     fn world_at(now_ms: u64, screen: &str, epoch: u64) -> WorldState {
         WorldState {
@@ -819,6 +967,130 @@ mod tests {
                 stop: StopReason::UnknownScreen,
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn proxy_auto_unchecked_auto_enables_and_records_ledger() {
+        let mut task = FarmSanityTask::new(None, 1, 6, Some(100), false);
+        let mut ledger = AccountLedger::default();
+        task.reset(0);
+
+        let mut detail = world_at(1_000, "stage_detail", 1);
+        detail.probes.proxy_auto_checked = Some(false);
+        insert_line(&mut detail, 1, OCR_KEY_STAGE_SANITY, "100/135");
+        insert_line(&mut detail, 2, OCR_KEY_STAGE_COST, "-6");
+
+        let (expected_px, expected_py) = PROXY_AUTO_CHECKBOX.resolve(NAV_BASE_W, NAV_BASE_H);
+        // 1) 探测到代理未勾选 → 先点击代理勾选框，等待 >= 500ms 复核
+        match task.tick(&detail, &mut ledger) {
+            TaskStep::Act {
+                action: Action::Tap { x, y },
+                expect: Expect::ElapsedMs(wait_ms),
+                label,
+                ..
+            } => {
+                assert!((x - expected_px).abs() < 1e-6);
+                assert!((y - expected_py).abs() < 1e-6);
+                assert!(wait_ms >= 500);
+                assert!(label.contains("代理指挥"));
+            }
+            other => panic!("应先点击勾选代理指挥，实得 {other:?}"),
+        }
+
+        // 2) 复核帧显示代理已勾选 → 同步写入账本并点击开始行动
+        detail.now_ms = 1_600;
+        detail.probes.proxy_auto_checked = Some(true);
+        match task.tick(&detail, &mut ledger) {
+            TaskStep::Act {
+                action: Action::Tap { .. },
+                label,
+                ..
+            } => {
+                assert!(label.contains("开始行动"));
+            }
+            other => panic!("代理勾选生效后应放行点击开始行动，实得 {other:?}"),
+        }
+        assert_eq!(ledger.proxy_auto_enabled, Some(true));
+        assert!(ledger.attentions.is_empty());
+    }
+
+    #[test]
+    fn proxy_auto_fails_safe_after_two_unsuccessful_toggle_attempts() {
+        let mut task = FarmSanityTask::new(None, 1, 6, Some(100), false);
+        let mut ledger = AccountLedger::default();
+        task.reset(0);
+
+        let mut detail = world_at(1_000, "stage_detail", 1);
+        detail.probes.proxy_auto_checked = Some(false);
+        insert_line(&mut detail, 1, OCR_KEY_STAGE_SANITY, "100/135");
+        insert_line(&mut detail, 2, OCR_KEY_STAGE_COST, "-6");
+
+        // 第 1 次尝试勾选
+        assert!(matches!(
+            task.tick(&detail, &mut ledger),
+            TaskStep::Act { ref label, .. } if label.contains("代理指挥")
+        ));
+        // 第 2 次尝试勾选（仍为 Some(false)）
+        detail.now_ms = 1_600;
+        assert!(matches!(
+            task.tick(&detail, &mut ledger),
+            TaskStep::Act { ref label, .. } if label.contains("代理指挥")
+        ));
+        // 2 次复核仍为 Some(false) → 写 Warning 并 BattleFailed 停机，绝不盲目开打
+        detail.now_ms = 2_200;
+        match task.tick(&detail, &mut ledger) {
+            TaskStep::Finish(TaskOutcome::Failed { stop, .. }) => {
+                assert_eq!(stop, StopReason::BattleFailed);
+            }
+            other => panic!("代理 2 次未能勾选必须 BattleFailed 停机，实得 {other:?}"),
+        }
+        assert_eq!(ledger.proxy_auto_enabled, Some(false));
+        assert_eq!(ledger.attentions.len(), 1);
+        assert_eq!(ledger.attentions[0].level, AttentionLevel::Warning);
+    }
+
+    #[test]
+    fn target_stage_composes_select_stage_in_single_coro_ctx() {
+        let mut task = FarmSanityTask::new(Some("1-7".into()), 1, 6, Some(100), false);
+        let mut ledger = AccountLedger::default();
+        task.reset(0);
+
+        // 1) 在 stage_map 经由可组合 select_stage 寻字命中 1-7
+        let mut map = world_at(1_000, "stage_map", 1);
+        assert!(matches!(
+            task.tick(&map, &mut ledger),
+            TaskStep::NeedOcr(ref req) if req.key == STAGE_MAP_OCR_KEY
+        ));
+        map.insert_ocr(OcrSnapshot {
+            request_id: 1,
+            screen_epoch: 1,
+            key: STAGE_MAP_OCR_KEY.into(),
+            result: OcrResultKind::Boxes(vec![OcrBox {
+                text: "1-7".into(),
+                score: 0.99,
+                x0: 0.50,
+                y0: 0.28,
+                x1: 0.58,
+                y1: 0.34,
+                cx: 0.54,
+                cy: 0.31,
+            }]),
+            collected_at_ms: 1_200,
+        });
+        assert!(matches!(
+            task.tick(&map, &mut ledger),
+            TaskStep::Act {
+                action: Action::Tap { x, y },
+                ..
+            } if (x - 0.54).abs() < 1e-6 && (y - 0.31).abs() < 1e-6
+        ));
+
+        // 2) 进入 stage_detail 后直接切入理智 OCR 校准
+        let detail = world_at(2_000, "stage_detail", 2);
+        assert!(matches!(
+            task.tick(&detail, &mut ledger),
+            TaskStep::NeedOcr(ref req) if req.key == OCR_KEY_STAGE_SANITY
         ));
     }
 }

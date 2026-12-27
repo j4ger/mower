@@ -184,6 +184,17 @@ class PipelineDriver(
                         .put("allow_refresh", true),
                 )
             }
+            if (s.enableBase) {
+                tasks.put(
+                    JSONObject()
+                        .put("type", "base")
+                        .put("enabled", true)
+                        .put("collect_notifications", true)
+                        .put("shift_tired_operators", true)
+                        .put("visit_clues", true)
+                        .put("use_drones", false),
+                )
+            }
             if (s.enableFarmSanity) {
                 val farmObj = JSONObject()
                     .put("type", "farm_sanity")

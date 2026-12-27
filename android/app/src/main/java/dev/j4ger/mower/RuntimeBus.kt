@@ -48,6 +48,8 @@ data class RuntimeState(
     val enableCheckinMissions: Boolean = true,
     /** v2 日常计划开关：公开招募（高资/资深自动保留不消耗并记入待关注）。 */
     val enableRecruit: Boolean = true,
+    /** Phase 3 日常计划开关：基建收菜与换班（待办抽屉一键收取 + 疲劳巡检 + 线索）。 */
+    val enableBase: Boolean = false,
     /** v2 日常计划开关：刷理智（理智不足干净收工并继续后续任务）。 */
     val enableFarmSanity: Boolean = true,
     /** v2 指定刷取关卡号（留空 = 续刷上次作战；如 "1-7" / "CE-6" 走寻字选关）。 */

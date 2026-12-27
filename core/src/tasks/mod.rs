@@ -6,12 +6,14 @@
 //! - `build_tasks(&DailyPlan)` 严格按 `plan.tasks` 声明顺序过滤并构造已启用的 `DailyTask`，
 //!   让用户通过 JSON 计划自由调整日常顺序与开关，无需改动 Rust 核心编排逻辑。
 
+pub mod base;
 pub mod checkin_mail_missions;
 pub mod credit_mall;
 pub mod farm_sanity;
 pub mod recruit;
 pub mod stage_select;
 
+pub use base::{BaseTask, BaseTaskConfig};
 pub use checkin_mail_missions::CheckinMailMissionsTask;
 pub use credit_mall::CreditMallTask;
 pub use farm_sanity::FarmSanityTask;
@@ -41,6 +43,19 @@ pub fn build_tasks(plan: &DailyPlan) -> Vec<Box<dyn DailyTask>> {
                 allow_refresh,
                 ..
             } => Box::new(RecruitTask::new(*max_slots, *allow_refresh)),
+            TaskConfig::Base {
+                collect_notifications,
+                shift_tired_operators,
+                visit_clues,
+                use_drones,
+                ..
+            } => Box::new(BaseTask::new(BaseTaskConfig {
+                collect_notifications: *collect_notifications,
+                shift_tired_operators: *shift_tired_operators,
+                visit_clues: *visit_clues,
+                use_drones: *use_drones,
+                ..BaseTaskConfig::default()
+            })),
             TaskConfig::FarmSanity {
                 target_stage,
                 max_rounds,

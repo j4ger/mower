@@ -108,7 +108,7 @@ impl ScreenGraph {
             NavEdge {
                 from: "home",
                 to: "missions",
-                kind: NavEdgeKind::Tap(rel("rb", -570, -140)),
+                kind: NavEdgeKind::Tap(rel("rb", -760, -165)),
                 require_back_bar: false,
                 settle_ms: 2_200,
                 label: "主页→任务",
@@ -282,6 +282,14 @@ impl ScreenGraph {
                 settle_ms: 3_000,
                 label: "终端→前往上一次作战",
             },
+            NavEdge {
+                from: "stage_detail",
+                to: "stage_map",
+                kind: NavEdgeKind::Back,
+                require_back_bar: false,
+                settle_ms: 1_500,
+                label: "关卡详情→关卡地图",
+            },
         ]);
 
         // 4. 所有带返回栏的子页安全退回父页或主页（require_back_bar = true）
@@ -313,7 +321,6 @@ impl ScreenGraph {
                 "章节封面→主题曲",
             ),
             ("stage_map", "terminal", 2_000, "关卡地图→终端"),
-            ("stage_detail", "stage_map", 1_500, "关卡详情→关卡地图"),
             (
                 "squad_prebattle",
                 "stage_detail",
@@ -669,10 +676,16 @@ mod tests {
         let no_back_bar = flags_with_back_bar(0.10);
         let frame = (NAV_BASE_W, NAV_BASE_H);
 
-        // stage_detail 唯一出口是 require_back_bar=true 的 Back 边，无返回栏时必须拒绝
+        // stage_map 唯一出口是 require_back_bar=true 的 Back 边，无返回栏时必须拒绝
         assert!(graph
-            .next_hop("stage_detail", &["recruit"], &no_back_bar, frame)
+            .next_hop("stage_map", &["recruit"], &no_back_bar, frame)
             .is_none());
+
+        // stage_detail 是侧边抽屉页（实机 has_back_bar 常为 ~0.13），可不依赖返回栏直接退回 stage_map
+        let close_drawer = graph
+            .next_hop("stage_detail", &["stage_map"], &no_back_bar, frame)
+            .expect("关卡详情抽屉退回地图不应被低 has_back_bar 阻塞");
+        assert_eq!(close_drawer.to, "stage_map");
 
         // home → terminal 是 Tap 边（require_back_bar=false），无返回栏仍可正常规划
         let hop = graph

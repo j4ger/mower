@@ -14,7 +14,7 @@ use crate::engine::nav::ScreenGraph;
 use crate::engine::pipeline::PipelineEngine;
 use crate::engine::safety::{ActionGuard, SafetyPreGate};
 use crate::engine::task::DailyPlan;
-use crate::engine::world::{AccountLedger, OcrSnapshot, UiFlags, WorldState};
+use crate::engine::world::{AccountLedger, LocalProbes, OcrSnapshot, UiFlags, WorldState};
 use crate::perception::motion::MotionState;
 use crate::tasks::build_tasks;
 use crate::types::StopReason;
@@ -52,6 +52,8 @@ pub enum LogEntry {
         danger_now: bool,
         flags: UiFlags,
         motion: MotionState,
+        #[serde(default)]
+        probes: LocalProbes,
         drained_ocr: Vec<OcrSnapshot>,
         task_id: String,
         task_index: usize,
@@ -228,6 +230,7 @@ pub fn replay_event_log_jsonl(jsonl: &str) -> Result<ReplayReport, String> {
                 danger_now,
                 flags,
                 motion,
+                probes,
                 drained_ocr,
                 action: recorded_action,
                 stop: recorded_stop,
@@ -244,6 +247,7 @@ pub fn replay_event_log_jsonl(jsonl: &str) -> Result<ReplayReport, String> {
                 world.danger_now = danger_now;
                 world.flags = flags;
                 world.motion = motion;
+                world.probes = probes;
                 world.prune_stale_ocr();
                 for snap in drained_ocr {
                     world.insert_ocr(snap);
@@ -363,6 +367,7 @@ mod tests {
                 danger_now: false,
                 flags: world.flags,
                 motion: world.motion,
+                probes: world.probes,
                 drained_ocr: Vec::new(),
                 task_id: tick.task_id,
                 task_index: tick.task_index,
@@ -393,6 +398,7 @@ mod tests {
             danger_now: false,
             flags: world.flags,
             motion: world.motion,
+            probes: world.probes,
             drained_ocr: Vec::new(),
             task_id: held.task_id,
             task_index: held.task_index,
@@ -432,6 +438,7 @@ mod tests {
                 danger_now: false,
                 flags: world.flags,
                 motion: world.motion,
+                probes: world.probes,
                 drained_ocr: Vec::new(),
                 task_id: tick.task_id,
                 task_index: tick.task_index,

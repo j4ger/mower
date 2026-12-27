@@ -60,12 +60,14 @@ class ControlReceiver : BroadcastReceiver() {
             "plan" -> {
                 val hasCheckin = intent.hasExtra("checkin")
                 val hasRecruit = intent.hasExtra("recruit")
+                val hasBase = intent.hasExtra("base")
                 val hasFarm = intent.hasExtra("farm")
                 val stage = intent.getStringExtra("stage")
                 RuntimeBus.update { cur ->
                     cur.copy(
                         enableCheckinMissions = if (hasCheckin) intent.getBooleanExtra("checkin", cur.enableCheckinMissions) else cur.enableCheckinMissions,
                         enableRecruit = if (hasRecruit) intent.getBooleanExtra("recruit", cur.enableRecruit) else cur.enableRecruit,
+                        enableBase = if (hasBase) intent.getBooleanExtra("base", cur.enableBase) else cur.enableBase,
                         enableFarmSanity = if (hasFarm) intent.getBooleanExtra("farm", cur.enableFarmSanity) else cur.enableFarmSanity,
                         targetStage = stage ?: cur.targetStage,
                     )

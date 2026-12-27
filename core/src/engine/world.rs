@@ -131,6 +131,19 @@ impl OcrSnapshot {
     }
 }
 
+/// 轻量化局部小控件探针快照（从当帧 RGBA 直接提取的纯值观测，绝不向 `WorldState` 泄漏像素）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LocalProbes {
+    /// `stage_detail` 右下角「代理指挥」勾选框状态：`Some(true)` 已勾选、`Some(false)` 未勾选、`None` 当前屏不适用或未解锁。
+    pub proxy_auto_checked: Option<bool>,
+    /// `base_overview` 右上角铃铛是否处于待办高亮态（蓝底通知）。
+    pub base_bell_active: Option<bool>,
+    /// `base_overview` 左上角「进驻总览」是否存在橙色疲劳提示角标。
+    pub base_assign_alert: Option<bool>,
+    /// `base_assign_overview` / `base_room_assign` 中扫描到的低心情（红/橙色心情条）干员计数。
+    pub low_mood_count: u8,
+}
+
 /// 供强类型 `DailyTask` 消费的纯值世界状态快照。
 #[derive(Clone, Debug, Default)]
 pub struct WorldState {
@@ -156,6 +169,8 @@ pub struct WorldState {
     pub flags: UiFlags,
     /// 帧间运动与静止落定状态。
     pub motion: MotionState,
+    /// 当前帧局部小控件视觉探针（代理勾选框 / 基建铃铛 / 疲劳红点 / 心情条）。
+    pub probes: LocalProbes,
     /// 当前 `screen_epoch` 内已回填的 OCR 快照（按逻辑 `key` 索引，使用有序表保证遍历确定性）。
     pub ocr: BTreeMap<String, OcrSnapshot>,
 }

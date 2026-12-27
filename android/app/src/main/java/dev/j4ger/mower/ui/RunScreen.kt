@@ -399,6 +399,7 @@ private fun ConfigCard(state: RuntimeState) {
     val planParts = buildList {
         if (state.enableCheckinMissions) add("签到/任务")
         if (state.enableRecruit) add("公招")
+        if (state.enableBase) add("基建")
         if (state.enableFarmSanity) {
             val st = state.targetStage.trim()
             add(if (st.isNotEmpty()) "刷$st(${state.maxRounds}轮)" else "刷理智(${state.maxRounds}轮)")
@@ -424,6 +425,12 @@ private fun ConfigCard(state: RuntimeState) {
             checked = state.enableRecruit,
             enabled = !running,
         ) { RuntimeBus.update { s -> s.copy(enableRecruit = it) } }
+        PlanToggleRow(
+            label = "基建收菜与换班",
+            hint = "待办抽屉一键收菜、疲劳巡检换班与会客室线索",
+            checked = state.enableBase,
+            enabled = !running,
+        ) { RuntimeBus.update { s -> s.copy(enableBase = it) } }
         PlanToggleRow(
             label = "刷理智",
             hint = "自动校准理智消耗；不足干净收工，不中断领任务",

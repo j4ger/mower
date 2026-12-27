@@ -6,5 +6,6 @@ pub mod facade;
 pub mod nav;
 pub mod pipeline;
 pub mod safety;
+pub mod strategy;
 pub mod task;
 pub mod world;
