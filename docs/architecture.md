@@ -32,7 +32,7 @@ android/ (RuntimeBus UI 投影 + Accessibility 手势注入/即时取消 + 待�
 ## 2. 感知架构
 
 ### 视觉状态编码器（`MowerUIEncoder v1.1`）
-- **结构**：MobileNetV3-Small 主干 + 128 维 L2 归一化原型匹配头（Head A，82 屏 / 233 原型）+ 4 维正交结构/安全头（Head B：`is_modal_overlay`、`is_loading_trans`、`is_danger_or_pay`、`has_back_bar`）。
+- **结构**：`MobileNetV4-Conv-Small` 主干 + 256 维 L2 归一化原型匹配头（Head A，82 屏 / 233 原型）+ 4 维正交结构/安全头（Head B：`is_modal_overlay`、`is_loading_trans`、`is_danger_or_pay`、`has_back_bar`）。
 - **推理口径**：输入 `384×224` Letterbox（保持比例黑边填充），全离线 ONNX Runtime（动态加载 `libonnxruntime.so`，16 KB 页对齐），实机 ~12–16 ms/帧。
 - **域偏移高间隔放行门控**：除常规相似度门槛（`sim >= 0.74`）外，当画面存在轻度主题/长宽比域偏移但次优间隔极清晰（`sim >= 0.63 && margin >= 0.18 && danger < 0.25`）时安全放行；模糊屏一律弃权为 `UNKNOWN`。
 - **零重训扩展**：加载内置 `prototypes.bin` 后自动叠加同目录可选 `overlay_prototypes.json`，新活动/新主页主题无需立即重训模型。
@@ -43,11 +43,62 @@ android/ (RuntimeBus UI 投影 + Accessibility 手势注入/即时取消 + 待�
 
 ---
 
-## 3. 安全体系与关键技术取舍
+## 3. 决策执行引擎架构（Phase 3 已拍板演进方案）
+
+> 当前主线任务（签到/邮件/任务、信用商店、公开招募、刷理智/选关）已通过强类型 `DailyTask` 手写状态机跑通；面向即将落地的基建换班、长链路活动刷图与复杂多步骤交互，经 8 种决策范式在混沌模拟器上的同场擂台对比后，已拍板 **「零运行时无栈协程 + 纯数据外置配置 + 轻量化环形事件回放」** 三合一架构。
+
+### 3.1 四层外置防御 + 协程内核（零 `tokio` / 零 `unsafe`）
+
+```text
+WorldState(now_ms, frame_w/h, stable_screen, screen_epoch, flags, motion, ocr)
+   │
+   ▼  L0: SafetyPreGate（不可绕过，绝不 poll 协程）
+      ├── 1 帧高危红线 (danger_now / danger_* / is_danger_or_pay >= 0.5) → FailSafe + cancel_pending
+      ├── 目标游戏切后台 (!target_in_foreground) → Hold + cancel_pending
+      └── 过渡加载超时 (> 45s) → LoadingTimeout + cancel_pending
+   │
+   ▼  L1: GlobalInterrupts（仅拦截系统/登录级白名单弹窗，必须经 L3 ActionGuard 消毒与节流熔断）
+      ├── 系统级白名单弹窗（对齐 model_meta.json 82 屏，分屏关闭）：
+      │     · Action::Back → announcement / daily_checkin_calendar / event_checkin / tutorial_popup / nav_menu
+      │     · Tap(ct, 0, 120) → daily_checkin_reward
+      │     · 两次动作间隔 >= 1200ms；连续 >= 6 次或超 20s 触发 DismissTimeout 熔断
+      ├── 单帧未知模态框守卫：flags.modal_overlay >= 0.5 且 raw_screen 不在 L1 白名单也不在任务允许集合 → 本帧 Hold 拒透传点击
+      ├── 业务自有模态/回执（reward_popup / sanity_refill_potion / battle_proxy_mistake_dialog / mall_credit_buy_popup / dialog_confirm）→ 透传给 L2
+      └── 弹窗关闭后若页面漂移至非预期屏（如被踢回 home）→ 注入 ResyncCause::Drift 信号
+   │
+   ▼  L2: CoroTask / FrameExecutor（纯 std::future + 零 unsafe Waker + Send）
+      ├── 每帧最多 poll 一次，每个 .await 精确让出一个 TaskStep（Act/NavigateTo/NeedOcr/Wait）
+      ├── 通过 RAII LedgerLoanGuard 借还唯一真相源 AccountLedger（删除冗余 WorldState.ledger）
+      ├── 通过 LastStepFeedback 接收 ActionGuard 拦截分类（Cooldown vs HardForbidden）与 PendingAct 唤醒原因
+      ├── 外部 resync() 注入 ResyncCause::External（不扣漂移预算，等平滑出首个稳定屏再对账）；
+      │   意外跳屏注入 ResyncCause::Drift，沿 `?` 自动退栈至最近 checkpoint（带局部有界预算）
+      └── 不可恢复错误或超预算 → 返回 Err(StepErr::Fatal(StopReason, detail)) 显式收口
+   │
+   ▼  L3: ActionGuard（出口统一消毒 + 结构化拦截分类）
+      ├── 拒 NaN/越界、边缘夹紧 [0.01, 0.99]、主页禁区硬拦截（BlockKind::HardForbidden）
+      └── Back 1.8s 全局冷却与受限屏禁发（BlockKind::Cooldown { remain_ms }）
+```
+
+### 3.2 渐进式兼容与零 ABI 破坏
+
+- **`CoroTask` 适配器实现现有 `DailyTask: Send` trait**：每个任务仍作为 `PipelineEngine` 中的独立条目调度，`MowerEngine` 与 Kotlin `PipelineDriver` 之间的 UniFFI `EngineTick` 契约保持不变（`task_index`/`task_total`/`reports`/`status_glyph`/`notify_changed` 全量复用）。
+- **可重入工厂闭包与无套娃组合**：`CoroTask` 保存 `Fn(TaskCtx, u64) -> Pin<Box<dyn Future<Output = TaskOutcome> + Send>> + Send` 工厂闭包以完整支持 `DailyTask::reset()`；可复用子流程（如选关 `select_stage`）直接写成普通 `async fn(&TaskCtx, ...)` 通过 `.await?` 组合，**禁止 `CoroTask` 套娃**。
+- **跨 FFI `Send` 与防死锁约束**：`TaskCtx` 内部使用 `Arc<Mutex<CoroBridge>>` 与 `Pin<Box<dyn Future<Output = TaskOutcome> + Send>>`，满足 `DailyTask: Send` 与 `MowerEngine` 内部 `Mutex<EngineInner>` 要求；锁仅在读取/写入瞬时短临界区持有，**严禁跨 `.await` 或在 `Future::poll` 期间持有锁**；使用 6 行纯安全 `Wake` + `OnceLock<Waker>`（或在 `core/Cargo.toml` 显式锁定 `rust-version = "1.85"` 使用 `Waker::noop()`）。
+
+### 3.3 三合一扩展能力
+
+1. **执行层（Rust 零运行时无栈协程）**：复杂业务循环、多槽位巡检、滚动列表换班均用自然顺序的 `async fn` + `for`/`if` 编写，局部循环变量由 Rust 编译器自动编译为无堆分配状态机枚举，避免手写数十个 `Phase` 变体与样板匹配。
+2. **策略与数据外置层（纯数据 JSON + 加载期安全门禁）**：将高频变动但逻辑稳定的配置外置为纯数据 JSON（如基建排班策略、活动关卡入口与材料刷取优先级、`overlay_prototypes.json` 增量原型），所有外置 JSON 强制带 `schema_version` 与 `validate()` 静态门禁（禁 `danger_*`、校验 `[0,1]` 坐标与 ROI、夹紧循环预算），非法直接拒载回退默认。
+3. **可观测与确定性回放层（结构化环形 `EventLog`）**：引擎常驻 **`SessionHeader`（`DailyPlan` + `initial_ledger` + `started_at_ms`）+ 固定容量环形 `VecDeque<LogEntry>` + 任务切换 `TaskCheckpoint`**（记录完整 `drained_ocr: Vec<OcrSnapshot>`、`frame_w/h`、`flags`、`motion`、`SetForeground`、`Resync`、`phase_trace`、`action`，**不存像素**，常驻内存数十 KB）。经 `MowerEngine::export_event_log_jsonl()` 在 `FAIL_SAFE` 时由 Kotlin 一并落盘为 `fail_<stamp>_events.jsonl`，可在开发机纯 Rust 测试中 100% 离线复现真机故障帧序列。
+
+---
+
+## 4. 安全体系与关键技术取舍
 
 | 议题 | 当前选型 | 为什么不选其他方案（避坑结论） |
 |---|---|---|
-| **决策表达** | Rust 强类型 `DailyTask` trait + 数据化 `DailyPlan` JSON | 弃用 Lua 脚本与自研 DSL：游戏状态机强依赖 OCR 解析、多槽位账本与复杂安全守卫，强类型 Rust 可 100% 离线仿真单测且零跨语言运行时开销。 |
+| **决策执行范式** | **零运行时无栈协程（`std::future` + `Waker::noop()`）** + 纯数据 JSON + 环形 `EventLog` | 经 8 范式（HFSM / 反应式 BT / 无栈协程 / GOAP / Statecharts / 数据驱动图 / Elm TEA / 包容架构）在混沌模拟器同场压测：协程以最低业务代码量（约传统状态机 40%–50%）和最自然的多层循环/异步 OCR 表达胜出，且 `?` 退栈天然统一 `Resync` 恢复；同时吸收 TEA 的轻量化事件回放与数据驱动的纯数据外置，规避了 GOAP/Statecharts 样板膨胀与 DSL 不可调试缺陷。 |
+| **策略与脚本边界** | 强类型 Rust 协程 + 纯数据 `DailyPlan`/策略 JSON | 弃用 Lua 脚本与自研图灵完备 DSL：游戏状态机强依赖 OCR 解析、多槽位账本与复杂安全守卫，强类型 Rust 可 100% 离线仿真单测且零跨语言运行时开销。 |
 | **界面感知** | `MowerUIEncoder v1.1` + 异步 `PP-OCRv4` | 弃用手工 `.tgt` 模板裁剪与 pHash 指纹：模板跨主题/跨宽高比维护成本极高且无法表达正交高危红线。 |
 | **导航方式** | 82 屏静态安全 `ScreenGraph` BFS | 弃用固定坐标重放：弹窗、轮播记忆与意外切屏必然导致固定序列脱轨；按当前识别屏实时求最短安全路径天然可恢复，且单测强保证零 `danger_*` 导航边。 |
 | **高危熔断** | 1 帧零延迟直通 + `cancel_pending` 取消在途手势 | 绝不能走普通屏的 2-of-3 滞回平滑，否则延迟 2 帧可能已把上一帧排队的无障碍点击落到付费/注销页。 |
