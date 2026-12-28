@@ -1,0 +1,1446 @@
+[
+  {
+    "arch": "perceiver_condmoe",
+    "scale": "large",
+    "params_m": 31.52,
+    "update": 50,
+    "steps": 204800,
+    "elapsed_s": 1442.5,
+    "train_sample_win": 0.359375,
+    "train_sample_3star": 0.171875,
+    "vloss": 0.5197,
+    "explained_var": 0.943,
+    "entropy": 0.2081,
+    "eval_seen": {
+      "win_rate": 0.3,
+      "three_star_rate": 0.2,
+      "avg_kills_ratio": 0.5164,
+      "avg_return": -0.8430000000000003,
+      "ms_per_step": 23.28,
+      "per_stage": {
+        "main_00-11": {
+          "win": 1,
+          "three_star": 0,
+          "kills_ratio": 0.811,
+          "leaks": 7,
+          "skills": 0,
+          "ret": 5.92
+        },
+        "main_01-12": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 0,
+          "ret": 12.3
+        },
+        "main_02-10": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.917,
+          "leaks": 3,
+          "skills": 30,
+          "ret": -2.33
+        },
+        "main_03-04": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.08,
+          "leaks": 3,
+          "skills": 2,
+          "ret": -7.57
+        },
+        "main_04-06": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 4,
+          "ret": 14.29
+        },
+        "main_04-10": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.837,
+          "leaks": 3,
+          "skills": 9,
+          "ret": -2.7
+        },
+        "main_05-10": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.315,
+          "leaks": 3,
+          "skills": 11,
+          "ret": -5.12
+        },
+        "main_06-10": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.0,
+          "leaks": 3,
+          "skills": 1,
+          "ret": -8.38
+        },
+        "wk_kc_6": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.05,
+          "leaks": 3,
+          "skills": 3,
+          "ret": -7.48
+        },
+        "wk_fly_4": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.154,
+          "leaks": 3,
+          "skills": 1,
+          "ret": -7.36
+        }
+      }
+    },
+    "eval_unseen_maps": {
+      "win_rate": 0.125,
+      "three_star_rate": 0.0,
+      "avg_kills_ratio": 0.32199999999999995,
+      "avg_return": -4.82875,
+      "ms_per_step": 22.68,
+      "per_stage": {
+        "main_03-08": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.159,
+          "leaks": 3,
+          "skills": 3,
+          "ret": -6.95
+        },
+        "main_04-04": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.095,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -7.22
+        },
+        "main_05-06": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.539,
+          "leaks": 3,
+          "skills": 10,
+          "ret": -5.73
+        },
+        "main_06-05": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.357,
+          "leaks": 3,
+          "skills": 9,
+          "ret": -5.52
+        },
+        "wk_melee_6": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.366,
+          "leaks": 3,
+          "skills": 8,
+          "ret": -4.7
+        },
+        "wk_toxic_5": {
+          "win": 1,
+          "three_star": 0,
+          "kills_ratio": 0.953,
+          "leaks": 2,
+          "skills": 10,
+          "ret": 7.71
+        },
+        "wk_armor_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.041,
+          "leaks": 3,
+          "skills": 2,
+          "ret": -8.31
+        },
+        "wk_fly_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.066,
+          "leaks": 3,
+          "skills": 2,
+          "ret": -7.91
+        }
+      }
+    },
+    "eval_double_unseen": {
+      "win_rate": 0.0,
+      "three_star_rate": 0.0,
+      "avg_kills_ratio": 0.21237499999999998,
+      "avg_return": -6.63875,
+      "ms_per_step": 22.76,
+      "per_stage": {
+        "main_03-08": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.46,
+          "leaks": 3,
+          "skills": 4,
+          "ret": -5.43
+        },
+        "main_04-04": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.095,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -7.21
+        },
+        "main_05-06": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.211,
+          "leaks": 3,
+          "skills": 1,
+          "ret": -7.06
+        },
+        "main_06-05": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.262,
+          "leaks": 3,
+          "skills": 4,
+          "ret": -5.76
+        },
+        "wk_melee_6": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.073,
+          "leaks": 3,
+          "skills": 3,
+          "ret": -7.38
+        },
+        "wk_toxic_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.512,
+          "leaks": 3,
+          "skills": 9,
+          "ret": -4.01
+        },
+        "wk_armor_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.02,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -8.42
+        },
+        "wk_fly_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.066,
+          "leaks": 3,
+          "skills": 1,
+          "ret": -7.84
+        }
+      }
+    },
+    "eval_low_rarity": {
+      "win_rate": 0.0,
+      "three_star_rate": 0.0,
+      "avg_kills_ratio": 0.16362500000000002,
+      "avg_return": -6.945,
+      "ms_per_step": 23.19,
+      "per_stage": {
+        "main_03-08": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.349,
+          "leaks": 3,
+          "skills": 4,
+          "ret": -5.8
+        },
+        "main_04-04": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.111,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -7.21
+        },
+        "main_05-06": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.171,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -7.27
+        },
+        "main_06-05": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.143,
+          "leaks": 3,
+          "skills": 4,
+          "ret": -6.68
+        },
+        "wk_melee_6": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.171,
+          "leaks": 3,
+          "skills": 4,
+          "ret": -6.94
+        },
+        "wk_toxic_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.233,
+          "leaks": 3,
+          "skills": 4,
+          "ret": -5.58
+        },
+        "wk_armor_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.082,
+          "leaks": 3,
+          "skills": 2,
+          "ret": -7.9
+        },
+        "wk_fly_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.049,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -8.18
+        }
+      }
+    }
+  },
+  {
+    "arch": "perceiver_condmoe",
+    "scale": "large",
+    "params_m": 31.52,
+    "update": 100,
+    "steps": 409600,
+    "elapsed_s": 2851.8,
+    "train_sample_win": 0.3125,
+    "train_sample_3star": 0.234375,
+    "vloss": 0.3728,
+    "explained_var": 0.971,
+    "entropy": 0.1599,
+    "eval_seen": {
+      "win_rate": 0.3,
+      "three_star_rate": 0.3,
+      "avg_kills_ratio": 0.5273999999999999,
+      "avg_return": -0.10199999999999995,
+      "ms_per_step": 22.24,
+      "per_stage": {
+        "main_00-11": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 0,
+          "ret": 13.12
+        },
+        "main_01-12": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 0,
+          "ret": 12.03
+        },
+        "main_02-10": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.222,
+          "leaks": 3,
+          "skills": 3,
+          "ret": -6.67
+        },
+        "main_03-04": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.24,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -5.85
+        },
+        "main_04-06": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.945,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -3.04
+        },
+        "main_04-10": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 1,
+          "ret": 14.97
+        },
+        "main_05-10": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.479,
+          "leaks": 3,
+          "skills": 4,
+          "ret": -4.19
+        },
+        "main_06-10": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.0,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -8.37
+        },
+        "wk_kc_6": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.183,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -6.14
+        },
+        "wk_fly_4": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.205,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -6.88
+        }
+      }
+    },
+    "eval_unseen_maps": {
+      "win_rate": 0.0,
+      "three_star_rate": 0.0,
+      "avg_kills_ratio": 0.30474999999999997,
+      "avg_return": -5.987500000000001,
+      "ms_per_step": 22.23,
+      "per_stage": {
+        "main_03-08": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.317,
+          "leaks": 3,
+          "skills": 3,
+          "ret": -6.25
+        },
+        "main_04-04": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.095,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -7.21
+        },
+        "main_05-06": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.368,
+          "leaks": 3,
+          "skills": 1,
+          "ret": -6.23
+        },
+        "main_06-05": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.286,
+          "leaks": 3,
+          "skills": 2,
+          "ret": -5.69
+        },
+        "wk_melee_6": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.073,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -7.32
+        },
+        "wk_toxic_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.791,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -1.96
+        },
+        "wk_armor_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.0,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -8.64
+        },
+        "wk_fly_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.508,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -4.6
+        }
+      }
+    },
+    "eval_double_unseen": {
+      "win_rate": 0.0,
+      "three_star_rate": 0.0,
+      "avg_kills_ratio": 0.15187499999999998,
+      "avg_return": -7.045,
+      "ms_per_step": 21.0,
+      "per_stage": {
+        "main_03-08": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.175,
+          "leaks": 3,
+          "skills": 1,
+          "ret": -7.11
+        },
+        "main_04-04": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.111,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -6.97
+        },
+        "main_05-06": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.197,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -7.32
+        },
+        "main_06-05": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.143,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -6.74
+        },
+        "wk_melee_6": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.049,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -7.48
+        },
+        "wk_toxic_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.372,
+          "leaks": 3,
+          "skills": 1,
+          "ret": -4.88
+        },
+        "wk_armor_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.02,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -8.55
+        },
+        "wk_fly_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.148,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -7.31
+        }
+      }
+    },
+    "eval_low_rarity": {
+      "win_rate": 0.0,
+      "three_star_rate": 0.0,
+      "avg_kills_ratio": 0.254375,
+      "avg_return": -6.49875,
+      "ms_per_step": 21.98,
+      "per_stage": {
+        "main_03-08": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.317,
+          "leaks": 3,
+          "skills": 1,
+          "ret": -5.98
+        },
+        "main_04-04": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.175,
+          "leaks": 3,
+          "skills": 1,
+          "ret": -6.39
+        },
+        "main_05-06": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.197,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -7.33
+        },
+        "main_06-05": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.262,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -5.8
+        },
+        "wk_melee_6": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.024,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -8.05
+        },
+        "wk_toxic_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.651,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -3.5
+        },
+        "wk_armor_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.245,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -7.56
+        },
+        "wk_fly_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.164,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -7.38
+        }
+      }
+    }
+  },
+  {
+    "arch": "perceiver_condmoe",
+    "scale": "large",
+    "params_m": 31.52,
+    "update": 150,
+    "steps": 614400,
+    "elapsed_s": 4473.6,
+    "train_sample_win": 0.1875,
+    "train_sample_3star": 0.078125,
+    "vloss": 0.3638,
+    "explained_var": 0.953,
+    "entropy": 0.1443,
+    "eval_seen": {
+      "win_rate": 0.4,
+      "three_star_rate": 0.3,
+      "avg_kills_ratio": 0.6201000000000001,
+      "avg_return": 1.5550000000000002,
+      "ms_per_step": 22.61,
+      "per_stage": {
+        "main_00-11": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 5,
+          "ret": 13.35
+        },
+        "main_01-12": {
+          "win": 1,
+          "three_star": 0,
+          "kills_ratio": 0.933,
+          "leaks": 2,
+          "skills": 29,
+          "ret": 5.61
+        },
+        "main_02-10": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.111,
+          "leaks": 3,
+          "skills": 9,
+          "ret": -7.05
+        },
+        "main_03-04": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.853,
+          "leaks": 3,
+          "skills": 42,
+          "ret": -0.87
+        },
+        "main_04-06": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 41,
+          "ret": 14.07
+        },
+        "main_04-10": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 50,
+          "ret": 14.55
+        },
+        "main_05-10": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.274,
+          "leaks": 3,
+          "skills": 27,
+          "ret": -5.82
+        },
+        "main_06-10": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.0,
+          "leaks": 3,
+          "skills": 1,
+          "ret": -8.38
+        },
+        "wk_kc_6": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.133,
+          "leaks": 3,
+          "skills": 8,
+          "ret": -6.57
+        },
+        "wk_fly_4": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.897,
+          "leaks": 3,
+          "skills": 3,
+          "ret": -3.34
+        }
+      }
+    },
+    "eval_unseen_maps": {
+      "win_rate": 0.125,
+      "three_star_rate": 0.125,
+      "avg_kills_ratio": 0.46699999999999997,
+      "avg_return": -3.1012500000000003,
+      "ms_per_step": 23.02,
+      "per_stage": {
+        "main_03-08": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 41,
+          "ret": 14.15
+        },
+        "main_04-04": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.238,
+          "leaks": 3,
+          "skills": 14,
+          "ret": -5.58
+        },
+        "main_05-06": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.329,
+          "leaks": 3,
+          "skills": 28,
+          "ret": -6.61
+        },
+        "main_06-05": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.357,
+          "leaks": 3,
+          "skills": 20,
+          "ret": -5.28
+        },
+        "wk_melee_6": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.073,
+          "leaks": 3,
+          "skills": 9,
+          "ret": -7.58
+        },
+        "wk_toxic_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.837,
+          "leaks": 3,
+          "skills": 41,
+          "ret": -2.17
+        },
+        "wk_armor_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.082,
+          "leaks": 3,
+          "skills": 12,
+          "ret": -8.15
+        },
+        "wk_fly_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.82,
+          "leaks": 3,
+          "skills": 2,
+          "ret": -3.59
+        }
+      }
+    },
+    "eval_double_unseen": {
+      "win_rate": 0.0,
+      "three_star_rate": 0.0,
+      "avg_kills_ratio": 0.18137499999999998,
+      "avg_return": -6.7675,
+      "ms_per_step": 21.17,
+      "per_stage": {
+        "main_03-08": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.349,
+          "leaks": 3,
+          "skills": 5,
+          "ret": -5.88
+        },
+        "main_04-04": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.19,
+          "leaks": 3,
+          "skills": 3,
+          "ret": -6.2
+        },
+        "main_05-06": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.237,
+          "leaks": 3,
+          "skills": 6,
+          "ret": -6.8
+        },
+        "main_06-05": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.286,
+          "leaks": 3,
+          "skills": 4,
+          "ret": -5.68
+        },
+        "wk_melee_6": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.073,
+          "leaks": 3,
+          "skills": 2,
+          "ret": -7.1
+        },
+        "wk_toxic_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.116,
+          "leaks": 3,
+          "skills": 3,
+          "ret": -6.91
+        },
+        "wk_armor_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.02,
+          "leaks": 3,
+          "skills": 3,
+          "ret": -8.44
+        },
+        "wk_fly_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.18,
+          "leaks": 3,
+          "skills": 1,
+          "ret": -7.13
+        }
+      }
+    },
+    "eval_low_rarity": {
+      "win_rate": 0.0,
+      "three_star_rate": 0.0,
+      "avg_kills_ratio": 0.228625,
+      "avg_return": -6.62375,
+      "ms_per_step": 22.03,
+      "per_stage": {
+        "main_03-08": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.206,
+          "leaks": 3,
+          "skills": 5,
+          "ret": -6.63
+        },
+        "main_04-04": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.016,
+          "leaks": 3,
+          "skills": 1,
+          "ret": -8.03
+        },
+        "main_05-06": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.171,
+          "leaks": 3,
+          "skills": 5,
+          "ret": -7.35
+        },
+        "main_06-05": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.357,
+          "leaks": 3,
+          "skills": 7,
+          "ret": -5.27
+        },
+        "wk_melee_6": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.122,
+          "leaks": 3,
+          "skills": 2,
+          "ret": -7.22
+        },
+        "wk_toxic_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.302,
+          "leaks": 3,
+          "skills": 8,
+          "ret": -4.97
+        },
+        "wk_armor_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.327,
+          "leaks": 3,
+          "skills": 8,
+          "ret": -7.5
+        },
+        "wk_fly_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.328,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -6.02
+        }
+      }
+    }
+  },
+  {
+    "arch": "perceiver_condmoe",
+    "scale": "large",
+    "params_m": 31.52,
+    "update": 200,
+    "steps": 819200,
+    "elapsed_s": 6681.6,
+    "train_sample_win": 0.296875,
+    "train_sample_3star": 0.21875,
+    "vloss": 0.6922,
+    "explained_var": 0.911,
+    "entropy": 0.1863,
+    "eval_seen": {
+      "win_rate": 0.6,
+      "three_star_rate": 0.5,
+      "avg_kills_ratio": 0.7231333333333334,
+      "avg_return": 4.967333333333333,
+      "ms_per_step": 22.85,
+      "per_stage": {
+        "main_00-11": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 25,
+          "ret": 13.24
+        },
+        "main_01-07": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 25,
+          "ret": 12.96
+        },
+        "main_01-10": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 16,
+          "ret": 12.93
+        },
+        "main_01-12": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 28,
+          "ret": 11.9
+        },
+        "main_02-02": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 40,
+          "ret": 14.41
+        },
+        "main_02-04": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 34,
+          "ret": 13.31
+        },
+        "main_02-06": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 40,
+          "ret": 14.99
+        },
+        "main_02-08": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 39,
+          "ret": 14.89
+        },
+        "main_02-10": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.528,
+          "leaks": 3,
+          "skills": 27,
+          "ret": -4.2
+        },
+        "main_03-01": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 37,
+          "ret": 14.59
+        },
+        "main_03-02": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 36,
+          "ret": 12.92
+        },
+        "main_03-04": {
+          "win": 1,
+          "three_star": 0,
+          "kills_ratio": 0.973,
+          "leaks": 2,
+          "skills": 45,
+          "ret": 8.97
+        },
+        "main_03-06": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 42,
+          "ret": 11.45
+        },
+        "main_04-02": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 35,
+          "ret": 12.85
+        },
+        "main_04-06": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 39,
+          "ret": 13.99
+        },
+        "main_04-08": {
+          "win": 1,
+          "three_star": 0,
+          "kills_ratio": 0.933,
+          "leaks": 2,
+          "skills": 46,
+          "ret": 4.26
+        },
+        "main_04-10": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.395,
+          "leaks": 3,
+          "skills": 19,
+          "ret": -6.21
+        },
+        "main_05-01": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.395,
+          "leaks": 5,
+          "skills": 18,
+          "ret": -5.34
+        },
+        "main_05-03": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.115,
+          "leaks": 3,
+          "skills": 2,
+          "ret": -8.09
+        },
+        "main_05-08": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 39,
+          "ret": 13.62
+        },
+        "main_05-10": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.247,
+          "leaks": 3,
+          "skills": 27,
+          "ret": -5.94
+        },
+        "main_06-02": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.745,
+          "leaks": 3,
+          "skills": 35,
+          "ret": -3.42
+        },
+        "main_06-07": {
+          "win": 1,
+          "three_star": 1,
+          "kills_ratio": 1.0,
+          "leaks": 0,
+          "skills": 28,
+          "ret": 11.62
+        },
+        "main_06-10": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.0,
+          "leaks": 3,
+          "skills": 1,
+          "ret": -8.36
+        },
+        "wk_melee_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.0,
+          "leaks": 3,
+          "skills": 6,
+          "ret": -8.15
+        },
+        "wk_kc_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.05,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -7.76
+        },
+        "wk_kc_6": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.3,
+          "leaks": 3,
+          "skills": 13,
+          "ret": -5.48
+        },
+        "wk_toxic_4": {
+          "win": 1,
+          "three_star": 0,
+          "kills_ratio": 0.976,
+          "leaks": 1,
+          "skills": 22,
+          "ret": 8.3
+        },
+        "wk_armor_4": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.652,
+          "leaks": 3,
+          "skills": 32,
+          "ret": -3.44
+        },
+        "wk_fly_4": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.385,
+          "leaks": 3,
+          "skills": 3,
+          "ret": -5.79
+        }
+      }
+    },
+    "eval_unseen_maps": {
+      "win_rate": 0.0,
+      "three_star_rate": 0.0,
+      "avg_kills_ratio": 0.3025,
+      "avg_return": -5.88125,
+      "ms_per_step": 22.55,
+      "per_stage": {
+        "main_03-08": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.365,
+          "leaks": 3,
+          "skills": 23,
+          "ret": -5.76
+        },
+        "main_04-04": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.349,
+          "leaks": 3,
+          "skills": 20,
+          "ret": -4.0
+        },
+        "main_05-06": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.197,
+          "leaks": 3,
+          "skills": 15,
+          "ret": -7.55
+        },
+        "main_06-05": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.357,
+          "leaks": 3,
+          "skills": 20,
+          "ret": -5.39
+        },
+        "wk_melee_6": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.049,
+          "leaks": 3,
+          "skills": 7,
+          "ret": -7.43
+        },
+        "wk_toxic_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.837,
+          "leaks": 3,
+          "skills": 44,
+          "ret": -2.02
+        },
+        "wk_armor_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.102,
+          "leaks": 3,
+          "skills": 13,
+          "ret": -7.98
+        },
+        "wk_fly_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.164,
+          "leaks": 3,
+          "skills": 1,
+          "ret": -6.92
+        }
+      }
+    },
+    "eval_double_unseen": {
+      "win_rate": 0.0,
+      "three_star_rate": 0.0,
+      "avg_kills_ratio": 0.152625,
+      "avg_return": -6.998749999999999,
+      "ms_per_step": 21.54,
+      "per_stage": {
+        "main_03-08": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.27,
+          "leaks": 3,
+          "skills": 6,
+          "ret": -6.28
+        },
+        "main_04-04": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.016,
+          "leaks": 3,
+          "skills": 0,
+          "ret": -7.91
+        },
+        "main_05-06": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.237,
+          "leaks": 3,
+          "skills": 5,
+          "ret": -6.97
+        },
+        "main_06-05": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.262,
+          "leaks": 3,
+          "skills": 5,
+          "ret": -5.91
+        },
+        "wk_melee_6": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.049,
+          "leaks": 3,
+          "skills": 1,
+          "ret": -7.44
+        },
+        "wk_toxic_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.256,
+          "leaks": 3,
+          "skills": 8,
+          "ret": -5.36
+        },
+        "wk_armor_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.082,
+          "leaks": 3,
+          "skills": 5,
+          "ret": -8.09
+        },
+        "wk_fly_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.049,
+          "leaks": 3,
+          "skills": 2,
+          "ret": -8.03
+        }
+      }
+    },
+    "eval_low_rarity": {
+      "win_rate": 0.0,
+      "three_star_rate": 0.0,
+      "avg_kills_ratio": 0.264125,
+      "avg_return": -6.401249999999999,
+      "ms_per_step": 22.29,
+      "per_stage": {
+        "main_03-08": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.286,
+          "leaks": 3,
+          "skills": 4,
+          "ret": -6.2
+        },
+        "main_04-04": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.032,
+          "leaks": 3,
+          "skills": 1,
+          "ret": -7.82
+        },
+        "main_05-06": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.197,
+          "leaks": 3,
+          "skills": 5,
+          "ret": -7.33
+        },
+        "main_06-05": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.357,
+          "leaks": 3,
+          "skills": 7,
+          "ret": -5.35
+        },
+        "wk_melee_6": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.098,
+          "leaks": 3,
+          "skills": 3,
+          "ret": -7.2
+        },
+        "wk_toxic_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.837,
+          "leaks": 3,
+          "skills": 13,
+          "ret": -1.8
+        },
+        "wk_armor_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.224,
+          "leaks": 3,
+          "skills": 7,
+          "ret": -7.83
+        },
+        "wk_fly_5": {
+          "win": 0,
+          "three_star": 0,
+          "kills_ratio": 0.082,
+          "leaks": 3,
+          "skills": 1,
+          "ret": -7.68
+        }
+      }
+    }
+  }
+]

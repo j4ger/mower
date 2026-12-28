@@ -1,0 +1,940 @@
+[
+  {
+    "id": "char_151_myrtle",
+    "short": "桃",
+    "grp": 0,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 0,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_198_blackd",
+    "short": "讯",
+    "grp": 0,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_102_texas",
+    "short": "德",
+    "grp": 0,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_222_bpipe",
+    "short": "风",
+    "grp": 0,
+    "unseen": false,
+    "build": {
+      "elite": 2,
+      "level": 1,
+      "potential": 1,
+      "trust": 50,
+      "skill": 2,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_172_svrash",
+    "short": "银",
+    "grp": 1,
+    "unseen": false,
+    "build": {
+      "elite": 2,
+      "level": 1,
+      "potential": 1,
+      "trust": 50,
+      "skill": 2,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_264_f12yin",
+    "short": "山",
+    "grp": 1,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_140_whitew",
+    "short": "拉",
+    "grp": 1,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_293_thorns",
+    "short": "棘",
+    "grp": 1,
+    "unseen": false,
+    "build": {
+      "elite": 2,
+      "level": 1,
+      "potential": 1,
+      "trust": 50,
+      "skill": 2,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_350_surtr",
+    "short": "史",
+    "grp": 1,
+    "unseen": false,
+    "build": {
+      "elite": 2,
+      "level": 1,
+      "potential": 1,
+      "trust": 50,
+      "skill": 2,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_202_demkni",
+    "short": "塞",
+    "grp": 2,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 0,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_150_snakek",
+    "short": "蛇",
+    "grp": 2,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_136_hsguma",
+    "short": "熊",
+    "grp": 2,
+    "unseen": false,
+    "build": {
+      "elite": 2,
+      "level": 1,
+      "potential": 1,
+      "trust": 50,
+      "skill": 2,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_103_angel",
+    "short": "能",
+    "grp": 3,
+    "unseen": false,
+    "build": {
+      "elite": 2,
+      "level": 1,
+      "potential": 1,
+      "trust": 50,
+      "skill": 2,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_1013_chen2",
+    "short": "陈",
+    "grp": 3,
+    "unseen": false,
+    "build": {
+      "elite": 2,
+      "level": 1,
+      "potential": 1,
+      "trust": 50,
+      "skill": 2,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_113_cqbw",
+    "short": "W",
+    "grp": 3,
+    "unseen": false,
+    "build": {
+      "elite": 2,
+      "level": 1,
+      "potential": 1,
+      "trust": 50,
+      "skill": 2,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_124_kroos",
+    "short": "克",
+    "grp": 3,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 55,
+      "potential": 6,
+      "trust": 100,
+      "skill": 0,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_180_amgoat",
+    "short": "羊",
+    "grp": 4,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_002_amiya",
+    "short": "驴",
+    "grp": 4,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 0,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_377_gdglow",
+    "short": "澄",
+    "grp": 4,
+    "unseen": false,
+    "build": {
+      "elite": 2,
+      "level": 1,
+      "potential": 1,
+      "trust": 50,
+      "skill": 2,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_128_plosis",
+    "short": "白",
+    "grp": 5,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_181_flower",
+    "short": "香",
+    "grp": 5,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_147_shining",
+    "short": "闪",
+    "grp": 5,
+    "unseen": false,
+    "build": {
+      "elite": 2,
+      "level": 1,
+      "potential": 1,
+      "trust": 50,
+      "skill": 2,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_144_red",
+    "short": "红",
+    "grp": 6,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_291_aglina",
+    "short": "洁",
+    "grp": 6,
+    "unseen": false,
+    "build": {
+      "elite": 2,
+      "level": 1,
+      "potential": 1,
+      "trust": 50,
+      "skill": 2,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_115_headbr",
+    "short": "凛",
+    "grp": 0,
+    "unseen": true,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_017_huang",
+    "short": "煌",
+    "grp": 1,
+    "unseen": true,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_143_ghost",
+    "short": "鲨",
+    "grp": 1,
+    "unseen": true,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_148_nearl",
+    "short": "临",
+    "grp": 2,
+    "unseen": true,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 0,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_129_bluep",
+    "short": "蓝",
+    "grp": 3,
+    "unseen": true,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 0,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_133_mm",
+    "short": "梅",
+    "grp": 3,
+    "unseen": true,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_134_ifrit",
+    "short": "火",
+    "grp": 4,
+    "unseen": true,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_179_cgbird",
+    "short": "夜",
+    "grp": 5,
+    "unseen": true,
+    "build": {
+      "elite": 2,
+      "level": 1,
+      "potential": 1,
+      "trust": 50,
+      "skill": 2,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_112_siege",
+    "short": "王",
+    "grp": 0,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_149_scave",
+    "short": "清",
+    "grp": 0,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_401_elysm",
+    "short": "极",
+    "grp": 0,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 0,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_123_fang",
+    "short": "芬",
+    "grp": 0,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 0,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_220_grani",
+    "short": "格",
+    "grp": 0,
+    "unseen": true,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_479_sleach",
+    "short": "琴",
+    "grp": 0,
+    "unseen": true,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 0,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_010_chen",
+    "short": "陈",
+    "grp": 1,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_174_slbell",
+    "short": "初",
+    "grp": 6,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_208_melan",
+    "short": "玫",
+    "grp": 1,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 0,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_185_frncat",
+    "short": "慕",
+    "grp": 1,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 0,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_130_doberm",
+    "short": "杜",
+    "grp": 1,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 0,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_263_skadi",
+    "short": "蒂",
+    "grp": 1,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_106_franka",
+    "short": "芙",
+    "grp": 1,
+    "unseen": true,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_188_helage",
+    "short": "赫",
+    "grp": 1,
+    "unseen": true,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_107_liskam",
+    "short": "雷",
+    "grp": 2,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 0,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_196_sunbr",
+    "short": "古",
+    "grp": 2,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 0,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_199_yak",
+    "short": "角",
+    "grp": 2,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_122_beagle",
+    "short": "米",
+    "grp": 2,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 0,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_311_mudrok",
+    "short": "泥",
+    "grp": 2,
+    "unseen": true,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_126_shotst",
+    "short": "流",
+    "grp": 3,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 0,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_118_yuki",
+    "short": "雪",
+    "grp": 3,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_145_prove",
+    "short": "普",
+    "grp": 3,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_158_milu",
+    "short": "守",
+    "grp": 3,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_340_shwaz",
+    "short": "黑",
+    "grp": 3,
+    "unseen": true,
+    "build": {
+      "elite": 2,
+      "level": 1,
+      "potential": 1,
+      "trust": 50,
+      "skill": 2,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_109_fmout",
+    "short": "远",
+    "grp": 4,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_141_nights",
+    "short": "烟",
+    "grp": 4,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_166_skfire",
+    "short": "天",
+    "grp": 4,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_121_lava",
+    "short": "熔",
+    "grp": 4,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 0,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_2013_cerber",
+    "short": "刻",
+    "grp": 4,
+    "unseen": true,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_108_silent",
+    "short": "默",
+    "grp": 5,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_117_myrrh",
+    "short": "药",
+    "grp": 5,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_212_ansel",
+    "short": "安",
+    "grp": 5,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 0,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_171_bldsk",
+    "short": "华",
+    "grp": 5,
+    "unseen": true,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_237_gravel",
+    "short": "砾",
+    "grp": 6,
+    "unseen": false,
+    "build": {
+      "elite": 1,
+      "level": 65,
+      "potential": 1,
+      "trust": 50,
+      "skill": 1,
+      "skillLevel": 7
+    }
+  },
+  {
+    "id": "char_358_lisa",
+    "short": "铃",
+    "grp": 6,
+    "unseen": false,
+    "build": {
+      "elite": 2,
+      "level": 1,
+      "potential": 1,
+      "trust": 50,
+      "skill": 2,
+      "skillLevel": 7
+    }
+  }
+]

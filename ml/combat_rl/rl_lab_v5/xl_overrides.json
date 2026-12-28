@@ -1,0 +1,9 @@
+{
+  "workers": 12,
+  "envs_per_worker": 6,
+  "updates": 250,
+  "eval_every": 50,
+  "minibatch": 256,
+  "target_kl": 0.02,
+  "compile": true
+}

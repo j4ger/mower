@@ -1,0 +1,101 @@
+
+============================================================
+=== START perceiver_dense_large (updates=200, eval_every=50) ===
+============================================================
+V4.3 RUN: perceiver_dense_large | Params: 25.32M | LR: 0.00015 | Device: cuda | TrainStages: 30 | Unseen: 8 | LowRarityExam: True
+[perceiver_dense_large] upd   1/200 | sps=  78 (sim=16.2s opt=36.5s) | win=  2.3% 3*=  0.0% kill=  7.9% ret= -7.61 | act(D/S/R)=8.7/3.7/4.0% | vloss=2.534 ev=-0.00 kl=0.0046 ent=0.473
+[perceiver_dense_large] upd  10/200 | sps= 179 (sim=9.7s opt=13.3s) | win= 12.5% 3*=  9.4% kill= 21.6% ret= -5.46 | act(D/S/R)=8.8/4.1/6.0% | vloss=1.447 ev=+0.74 kl=0.0271 ent=0.415
+[perceiver_dense_large] upd  20/200 | sps= 198 (sim=11.3s opt=9.4s) | win= 34.4% 3*=  9.4% kill= 47.1% ret= -1.58 | act(D/S/R)=5.3/3.3/1.5% | vloss=0.456 ev=+0.93 kl=0.0134 ent=0.195
+[perceiver_dense_large] upd  30/200 | sps= 152 (sim=12.1s opt=15.0s) | win= 29.7% 3*= 15.6% kill= 53.2% ret= -1.35 | act(D/S/R)=5.0/5.8/0.6% | vloss=0.568 ev=+0.94 kl=0.0135 ent=0.173
+[perceiver_dense_large] upd  40/200 | sps= 170 (sim=11.8s opt=12.4s) | win= 39.1% 3*= 29.7% kill= 55.4% ret= +0.52 | act(D/S/R)=5.6/6.4/1.2% | vloss=0.516 ev=+0.93 kl=0.0088 ent=0.182
+[perceiver_dense_large] upd  50/200 | sps= 164 (sim=11.6s opt=13.4s) | win= 25.0% 3*= 17.2% kill= 51.9% ret= -1.73 | act(D/S/R)=5.6/8.8/2.2% | vloss=0.349 ev=+0.96 kl=0.0118 ent=0.206
+  >>> [EVAL perceiver_dense_large upd 50] SEEN(10): win=50% 3*=10% kill=58.1% ret=+0.95 | U-MAP(8): win=0% 3*=0% ret=-6.29 | 2x0SHOT(8): win=0% 3*=0% kill=11.3% ret=-7.43 | LOW3-4*(8): win=0% 3*=0% kill=25.0% ret=-6.62
+[perceiver_dense_large] upd  60/200 | sps= 147 (sim=11.6s opt=16.3s) | win= 40.6% 3*= 23.4% kill= 57.6% ret= +0.44 | act(D/S/R)=5.6/6.5/0.8% | vloss=1.306 ev=+0.86 kl=0.0094 ent=0.179
+[perceiver_dense_large] upd  70/200 | sps= 209 (sim=11.2s opt=8.4s) | win= 40.6% 3*= 32.8% kill= 60.0% ret= +1.05 | act(D/S/R)=5.6/7.1/2.3% | vloss=1.299 ev=+0.88 kl=0.0100 ent=0.176
+[perceiver_dense_large] upd  80/200 | sps= 132 (sim=11.0s opt=20.1s) | win= 18.8% 3*= 14.1% kill= 44.9% ret= -3.05 | act(D/S/R)=5.7/7.5/1.5% | vloss=0.515 ev=+0.92 kl=0.0091 ent=0.170
+[perceiver_dense_large] upd  90/200 | sps= 138 (sim=12.3s opt=17.4s) | win= 34.4% 3*= 18.8% kill= 58.4% ret= -0.08 | act(D/S/R)=5.0/8.2/0.1% | vloss=0.594 ev=+0.88 kl=0.0060 ent=0.137
+[perceiver_dense_large] upd 100/200 | sps= 154 (sim=11.6s opt=15.0s) | win= 18.8% 3*= 18.8% kill= 38.9% ret= -3.21 | act(D/S/R)=6.4/7.1/4.1% | vloss=0.767 ev=+0.92 kl=0.0119 ent=0.192
+  >>> [EVAL perceiver_dense_large upd 100] SEEN(10): win=40% 3*=40% kill=61.2% ret=+2.25 | U-MAP(8): win=0% 3*=0% ret=-6.92 | 2x0SHOT(8): win=0% 3*=0% kill=9.9% ret=-7.50 | LOW3-4*(8): win=0% 3*=0% kill=13.4% ret=-7.08
+[perceiver_dense_large] upd 110/200 | sps=  98 (sim=11.1s opt=30.8s) | win= 14.1% 3*=  9.4% kill= 42.0% ret= -3.84 | act(D/S/R)=6.4/5.3/3.5% | vloss=0.493 ev=+0.94 kl=0.0136 ent=0.200
+[perceiver_dense_large] upd 120/200 | sps= 139 (sim=11.8s opt=17.7s) | win= 23.4% 3*=  4.7% kill= 45.1% ret= -3.05 | act(D/S/R)=5.6/6.0/1.1% | vloss=0.557 ev=+0.87 kl=0.0099 ent=0.165
+[perceiver_dense_large] upd 130/200 | sps= 166 (sim=12.2s opt=12.5s) | win= 50.0% 3*= 32.8% kill= 61.9% ret= +2.16 | act(D/S/R)=5.0/5.8/0.4% | vloss=0.605 ev=+0.92 kl=0.0080 ent=0.146
+[perceiver_dense_large] upd 140/200 | sps= 124 (sim=12.2s opt=20.9s) | win= 20.3% 3*=  7.8% kill= 54.0% ret= -2.51 | act(D/S/R)=5.1/6.4/1.2% | vloss=0.447 ev=+0.94 kl=0.0070 ent=0.146
+[perceiver_dense_large] upd 150/200 | sps= 119 (sim=11.1s opt=23.3s) | win= 21.9% 3*=  7.8% kill= 50.0% ret= -2.98 | act(D/S/R)=6.0/4.5/1.5% | vloss=0.321 ev=+0.96 kl=0.0117 ent=0.169
+  >>> [EVAL perceiver_dense_large upd 150] SEEN(10): win=40% 3*=40% kill=58.6% ret=+2.12 | U-MAP(8): win=0% 3*=0% ret=-6.07 | 2x0SHOT(8): win=0% 3*=0% kill=12.4% ret=-7.27 | LOW3-4*(8): win=0% 3*=0% kill=17.9% ret=-6.88
+[perceiver_dense_large] upd 160/200 | sps=  89 (sim=10.6s opt=35.6s) | win= 18.8% 3*=  6.2% kill= 38.9% ret= -3.98 | act(D/S/R)=6.6/4.5/2.3% | vloss=0.653 ev=+0.86 kl=0.0086 ent=0.180
+[perceiver_dense_large] upd 170/200 | sps= 171 (sim=11.3s opt=12.6s) | win= 18.8% 3*=  9.4% kill= 41.7% ret= -3.55 | act(D/S/R)=5.9/5.7/1.9% | vloss=0.514 ev=+0.90 kl=0.0083 ent=0.174
+[perceiver_dense_large] upd 180/200 | sps= 111 (sim=11.4s opt=25.7s) | win= 31.2% 3*= 21.9% kill= 51.4% ret= -0.73 | act(D/S/R)=5.6/6.1/2.6% | vloss=0.594 ev=+0.93 kl=0.0062 ent=0.182
+[perceiver_dense_large] upd 190/200 | sps=  90 (sim=10.0s opt=35.5s) | win= 18.8% 3*= 12.5% kill= 32.1% ret= -4.05 | act(D/S/R)=7.6/3.9/4.8% | vloss=0.335 ev=+0.98 kl=0.0089 ent=0.272
+[perceiver_dense_large] upd 200/200 | sps=  88 (sim=10.6s opt=35.7s) | win= 20.3% 3*= 17.2% kill= 34.9% ret= -3.26 | act(D/S/R)=6.5/5.9/1.9% | vloss=0.245 ev=+0.98 kl=0.0076 ent=0.197
+  >>> [EVAL perceiver_dense_large upd 200] SEEN(30): win=53% 3*=33% kill=63.5% ret=+2.92 | U-MAP(8): win=0% 3*=0% ret=-7.21 | 2x0SHOT(8): win=0% 3*=0% kill=9.3% ret=-7.49 | LOW3-4*(8): win=0% 3*=0% kill=15.6% ret=-7.11
+[perceiver_dense_large] Done in 6396.4s!
+=== FINISHED perceiver_dense_large in 6423.2s ===
+
+============================================================
+=== START perceiver_condmoe_large (updates=200, eval_every=50) ===
+============================================================
+V4.3 RUN: perceiver_condmoe_large | Params: 31.52M | LR: 0.00015 | Device: cuda | TrainStages: 30 | Unseen: 8 | LowRarityExam: True
+[perceiver_condmoe_large] upd   1/200 | sps=  79 (sim=14.6s opt=37.2s) | win=  0.0% 3*=  0.0% kill=  6.8% ret= -7.89 | act(D/S/R)=8.6/3.9/3.8% | vloss=2.732 ev=-0.00 kl=0.0042 ent=0.469
+[perceiver_condmoe_large] upd  10/200 | sps=  97 (sim=11.1s opt=30.9s) | win= 35.9% 3*= 21.9% kill= 47.5% ret= -0.63 | act(D/S/R)=5.9/6.3/1.1% | vloss=0.938 ev=+0.74 kl=0.0148 ent=0.261
+[perceiver_condmoe_large] upd  20/200 | sps= 216 (sim=12.2s opt=6.8s) | win= 21.9% 3*= 10.9% kill= 48.1% ret= -2.44 | act(D/S/R)=5.1/5.6/1.1% | vloss=0.735 ev=+0.86 kl=0.0078 ent=0.197
+[perceiver_condmoe_large] upd  30/200 | sps= 187 (sim=11.3s opt=10.7s) | win= 32.8% 3*= 17.2% kill= 52.6% ret= -0.99 | act(D/S/R)=5.3/3.8/1.1% | vloss=0.386 ev=+0.95 kl=0.0102 ent=0.217
+[perceiver_condmoe_large] upd  40/200 | sps= 163 (sim=12.1s opt=13.0s) | win= 34.4% 3*= 25.0% kill= 51.7% ret= -0.21 | act(D/S/R)=5.3/5.1/0.8% | vloss=0.463 ev=+0.93 kl=0.0081 ent=0.174
+[perceiver_condmoe_large] upd  50/200 | sps=  84 (sim=11.6s opt=36.9s) | win= 35.9% 3*= 17.2% kill= 58.7% ret= -0.00 | act(D/S/R)=5.8/5.5/0.8% | vloss=0.520 ev=+0.94 kl=0.0134 ent=0.208
+  >>> [EVAL perceiver_condmoe_large upd 50] SEEN(10): win=30% 3*=20% kill=51.6% ret=-0.84 | U-MAP(8): win=12% 3*=0% ret=-4.83 | 2x0SHOT(8): win=0% 3*=0% kill=21.2% ret=-6.64 | LOW3-4*(8): win=0% 3*=0% kill=16.4% ret=-6.95
+[perceiver_condmoe_large] upd  60/200 | sps= 144 (sim=12.9s opt=15.6s) | win= 20.3% 3*= 14.1% kill= 43.3% ret= -2.97 | act(D/S/R)=5.6/6.5/1.1% | vloss=0.643 ev=+0.93 kl=0.0129 ent=0.201
+[perceiver_condmoe_large] upd  70/200 | sps= 216 (sim=11.0s opt=7.9s) | win= 31.2% 3*= 18.8% kill= 57.0% ret= -0.81 | act(D/S/R)=6.1/6.6/1.6% | vloss=0.354 ev=+0.95 kl=0.0080 ent=0.195
+[perceiver_condmoe_large] upd  80/200 | sps= 139 (sim=10.8s opt=18.7s) | win= 28.1% 3*=  9.4% kill= 45.2% ret= -2.23 | act(D/S/R)=6.2/5.6/1.7% | vloss=0.431 ev=+0.95 kl=0.0116 ent=0.190
+[perceiver_condmoe_large] upd  90/200 | sps= 137 (sim=11.1s opt=18.7s) | win= 15.6% 3*= 10.9% kill= 43.0% ret= -3.81 | act(D/S/R)=5.8/6.3/1.6% | vloss=0.806 ev=+0.93 kl=0.0129 ent=0.206
+[perceiver_condmoe_large] upd 100/200 | sps= 136 (sim=11.5s opt=18.5s) | win= 31.2% 3*= 23.4% kill= 54.0% ret= -0.64 | act(D/S/R)=5.4/6.4/0.8% | vloss=0.373 ev=+0.97 kl=0.0085 ent=0.160
+  >>> [EVAL perceiver_condmoe_large upd 100] SEEN(10): win=30% 3*=30% kill=52.7% ret=-0.10 | U-MAP(8): win=0% 3*=0% ret=-5.99 | 2x0SHOT(8): win=0% 3*=0% kill=15.2% ret=-7.04 | LOW3-4*(8): win=0% 3*=0% kill=25.4% ret=-6.50
+[perceiver_condmoe_large] upd 110/200 | sps= 167 (sim=11.9s opt=12.6s) | win= 32.8% 3*= 17.2% kill= 53.9% ret= -0.75 | act(D/S/R)=5.9/8.4/1.1% | vloss=0.514 ev=+0.95 kl=0.0087 ent=0.168
+[perceiver_condmoe_large] upd 120/200 | sps= 170 (sim=12.0s opt=12.0s) | win= 34.4% 3*= 26.6% kill= 50.1% ret= -0.39 | act(D/S/R)=6.0/7.7/2.1% | vloss=0.972 ev=+0.91 kl=0.0079 ent=0.171
+[perceiver_condmoe_large] upd 130/200 | sps= 136 (sim=11.9s opt=18.2s) | win= 20.3% 3*= 18.8% kill= 40.0% ret= -2.73 | act(D/S/R)=5.8/8.2/2.0% | vloss=0.580 ev=+0.95 kl=0.0088 ent=0.158
+[perceiver_condmoe_large] upd 140/200 | sps=  99 (sim=11.6s opt=30.0s) | win= 34.4% 3*= 25.0% kill= 55.2% ret= -0.26 | act(D/S/R)=5.7/7.9/1.8% | vloss=0.587 ev=+0.95 kl=0.0126 ent=0.150
+[perceiver_condmoe_large] upd 150/200 | sps= 118 (sim=11.4s opt=23.2s) | win= 18.8% 3*=  7.8% kill= 42.8% ret= -3.55 | act(D/S/R)=6.1/6.0/1.9% | vloss=0.364 ev=+0.95 kl=0.0107 ent=0.144
+  >>> [EVAL perceiver_condmoe_large upd 150] SEEN(10): win=40% 3*=30% kill=62.0% ret=+1.56 | U-MAP(8): win=12% 3*=12% ret=-3.10 | 2x0SHOT(8): win=0% 3*=0% kill=18.1% ret=-6.77 | LOW3-4*(8): win=0% 3*=0% kill=22.9% ret=-6.62
+[perceiver_condmoe_large] upd 160/200 | sps= 141 (sim=11.7s opt=17.4s) | win= 28.1% 3*= 15.6% kill= 52.9% ret= -1.52 | act(D/S/R)=5.6/7.2/1.7% | vloss=0.677 ev=+0.87 kl=0.0106 ent=0.135
+[perceiver_condmoe_large] upd 170/200 | sps=  85 (sim=11.7s opt=36.4s) | win= 28.1% 3*= 15.6% kill= 57.1% ret= -1.45 | act(D/S/R)=5.9/8.0/2.6% | vloss=0.371 ev=+0.95 kl=0.0083 ent=0.146
+[perceiver_condmoe_large] upd 180/200 | sps= 174 (sim=10.0s opt=13.6s) | win=  3.1% 3*=  1.6% kill= 22.3% ret= -6.83 | act(D/S/R)=7.8/7.0/5.2% | vloss=0.234 ev=+0.96 kl=0.0084 ent=0.199
+[perceiver_condmoe_large] upd 190/200 | sps= 113 (sim=10.8s opt=25.5s) | win= 21.9% 3*= 10.9% kill= 51.3% ret= -2.51 | act(D/S/R)=6.2/7.0/2.2% | vloss=0.667 ev=+0.83 kl=0.0088 ent=0.151
+[perceiver_condmoe_large] upd 200/200 | sps=  87 (sim=10.7s opt=36.5s) | win= 29.7% 3*= 21.9% kill= 40.9% ret= -1.74 | act(D/S/R)=6.9/6.9/3.3% | vloss=0.692 ev=+0.91 kl=0.0058 ent=0.186
+  >>> [EVAL perceiver_condmoe_large upd 200] SEEN(30): win=60% 3*=50% kill=72.3% ret=+4.97 | U-MAP(8): win=0% 3*=0% ret=-5.88 | 2x0SHOT(8): win=0% 3*=0% kill=15.3% ret=-7.00 | LOW3-4*(8): win=0% 3*=0% kill=26.4% ret=-6.40
+[perceiver_condmoe_large] Done in 6682.6s!
+=== FINISHED perceiver_condmoe_large in 6701.4s ===
+
+============================================================
+=== START loop_condmoe_large (updates=200, eval_every=50) ===
+============================================================
+V4.3 RUN: loop_condmoe_large | Params: 20.58M | LR: 0.00015 | Device: cuda | TrainStages: 30 | Unseen: 8 | LowRarityExam: True
+[loop_condmoe_large] upd   1/200 | sps=  71 (sim=15.1s opt=42.3s) | win=  0.0% 3*=  0.0% kill=  7.7% ret= -7.81 | act(D/S/R)=8.7/3.9/4.0% | vloss=2.419 ev=-0.00 kl=0.0053 ent=0.474
+[loop_condmoe_large] upd  10/200 | sps=  79 (sim=10.7s opt=41.3s) | win= 17.2% 3*=  4.7% kill= 28.3% ret= -4.67 | act(D/S/R)=7.0/6.2/2.1% | vloss=1.515 ev=+0.52 kl=0.0143 ent=0.364
+[loop_condmoe_large] upd  20/200 | sps= 176 (sim=11.6s opt=11.7s) | win= 21.9% 3*= 10.9% kill= 35.0% ret= -3.36 | act(D/S/R)=5.6/5.3/2.5% | vloss=0.695 ev=+0.91 kl=0.0158 ent=0.256
+[loop_condmoe_large] upd  30/200 | sps=  83 (sim=12.8s opt=36.8s) | win= 31.2% 3*= 15.6% kill= 51.0% ret= -1.22 | act(D/S/R)=4.7/7.2/0.4% | vloss=0.389 ev=+0.95 kl=0.0124 ent=0.168
+[loop_condmoe_large] upd  40/200 | sps= 264 (sim=11.6s opt=4.0s) | win= 28.1% 3*= 25.0% kill= 50.7% ret= -1.20 | act(D/S/R)=6.3/7.0/4.6% | vloss=0.959 ev=+0.90 kl=0.0089 ent=0.266
+[loop_condmoe_large] upd  50/200 | sps= 182 (sim=12.2s opt=10.3s) | win= 34.4% 3*= 21.9% kill= 55.9% ret= -0.31 | act(D/S/R)=5.0/7.5/0.2% | vloss=0.393 ev=+0.95 kl=0.0066 ent=0.156
+  >>> [EVAL loop_condmoe_large upd 50] SEEN(10): win=30% 3*=20% kill=49.5% ret=-0.96 | U-MAP(8): win=0% 3*=0% ret=-7.31 | 2x0SHOT(8): win=0% 3*=0% kill=11.1% ret=-7.46 | LOW3-4*(8): win=0% 3*=0% kill=11.8% ret=-7.51
+[loop_condmoe_large] upd  60/200 | sps= 126 (sim=12.7s opt=19.8s) | win= 25.0% 3*= 15.6% kill= 51.7% ret= -1.89 | act(D/S/R)=5.4/9.0/0.7% | vloss=0.611 ev=+0.92 kl=0.0149 ent=0.163
+[loop_condmoe_large] upd  70/200 | sps= 161 (sim=13.2s opt=12.3s) | win= 42.2% 3*= 20.3% kill= 59.0% ret= +0.32 | act(D/S/R)=4.6/8.5/0.3% | vloss=0.766 ev=+0.90 kl=0.0079 ent=0.127
+[loop_condmoe_large] upd  80/200 | sps=  89 (sim=13.1s opt=32.8s) | win= 32.8% 3*= 23.4% kill= 58.8% ret= -0.06 | act(D/S/R)=5.0/8.9/0.6% | vloss=0.904 ev=+0.90 kl=0.0112 ent=0.145
+[loop_condmoe_large] upd  90/200 | sps= 160 (sim=12.3s opt=13.3s) | win= 20.3% 3*= 17.2% kill= 49.2% ret= -2.53 | act(D/S/R)=6.0/6.6/1.5% | vloss=0.265 ev=+0.98 kl=0.0057 ent=0.169
+[loop_condmoe_large] upd 100/200 | sps= 154 (sim=12.0s opt=14.6s) | win= 14.1% 3*=  9.4% kill= 43.8% ret= -3.83 | act(D/S/R)=5.8/8.0/0.8% | vloss=0.272 ev=+0.97 kl=0.0103 ent=0.167
+  >>> [EVAL loop_condmoe_large upd 100] SEEN(10): win=20% 3*=20% kill=50.7% ret=-1.72 | U-MAP(8): win=0% 3*=0% ret=-7.23 | 2x0SHOT(8): win=0% 3*=0% kill=10.9% ret=-7.37 | LOW3-4*(8): win=0% 3*=0% kill=24.5% ret=-6.61
+[loop_condmoe_large] upd 110/200 | sps= 164 (sim=11.3s opt=13.7s) | win= 26.6% 3*= 18.8% kill= 52.9% ret= -1.31 | act(D/S/R)=5.4/6.2/1.4% | vloss=0.371 ev=+0.96 kl=0.0093 ent=0.171
+[loop_condmoe_large] upd 120/200 | sps=  90 (sim=12.1s opt=33.2s) | win= 26.6% 3*= 21.9% kill= 46.4% ret= -1.48 | act(D/S/R)=5.4/6.0/0.9% | vloss=0.342 ev=+0.96 kl=0.0118 ent=0.176
+[loop_condmoe_large] upd 130/200 | sps= 187 (sim=10.5s opt=11.4s) | win= 17.2% 3*= 15.6% kill= 34.9% ret= -3.60 | act(D/S/R)=7.1/4.8/2.8% | vloss=0.482 ev=+0.94 kl=0.0074 ent=0.216
+[loop_condmoe_large] upd 140/200 | sps=  94 (sim=11.0s opt=32.7s) | win= 18.8% 3*= 14.1% kill= 41.4% ret= -3.47 | act(D/S/R)=5.6/5.0/1.2% | vloss=0.555 ev=+0.94 kl=0.0113 ent=0.172
+[loop_condmoe_large] upd 150/200 | sps= 160 (sim=11.2s opt=14.4s) | win= 23.4% 3*= 12.5% kill= 47.5% ret= -2.54 | act(D/S/R)=5.9/5.9/1.9% | vloss=0.379 ev=+0.94 kl=0.0086 ent=0.189
+  >>> [EVAL loop_condmoe_large upd 150] SEEN(10): win=30% 3*=30% kill=49.5% ret=-0.38 | U-MAP(8): win=0% 3*=0% ret=-7.46 | 2x0SHOT(8): win=0% 3*=0% kill=8.7% ret=-7.53 | LOW3-4*(8): win=0% 3*=0% kill=22.3% ret=-6.73
+[loop_condmoe_large] upd 160/200 | sps= 147 (sim=11.3s opt=16.5s) | win= 17.2% 3*= 15.6% kill= 44.3% ret= -3.24 | act(D/S/R)=5.9/5.0/2.5% | vloss=0.403 ev=+0.97 kl=0.0081 ent=0.198
+[loop_condmoe_large] upd 170/200 | sps=  93 (sim=11.3s opt=32.9s) | win= 21.9% 3*= 15.6% kill= 47.3% ret= -2.35 | act(D/S/R)=6.1/6.1/1.7% | vloss=0.649 ev=+0.93 kl=0.0070 ent=0.193
+[loop_condmoe_large] upd 180/200 | sps=  84 (sim=11.7s opt=37.2s) | win= 10.9% 3*=  4.7% kill= 37.8% ret= -4.99 | act(D/S/R)=5.7/6.9/1.6% | vloss=0.572 ev=+0.88 kl=0.0086 ent=0.179
+[loop_condmoe_large] upd 190/200 | sps=  93 (sim=10.9s opt=33.0s) | win= 26.6% 3*= 18.8% kill= 51.6% ret= -1.34 | act(D/S/R)=5.8/6.2/1.5% | vloss=0.596 ev=+0.92 kl=0.0057 ent=0.174
+[loop_condmoe_large] upd 200/200 | sps=  92 (sim=11.3s opt=33.2s) | win= 21.9% 3*= 17.2% kill= 43.1% ret= -2.69 | act(D/S/R)=6.3/7.0/3.0% | vloss=0.547 ev=+0.94 kl=0.0083 ent=0.194
+  >>> [TTC loop_condmoe_large K=2] U-MAP: win=0% 3*=0% ret=-7.00 | 2x0SHOT: win=0% 3*=0% ret=-6.90 | LOW3-4*: win=0% 3*=0% ret=-6.44
+  >>> [TTC loop_condmoe_large K=4] U-MAP: win=0% 3*=0% ret=-7.27 | 2x0SHOT: win=0% 3*=0% ret=-7.30 | LOW3-4*: win=0% 3*=0% ret=-6.55
+  >>> [TTC loop_condmoe_large K=6] U-MAP: win=0% 3*=0% ret=-7.06 | 2x0SHOT: win=0% 3*=0% ret=-7.50 | LOW3-4*: win=0% 3*=0% ret=-6.82
+  >>> [EVAL loop_condmoe_large upd 200] SEEN(30): win=47% 3*=37% kill=60.9% ret=+2.22 | U-MAP(8): win=0% 3*=0% ret=-7.27 | 2x0SHOT(8): win=0% 3*=0% kill=11.2% ret=-7.30 | LOW3-4*(8): win=0% 3*=0% kill=22.6% ret=-6.59
+[loop_condmoe_large] Done in 7505.9s!
+=== FINISHED loop_condmoe_large in 7524.5s ===
+
+=== ALL MATRIX RUNS COMPLETE ===

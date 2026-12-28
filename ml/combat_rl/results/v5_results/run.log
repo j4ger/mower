@@ -1,0 +1,58 @@
+
+==================== START v5_perceiver_condmoe_large ====================
+V5 RUN: v5_perceiver_condmoe_large | Params: 31.52M | LR: 0.00015 | Device: cuda | TrainStages: 132 | UnseenV4: 8 + New: 8 | StartDiff: 0.72
+[v5_perceiver_condmoe_large] upd   1/300 diff=0.72 | sps= 148 (sim=11.5s opt=23.0s) | win= 12.7% 3*=  9.1% kill= 20.4% ret= -5.05 | act(D/S/R)=8.9/2.5/4.3% | vloss=2.793 ev=+0.00 kl=0.0048
+[v5_perceiver_condmoe_large] upd  10/300 diff=0.72 | sps= 334 (sim=8.2s opt=7.1s) | win= 29.7% 3*= 25.0% kill= 40.7% ret= -1.05 | act(D/S/R)=6.6/4.9/4.0% | vloss=1.205 ev=+0.83 kl=0.0130
+[v5_perceiver_condmoe_large] upd  20/300 diff=0.72 | sps= 286 (sim=9.0s opt=9.0s) | win= 57.8% 3*= 40.6% kill= 70.8% ret= +4.23 | act(D/S/R)=5.5/5.9/1.2% | vloss=0.861 ev=+0.89 kl=0.0065
+[v5_perceiver_condmoe_large] upd  30/300 diff=0.72 | sps= 318 (sim=8.7s opt=7.4s) | win= 39.1% 3*= 23.4% kill= 56.1% ret= +0.69 | act(D/S/R)=5.4/6.3/2.1% | vloss=0.825 ev=+0.90 kl=0.0105
+[v5_perceiver_condmoe_large] upd  40/300 diff=0.72 | sps= 304 (sim=9.0s opt=7.9s) | win= 45.3% 3*= 28.1% kill= 64.3% ret= +1.88 | act(D/S/R)=5.3/6.3/1.0% | vloss=1.031 ev=+0.91 kl=0.0102
+[v5_perceiver_condmoe_large] upd  50/300 diff=0.73 | sps= 333 (sim=9.3s opt=6.1s) | win= 42.2% 3*= 20.3% kill= 63.9% ret= +1.33 | act(D/S/R)=5.2/5.5/1.2% | vloss=0.636 ev=+0.92 kl=0.0077
+  >>> [EVAL v5_perceiver_condmoe_large upd 50 @100%stats] SEEN16: win=19% 3*=12% ret=-2.80 | U-V4(8): win=0% 3*=0% ret=-6.81 | U-NEW(8): win=0% ret=-6.61 | 2x0-V4(8): win=0% kill=11.1% | LOW3-4*(8): win=0% 3*=0% kill=13.4%
+[v5_perceiver_condmoe_large] upd  60/300 diff=0.75 | sps= 315 (sim=9.5s opt=6.8s) | win= 39.1% 3*= 20.3% kill= 58.0% ret= +0.17 | act(D/S/R)=5.1/5.4/0.4% | vloss=0.665 ev=+0.92 kl=0.0126
+[v5_perceiver_condmoe_large] upd  70/300 diff=0.77 | sps= 327 (sim=9.4s opt=6.3s) | win= 34.4% 3*= 21.9% kill= 53.8% ret= -0.14 | act(D/S/R)=5.6/6.2/1.4% | vloss=0.860 ev=+0.93 kl=0.0121
+[v5_perceiver_condmoe_large] upd  80/300 diff=0.79 | sps= 404 (sim=9.3s opt=3.4s) | win= 28.1% 3*= 23.4% kill= 55.3% ret= -0.35 | act(D/S/R)=5.2/5.7/1.3% | vloss=0.475 ev=+0.96 kl=0.0089
+[v5_perceiver_condmoe_large] upd  90/300 diff=0.81 | sps= 295 (sim=9.7s opt=7.6s) | win= 37.5% 3*= 31.2% kill= 61.0% ret= +1.10 | act(D/S/R)=4.8/3.3/1.0% | vloss=0.504 ev=+0.96 kl=0.0113
+[v5_perceiver_condmoe_large] upd 100/300 diff=0.83 | sps= 266 (sim=9.3s opt=10.0s) | win= 39.1% 3*= 31.2% kill= 59.7% ret= +1.11 | act(D/S/R)=5.8/4.3/1.4% | vloss=0.983 ev=+0.90 kl=0.0103
+  >>> [EVAL v5_perceiver_condmoe_large upd 100 @100%stats] SEEN16: win=44% 3*=31% ret=+2.04 | U-V4(8): win=25% 3*=0% ret=-2.58 | U-NEW(8): win=25% ret=-3.15 | 2x0-V4(8): win=0% kill=13.9% | LOW3-4*(8): win=0% 3*=0% kill=21.8%
+[v5_perceiver_condmoe_large] upd 110/300 diff=0.85 | sps= 212 (sim=9.7s opt=14.5s) | win= 34.4% 3*= 23.4% kill= 54.0% ret= -0.19 | act(D/S/R)=5.7/4.9/0.7% | vloss=0.321 ev=+0.97 kl=0.0121
+[v5_perceiver_condmoe_large] upd 120/300 diff=0.88 | sps= 252 (sim=9.5s opt=10.8s) | win= 25.0% 3*= 15.6% kill= 48.6% ret= -2.03 | act(D/S/R)=5.4/6.1/1.0% | vloss=0.669 ev=+0.94 kl=0.0111
+[v5_perceiver_condmoe_large] upd 130/300 diff=0.90 | sps= 278 (sim=9.5s opt=9.0s) | win= 35.9% 3*= 28.1% kill= 61.1% ret= +0.55 | act(D/S/R)=4.8/6.2/0.3% | vloss=0.384 ev=+0.96 kl=0.0088
+[v5_perceiver_condmoe_large] upd 140/300 diff=0.92 | sps= 298 (sim=9.3s opt=7.9s) | win= 34.4% 3*= 29.7% kill= 57.9% ret= +0.41 | act(D/S/R)=5.6/6.3/0.9% | vloss=0.430 ev=+0.96 kl=0.0097
+[v5_perceiver_condmoe_large] upd 150/300 diff=0.94 | sps= 311 (sim=9.6s opt=6.8s) | win= 25.0% 3*= 21.9% kill= 44.7% ret= -1.82 | act(D/S/R)=6.3/5.4/2.3% | vloss=0.431 ev=+0.97 kl=0.0069
+  >>> [EVAL v5_perceiver_condmoe_large upd 150 @100%stats] SEEN16: win=44% 3*=19% ret=+1.04 | U-V4(8): win=12% 3*=12% ret=-2.73 | U-NEW(8): win=12% ret=-4.58 | 2x0-V4(8): win=0% kill=12.3% | LOW3-4*(8): win=0% 3*=0% kill=19.2%
+[v5_perceiver_condmoe_large] upd 160/300 diff=0.96 | sps= 330 (sim=9.7s opt=5.8s) | win= 23.4% 3*= 18.8% kill= 44.5% ret= -2.25 | act(D/S/R)=5.8/5.4/0.9% | vloss=0.356 ev=+0.95 kl=0.0063
+[v5_perceiver_condmoe_large] upd 170/300 diff=0.98 | sps= 307 (sim=9.5s opt=7.1s) | win= 17.2% 3*= 15.6% kill= 36.4% ret= -3.46 | act(D/S/R)=6.8/4.1/3.5% | vloss=0.219 ev=+0.98 kl=0.0109
+[v5_perceiver_condmoe_large] upd 180/300 diff=1.00 | sps= 217 (sim=10.4s opt=13.2s) | win= 34.4% 3*= 20.3% kill= 56.3% ret= -0.22 | act(D/S/R)=5.4/6.3/0.9% | vloss=0.412 ev=+0.97 kl=0.0074
+[v5_perceiver_condmoe_large] upd 190/300 diff=1.00 | sps= 401 (sim=9.9s opt=2.9s) | win= 10.9% 3*=  3.1% kill= 45.8% ret= -4.26 | act(D/S/R)=5.9/6.2/2.4% | vloss=0.726 ev=+0.77 kl=0.0056
+[v5_perceiver_condmoe_large] upd 200/300 diff=1.00 | sps= 190 (sim=9.3s opt=17.7s) | win= 34.4% 3*= 21.9% kill= 56.7% ret= -0.13 | act(D/S/R)=5.3/5.6/1.3% | vloss=0.550 ev=+0.92 kl=0.0117
+  >>> [EVAL v5_perceiver_condmoe_large upd 200 @100%stats] SEEN16: win=31% 3*=19% ret=-0.02 | U-V4(8): win=0% 3*=0% ret=-6.63 | U-NEW(8): win=12% ret=-2.79 | 2x0-V4(8): win=0% kill=15.2% | LOW3-4*(8): win=0% 3*=0% kill=21.0%
+[v5_perceiver_condmoe_large] upd 210/300 diff=1.00 | sps= 191 (sim=8.4s opt=18.4s) | win= 28.1% 3*= 23.4% kill= 39.8% ret= -1.85 | act(D/S/R)=7.4/3.8/5.4% | vloss=0.515 ev=+0.96 kl=0.0098
+[v5_perceiver_condmoe_large] upd 220/300 diff=1.00 | sps= 269 (sim=8.8s opt=10.3s) | win= 42.2% 3*= 31.2% kill= 56.6% ret= +1.22 | act(D/S/R)=5.9/5.4/1.5% | vloss=0.423 ev=+0.98 kl=0.0064
+[v5_perceiver_condmoe_large] upd 230/300 diff=1.00 | sps= 213 (sim=9.5s opt=14.5s) | win= 12.5% 3*=  6.2% kill= 43.3% ret= -3.74 | act(D/S/R)=6.6/5.3/2.8% | vloss=0.795 ev=+0.92 kl=0.0125
+[v5_perceiver_condmoe_large] upd 240/300 diff=1.00 | sps= 263 (sim=10.5s opt=8.9s) | win= 34.4% 3*=  1.6% kill= 59.5% ret= -1.18 | act(D/S/R)=6.4/4.9/2.8% | vloss=0.534 ev=+0.82 kl=0.0079
+[v5_perceiver_condmoe_large] upd 250/300 diff=1.00 | sps= 180 (sim=9.0s opt=19.5s) | win= 20.3% 3*=  1.6% kill= 41.2% ret= -3.65 | act(D/S/R)=7.0/4.0/3.9% | vloss=0.465 ev=+0.86 kl=0.0116
+  >>> [EVAL v5_perceiver_condmoe_large upd 250 @100%stats] SEEN16: win=38% 3*=12% ret=+0.27 | U-V4(8): win=0% 3*=0% ret=-5.64 | U-NEW(8): win=0% ret=-6.51 | 2x0-V4(8): win=0% kill=15.0% | LOW3-4*(8): win=0% 3*=0% kill=26.8%
+[v5_perceiver_condmoe_large] upd 260/300 diff=1.00 | sps= 184 (sim=8.6s opt=19.2s) | win= 23.4% 3*=  9.4% kill= 34.1% ret= -3.55 | act(D/S/R)=7.7/3.3/4.9% | vloss=0.350 ev=+0.96 kl=0.0117
+[v5_perceiver_condmoe_large] upd 270/300 diff=1.00 | sps= 174 (sim=8.4s opt=21.1s) | win= 43.8% 3*= 28.1% kill= 47.5% ret= +0.66 | act(D/S/R)=7.4/3.5/3.7% | vloss=0.369 ev=+0.97 kl=0.0106
+[v5_perceiver_condmoe_large] upd 280/300 diff=1.00 | sps= 167 (sim=9.6s opt=21.0s) | win= 31.2% 3*= 21.9% kill= 49.8% ret= -1.12 | act(D/S/R)=6.2/4.2/2.6% | vloss=0.217 ev=+0.99 kl=0.0114
+[v5_perceiver_condmoe_large] upd 290/300 diff=1.00 | sps= 172 (sim=8.8s opt=21.0s) | win= 10.9% 3*=  9.4% kill= 32.9% ret= -4.63 | act(D/S/R)=7.4/3.4/4.4% | vloss=0.639 ev=+0.93 kl=0.0089
+[v5_perceiver_condmoe_large] upd 300/300 diff=1.00 | sps= 225 (sim=9.6s opt=13.2s) | win= 18.8% 3*= 12.5% kill= 42.1% ret= -3.24 | act(D/S/R)=7.1/2.9/3.2% | vloss=0.261 ev=+0.97 kl=0.0075
+  >>> [EVAL v5_perceiver_condmoe_large upd 300 @100%stats] SEEN16: win=12% 3*=6% ret=-2.79 | U-V4(8): win=0% 3*=0% ret=-6.51 | U-NEW(8): win=0% ret=-6.54 | 2x0-V4(8): win=0% kill=23.0% | LOW3-4*(8): win=0% 3*=0% kill=19.0%
+[v5_perceiver_condmoe_large] Done in 6870.3s!
+==================== END v5_perceiver_condmoe_large rc=0 in 114.7m ====================
+
+==================== START v5_perceiver_condmoe_xl ====================
+V5 OVERRIDE (xl): {'workers': 12, 'envs_per_worker': 6, 'updates': 250, 'eval_every': 50, 'minibatch': 256, 'target_kl': 0.02, 'compile': True}
+W1228 10:21:42.890000 32133 torch/_inductor/utils.py:1806] [0/0_1] Not enough SMs to use max_autotune_gemm mode
+V5 COMPILE: torch.compile(dynamic=True) verified & warmed up on encoder!
+V5 RUN: v5_perceiver_condmoe_xl | Params: 60.16M | LR: 0.00012 | Device: cuda | TrainStages: 132 | UnseenV4: 8 + New: 8 | StartDiff: 0.72
+[v5_perceiver_condmoe_xl] upd   1/250 diff=0.72 | sps=  37 (sim=81.1s opt=166.2s) | win=  9.4% 3*=  3.1% kill= 18.7% ret= -5.70 | act(D/S/R)=8.9/2.8/4.9% | vloss=2.036 ev=-0.01 kl=0.0049
+[v5_perceiver_condmoe_xl] upd  10/250 diff=0.72 | sps= 356 (sim=13.0s opt=12.9s) | win= 62.5% 3*= 28.1% kill= 70.7% ret= +3.62 | act(D/S/R)=5.3/5.3/1.1% | vloss=0.986 ev=+0.77 kl=0.0109
+[v5_perceiver_condmoe_xl] upd  20/250 diff=0.72 | sps= 568 (sim=13.5s opt=2.7s) | win= 57.8% 3*= 40.6% kill= 69.9% ret= +4.50 | act(D/S/R)=4.7/6.4/0.3% | vloss=0.811 ev=+0.88 kl=0.0040
+[v5_perceiver_condmoe_xl] upd  30/250 diff=0.72 | sps= 257 (sim=13.6s opt=22.2s) | win= 62.5% 3*= 35.9% kill= 78.2% ret= +4.93 | act(D/S/R)=4.4/6.4/0.0% | vloss=0.776 ev=+0.87 kl=0.0088
+[v5_perceiver_condmoe_xl] upd  40/250 diff=0.73 | sps= 309 (sim=13.6s opt=16.2s) | win= 50.0% 3*= 42.2% kill= 68.5% ret= +3.06 | act(D/S/R)=4.9/5.1/1.4% | vloss=0.648 ev=+0.93 kl=0.0107
+[v5_perceiver_condmoe_xl] upd  50/250 diff=0.74 | sps= 306 (sim=13.6s opt=16.5s) | win= 59.4% 3*= 32.8% kill= 71.8% ret= +3.90 | act(D/S/R)=4.1/4.8/0.4% | vloss=0.692 ev=+0.93 kl=0.0088
+  >>> [EVAL v5_perceiver_condmoe_xl upd 50 @100%stats] SEEN16: win=25% 3*=12% ret=-2.16 | U-V4(8): win=0% 3*=0% ret=-5.65 | U-NEW(8): win=0% ret=-6.98 | 2x0-V4(8): win=0% kill=13.7% | LOW3-4*(8): win=0% 3*=0% kill=20.0%
+[v5_perceiver_condmoe_xl] upd  60/250 diff=0.76 | sps= 321 (sim=13.4s opt=15.3s) | win= 54.7% 3*= 34.4% kill= 68.9% ret= +3.68 | act(D/S/R)=4.6/6.1/0.3% | vloss=0.480 ev=+0.95 kl=0.0090
+[v5_perceiver_condmoe_xl] upd  70/250 diff=0.78 | sps= 370 (sim=14.7s opt=10.2s) | win= 56.2% 3*= 34.4% kill= 70.2% ret= +3.69 | act(D/S/R)=4.8/6.2/0.1% | vloss=0.708 ev=+0.93 kl=0.0052
+[v5_perceiver_condmoe_xl] upd  80/250 diff=0.80 | sps= 443 (sim=13.4s opt=7.4s) | win= 53.1% 3*= 31.2% kill= 69.0% ret= +3.55 | act(D/S/R)=4.3/5.3/0.1% | vloss=0.581 ev=+0.94 kl=0.0074
