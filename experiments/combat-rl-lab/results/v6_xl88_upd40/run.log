@@ -1,0 +1,27 @@
+
+==================== START v6_xl88_bc_mem_sil ====================
+V6 INIT: v6_xl88_mem | Params: 90.88M | LR: 8.5e-05 | Device: cuda | AMP: torch.bfloat16
+W1228 12:35:31.029000 66004 torch/_inductor/utils.py:1806] [0/0_1] Not enough SMs to use max_autotune_gemm mode
+V6 COMPILE: torch.compile(dynamic=True) verified & warmed up on parallel backbone!
+
+=== STAGE 1: WEIGHTED BC PRETRAINING (10 rounds x 64 augmented 3* human eps) ===
+  [BC rnd  1/10] chunks= 626 (gen=19.8s opt=189.3s) | bc_loss=4.061 vloss=2.559 | acc_all= 73.4% deploy_rec= 97.5%
+  [BC rnd  2/10] chunks= 652 (gen=20.1s opt=53.1s) | bc_loss=4.026 vloss=1.007 | acc_all= 73.2% deploy_rec=100.0%
+  [BC rnd  3/10] chunks= 642 (gen=14.7s opt=14.1s) | bc_loss=4.088 vloss=0.935 | acc_all= 74.6% deploy_rec= 88.6%
+  [BC rnd  4/10] chunks= 659 (gen=13.2s opt=14.5s) | bc_loss=3.676 vloss=0.581 | acc_all= 83.5% deploy_rec= 94.2%
+  [BC rnd  5/10] chunks= 608 (gen=14.4s opt=13.2s) | bc_loss=3.703 vloss=0.362 | acc_all= 83.9% deploy_rec= 93.7%
+  [BC rnd  6/10] chunks= 660 (gen=13.7s opt=14.5s) | bc_loss=3.642 vloss=0.506 | acc_all= 78.8% deploy_rec= 92.9%
+  [BC rnd  7/10] chunks= 629 (gen=12.4s opt=13.8s) | bc_loss=3.868 vloss=0.370 | acc_all= 84.9% deploy_rec= 88.0%
+  [BC rnd  8/10] chunks= 614 (gen=14.3s opt=13.5s) | bc_loss=3.448 vloss=0.342 | acc_all= 86.7% deploy_rec= 90.4%
+  [BC rnd  9/10] chunks= 606 (gen=11.8s opt=13.2s) | bc_loss=3.317 vloss=0.321 | acc_all= 85.3% deploy_rec= 91.9%
+  [BC rnd 10/10] chunks= 586 (gen=12.8s opt=12.8s) | bc_loss=3.224 vloss=0.345 | acc_all= 80.0% deploy_rec= 87.9%
+=== STAGE 1 COMPLETE | SIL pre-seeded: {'stages_covered': 60, 'total_chunks': 506} ===
+  >>> [EVAL v6_xl88_mem upd 0 (PURE BC) @100%stats] SEEN16: win=19% 3*=19% ret=-2.33 | U-V4(8): win=0% 3*=0% ret=-6.51 | U-NEW(8): win=12% ret=-4.70 | 2x0-V4: kill=9.2% | LOW3-4*: win=0% kill=16.8%
+[v6_xl88_mem|WARM] upd   1/200 diff=0.80 | sps=  77 (sim=71.7s opt=47.4s) | win= 19.0% 3*= 15.5% kill= 29.5% ret= -3.09 | act(D/S/R)=7.3/4.8/0.9% | vloss=2.805 ev=+0.19 kl=0.0000 sil=506
+[v6_xl88_mem|PPO ] upd   6/200 diff=0.80 | sps= 161 (sim=14.3s opt=42.8s) | win= 35.9% 3*= 23.4% kill= 48.3% ret= -0.08 | act(D/S/R)=5.3/4.9/1.0% | vloss=2.764 ev=+0.39 kl=0.0094 sil=506
+[v6_xl88_mem|PPO ] upd  10/200 diff=0.80 | sps= 237 (sim=13.9s opt=25.0s) | win= 48.4% 3*= 34.4% kill= 64.5% ret= +2.66 | act(D/S/R)=5.0/5.5/0.2% | vloss=2.130 ev=+0.55 kl=0.0060 sil=506
+[v6_xl88_mem|PPO ] upd  20/200 diff=0.80 | sps= 196 (sim=15.2s opt=31.8s) | win= 57.8% 3*= 31.2% kill= 71.3% ret= +3.57 | act(D/S/R)=4.9/6.5/0.2% | vloss=1.276 ev=+0.75 kl=0.0055 sil=506
+[v6_xl88_mem|PPO ] upd  30/200 diff=0.81 | sps= 223 (sim=14.8s opt=26.6s) | win= 54.7% 3*= 42.2% kill= 78.3% ret= +4.49 | act(D/S/R)=4.8/6.0/0.1% | vloss=1.164 ev=+0.83 kl=0.0037 sil=506
+[v6_xl88_mem|PPO ] upd  40/200 diff=0.83 | sps= 205 (sim=14.7s opt=30.3s) | win= 50.0% 3*= 26.6% kill= 69.4% ret= +2.55 | act(D/S/R)=4.8/6.8/0.1% | vloss=0.829 ev=+0.87 kl=0.0049 sil=506
+  >>> [EVAL v6_xl88_mem upd 40 @100%stats] SEEN16: win=19% 3*=6% ret=-2.43 | U-V4(8): win=25% 3*=12% ret=-1.77 | U-NEW(8): win=25% ret=-2.77 | 2x0-V4: kill=15.8% | LOW3-4*: win=0% 3*=0% kill=16.4%
+[v6_xl88_mem|PPO ] upd  50/200 diff=0.85 | sps= 182 (sim=15.0s opt=35.7s) | win= 43.8% 3*= 26.6% kill= 67.4% ret= +2.05 | act(D/S/R)=4.7/6.0/0.1% | vloss=1.051 ev=+0.85 kl=0.0049 sil=506
