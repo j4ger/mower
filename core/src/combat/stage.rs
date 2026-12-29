@@ -1,0 +1,1269 @@
+//! 关卡地形预设（`StagePreset`）、MIT 3D 透视相机投影（`CameraProjection`）与静态 BFS 距离场。
+//!
+//! 为什么把关卡拓扑与 3D 投影独立成纯 MIT 模块：
+//! - 3D 透视矩阵（`matrix_p * matrix_x * T(-view)` + 宽窄屏 `adapter`）源自 MIT 协议的 `Arknights-Tile-Pos`，
+//!   可按实际地块高度 `z = height * -0.4` 将 `(row, col)` 像素级投影至任意宽高比屏幕；
+//! - V7 策略模型使用自下而上（`bottom_up`：`r=0` 为底行、`r=rows-1` 为顶行）行序，而屏幕像素与
+//!   `Arknights-Tile-Pos` JSON 使用自上而下（`top_down`）行序，本模块提供显式互逆换算 `to_screen_row` /
+//!   `from_screen_row`，确保规划器与幽灵覆层永不上下颠倒；
+//! - 仅在关卡加载时预计算一次静态 BFS 距离场（`dist_to_goal` / `dist_to_spawn`）与通道掩码，
+//!   4 FPS 推理热循环零重算、零堆分配。
+
+use std::collections::VecDeque;
+
+use serde::{Deserialize, Serialize};
+
+use crate::combat::backend::{V7_GRID_H_PAD, V7_GRID_W_PAD};
+use crate::combat::geometry::{sanitize_norm, GridSpec, TileProjectionTable};
+use crate::combat::types::{CombatError, NormRect};
+
+/// 关卡行坐标原点约定。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowOrigin {
+    /// `r = 0` 为棋盘视觉底行，`r = rows - 1` 为视觉顶行（V7 模型原生坐标系）。
+    #[default]
+    BottomUp,
+    /// `r = 0` 为棋盘视觉顶行，`r = rows - 1` 为视觉底行（屏幕/TilePos JSON 坐标系）。
+    TopDown,
+}
+
+/// 地块可部署类型。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildableKind {
+    #[default]
+    None,
+    Melee,
+    Ranged,
+    All,
+}
+
+impl BuildableKind {
+    #[inline]
+    pub fn allows_melee(self) -> bool {
+        matches!(self, BuildableKind::Melee | BuildableKind::All)
+    }
+
+    #[inline]
+    pub fn allows_ranged(self) -> bool {
+        matches!(self, BuildableKind::Ranged | BuildableKind::All)
+    }
+}
+
+/// 单个棋盘地块静态描述。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageTilePreset {
+    pub row: u8,
+    pub col: u8,
+    /// `0` = 地面（`z = 0.0`），`1` = 高台（`z = -0.4`）。
+    pub height: u8,
+    pub buildable: BuildableKind,
+    /// 标准地块键：`"tile_road"` / `"tile_wall"` / `"tile_floor"` / `"tile_forbidden"` /
+    /// `"tile_start"` / `"tile_end"` / `"tile_flystart"`（亦兼容去掉 `tile_` 前缀的简写）。
+    pub tile_key: String,
+}
+
+impl StageTilePreset {
+    #[inline]
+    pub fn is_start(&self) -> bool {
+        self.tile_key == "tile_start" || self.tile_key == "start"
+    }
+
+    #[inline]
+    pub fn is_end(&self) -> bool {
+        self.tile_key == "tile_end" || self.tile_key == "end"
+    }
+
+    #[inline]
+    pub fn is_fly_start(&self) -> bool {
+        self.tile_key == "tile_flystart" || self.tile_key == "flystart"
+    }
+
+    #[inline]
+    pub fn is_walkable_ground(&self) -> bool {
+        if self.height > 0 {
+            return false;
+        }
+        matches!(
+            self.tile_key.as_str(),
+            "tile_road" | "road" | "tile_start" | "start" | "tile_end" | "end" | "tile_floor" | "floor"
+        ) || self.buildable.allows_melee()
+    }
+}
+
+fn default_block_cnt() -> f32 {
+    1.0
+}
+fn default_atk() -> f32 {
+    500.0
+}
+fn default_def() -> f32 {
+    200.0
+}
+fn default_max_hp() -> f32 {
+    1800.0
+}
+fn default_bat() -> f32 {
+    1.05
+}
+fn default_true() -> bool {
+    true
+}
+fn default_skill_dps_mult() -> f32 {
+    1.8
+}
+fn default_skill_uptime() -> f32 {
+    0.35
+}
+fn default_skill_cost() -> f32 {
+    25.0
+}
+fn default_melee_range() -> Vec<[i8; 2]> {
+    vec![[0, 0], [1, 0]]
+}
+
+/// 编队槽位静态先验（严格映射至 V7 `squad[8, 37]` 前 26 维静态特征与 4 向射程表）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SquadSlotPreset {
+    pub role: String,
+    pub cost: f32,
+    pub is_melee: bool,
+    pub is_ranged: bool,
+    #[serde(default)]
+    pub is_arts: bool,
+    #[serde(default)]
+    pub is_heal_pure: bool,
+    #[serde(default)]
+    pub is_vanguard: bool,
+    #[serde(default)]
+    pub is_fast_redeploy: bool,
+    #[serde(default = "default_block_cnt")]
+    pub block_cnt: f32,
+    #[serde(default = "default_atk")]
+    pub atk: f32,
+    #[serde(default = "default_def")]
+    pub def: f32,
+    #[serde(default)]
+    pub res: f32,
+    #[serde(default = "default_max_hp")]
+    pub max_hp: f32,
+    #[serde(default = "default_bat")]
+    pub base_attack_time: f32,
+    #[serde(default = "default_true")]
+    pub is_manual: bool,
+    #[serde(default)]
+    pub can_stop: bool,
+    #[serde(default)]
+    pub can_hit_air: bool,
+    #[serde(default)]
+    pub is_aoe: bool,
+    #[serde(default)]
+    pub drops_block_on_skill: bool,
+    #[serde(default)]
+    pub has_heal_skill_or_trait: bool,
+    #[serde(default)]
+    pub is_unhealable_or_self_sustain: bool,
+    #[serde(default)]
+    pub is_dp_generator: bool,
+    #[serde(default = "default_skill_dps_mult")]
+    pub skill_dps_mult: f32,
+    #[serde(default = "default_skill_uptime")]
+    pub skill_cycle_uptime: f32,
+    #[serde(default)]
+    pub skill_expands_range: bool,
+    #[serde(default = "default_skill_cost")]
+    pub skill_cost: f32,
+    /// 面向 RIGHT (`dir = 1`) 时的攻击/治疗相对格点 `[dx, dy]`（`+dx` 向前、`+dy` 向上）。
+    #[serde(default = "default_melee_range")]
+    pub range_offsets: Vec<[i8; 2]>,
+}
+
+impl SquadSlotPreset {
+    /// 按 V7 训练契约编码 26 维静态干员特征（`obs_encoder_v7.mjs` `OP_STATIC_DIM = 26`）。
+    pub fn to_v7_static_feats(&self) -> [f32; 26] {
+        let bat = self.base_attack_time.max(0.4);
+        let dps_norm = ((self.atk / bat) / 1000.0).clamp(0.0, 2.5);
+        let max_dx = self
+            .range_offsets
+            .iter()
+            .map(|o| o[0].max(0) as f32)
+            .fold(0.0f32, f32::max);
+        let range_len = self.range_offsets.len().max(1) as f32;
+
+        [
+            (self.cost / 35.0).clamp(0.0, 2.0),                     // 0: cost
+            if self.is_melee { 1.0 } else { 0.0 },                  // 1: is_melee
+            if self.is_ranged { 1.0 } else { 0.0 },                 // 2: is_ranged
+            if self.is_arts { 1.0 } else { 0.0 },                   // 3: is_arts
+            if self.is_heal_pure { 1.0 } else { 0.0 },              // 4: is_heal_pure
+            if self.is_vanguard { 1.0 } else { 0.0 },               // 5: is_vanguard
+            if self.is_fast_redeploy { 1.0 } else { 0.0 },          // 6: is_fast_redeploy
+            (self.block_cnt / 3.0).clamp(0.0, 2.0),                 // 7: block_cnt / 3
+            (self.atk / 1000.0).clamp(0.0, 3.0),                    // 8: atk / 1000
+            (self.def / 1000.0).clamp(0.0, 3.0),                    // 9: def / 1000
+            (self.res / 50.0).clamp(0.0, 2.0),                      // 10: res / 50
+            (range_len / 12.0).min(1.5),                            // 11: range_len / 12
+            if self.is_manual { 1.0 } else { 0.0 },                 // 12: is_manual
+            if self.can_stop { 1.0 } else { 0.0 },                  // 13: can_stop
+            (self.max_hp / 4000.0).clamp(0.0, 2.5),                 // 14: max_hp / 4000
+            dps_norm,                                               // 15: dps_norm
+            if self.can_hit_air { 1.0 } else { 0.0 },               // 16: can_hit_air
+            if self.is_aoe { 1.0 } else { 0.0 },                    // 17: is_aoe
+            if self.drops_block_on_skill { 1.0 } else { 0.0 },      // 18: drops_block_on_skill
+            if self.has_heal_skill_or_trait { 1.0 } else { 0.0 },   // 19: has_heal_skill_or_trait
+            if self.is_unhealable_or_self_sustain { 1.0 } else { 0.0 }, // 20: self_sustain
+            if self.is_dp_generator { 1.0 } else { 0.0 },           // 21: is_dp_generator
+            (self.skill_dps_mult.clamp(1.0, 5.0) / 5.0),            // 22: skill_dps_mult_est
+            self.skill_cycle_uptime.clamp(0.0, 1.0),                // 23: skill_cycle_uptime
+            (max_dx / 5.0).min(1.5),                                // 24: range_depth_norm
+            if self.skill_expands_range { 1.0 } else { 0.0 },       // 25: skill_expands_range
+        ]
+    }
+
+    /// 8 槽位通用标准编队先验（先锋/狙击/术师/近卫/重装/医疗/辅助/特种），当预设未显式提供时兜底。
+    pub fn standard_8op_defaults() -> Vec<Self> {
+        vec![
+            Self {
+                role: "vanguard".into(),
+                cost: 10.0,
+                is_melee: true,
+                is_ranged: false,
+                is_arts: false,
+                is_heal_pure: false,
+                is_vanguard: true,
+                is_fast_redeploy: false,
+                block_cnt: 2.0,
+                atk: 520.0,
+                def: 340.0,
+                res: 0.0,
+                max_hp: 1900.0,
+                base_attack_time: 1.05,
+                is_manual: true,
+                can_stop: false,
+                can_hit_air: false,
+                is_aoe: false,
+                drops_block_on_skill: false,
+                has_heal_skill_or_trait: false,
+                is_unhealable_or_self_sustain: false,
+                is_dp_generator: true,
+                skill_dps_mult: 1.5,
+                skill_cycle_uptime: 0.25,
+                skill_expands_range: false,
+                skill_cost: 22.0,
+                range_offsets: vec![[0, 0], [1, 0]],
+            },
+            Self {
+                role: "sniper".into(),
+                cost: 13.0,
+                is_melee: false,
+                is_ranged: true,
+                is_arts: false,
+                is_heal_pure: false,
+                is_vanguard: false,
+                is_fast_redeploy: false,
+                block_cnt: 1.0,
+                atk: 620.0,
+                def: 150.0,
+                res: 0.0,
+                max_hp: 1550.0,
+                base_attack_time: 1.0,
+                is_manual: true,
+                can_stop: false,
+                can_hit_air: true,
+                is_aoe: false,
+                drops_block_on_skill: false,
+                has_heal_skill_or_trait: false,
+                is_unhealable_or_self_sustain: false,
+                is_dp_generator: false,
+                skill_dps_mult: 2.4,
+                skill_cycle_uptime: 0.38,
+                skill_expands_range: false,
+                skill_cost: 30.0,
+                range_offsets: vec![
+                    [0, -1], [0, 0], [0, 1],
+                    [1, -1], [1, 0], [1, 1],
+                    [2, -1], [2, 0], [2, 1],
+                    [3, -1], [3, 0], [3, 1],
+                ],
+            },
+            Self {
+                role: "caster".into(),
+                cost: 20.0,
+                is_melee: false,
+                is_ranged: true,
+                is_arts: true,
+                is_heal_pure: false,
+                is_vanguard: false,
+                is_fast_redeploy: false,
+                block_cnt: 1.0,
+                atk: 710.0,
+                def: 130.0,
+                res: 20.0,
+                max_hp: 1650.0,
+                base_attack_time: 1.6,
+                is_manual: true,
+                can_stop: false,
+                can_hit_air: true,
+                is_aoe: true,
+                drops_block_on_skill: false,
+                has_heal_skill_or_trait: false,
+                is_unhealable_or_self_sustain: false,
+                is_dp_generator: false,
+                skill_dps_mult: 2.8,
+                skill_cycle_uptime: 0.32,
+                skill_expands_range: false,
+                skill_cost: 35.0,
+                range_offsets: vec![
+                    [0, -1], [0, 0], [0, 1],
+                    [1, -1], [1, 0], [1, 1],
+                    [2, -1], [2, 0], [2, 1],
+                    [3, 0],
+                ],
+            },
+            Self {
+                role: "guard".into(),
+                cost: 18.0,
+                is_melee: true,
+                is_ranged: false,
+                is_arts: false,
+                is_heal_pure: false,
+                is_vanguard: false,
+                is_fast_redeploy: false,
+                block_cnt: 2.0,
+                atk: 780.0,
+                def: 390.0,
+                res: 10.0,
+                max_hp: 2650.0,
+                base_attack_time: 1.3,
+                is_manual: true,
+                can_stop: false,
+                can_hit_air: true,
+                is_aoe: true,
+                drops_block_on_skill: false,
+                has_heal_skill_or_trait: false,
+                is_unhealable_or_self_sustain: false,
+                is_dp_generator: false,
+                skill_dps_mult: 3.0,
+                skill_cycle_uptime: 0.35,
+                skill_expands_range: true,
+                skill_cost: 35.0,
+                range_offsets: vec![[0, 0], [1, 0], [2, 0], [1, -1], [1, 1]],
+            },
+            Self {
+                role: "defender".into(),
+                cost: 21.0,
+                is_melee: true,
+                is_ranged: false,
+                is_arts: false,
+                is_heal_pure: false,
+                is_vanguard: false,
+                is_fast_redeploy: false,
+                block_cnt: 3.0,
+                atk: 460.0,
+                def: 680.0,
+                res: 10.0,
+                max_hp: 3300.0,
+                base_attack_time: 1.2,
+                is_manual: true,
+                can_stop: false,
+                can_hit_air: false,
+                is_aoe: false,
+                drops_block_on_skill: false,
+                has_heal_skill_or_trait: true,
+                is_unhealable_or_self_sustain: false,
+                is_dp_generator: false,
+                skill_dps_mult: 1.4,
+                skill_cycle_uptime: 0.40,
+                skill_expands_range: false,
+                skill_cost: 30.0,
+                range_offsets: vec![[0, 0]],
+            },
+            Self {
+                role: "medic".into(),
+                cost: 18.0,
+                is_melee: false,
+                is_ranged: true,
+                is_arts: false,
+                is_heal_pure: true,
+                is_vanguard: false,
+                is_fast_redeploy: false,
+                block_cnt: 1.0,
+                atk: 540.0,
+                def: 150.0,
+                res: 0.0,
+                max_hp: 1550.0,
+                base_attack_time: 2.85,
+                is_manual: true,
+                can_stop: false,
+                can_hit_air: false,
+                is_aoe: false,
+                drops_block_on_skill: false,
+                has_heal_skill_or_trait: true,
+                is_unhealable_or_self_sustain: false,
+                is_dp_generator: false,
+                skill_dps_mult: 1.8,
+                skill_cycle_uptime: 0.35,
+                skill_expands_range: false,
+                skill_cost: 35.0,
+                range_offsets: vec![
+                    [0, -1], [0, 0], [0, 1],
+                    [1, -1], [1, 0], [1, 1],
+                    [2, -1], [2, 0], [2, 1],
+                    [3, -1], [3, 0], [3, 1],
+                ],
+            },
+            Self {
+                role: "supporter".into(),
+                cost: 15.0,
+                is_melee: false,
+                is_ranged: true,
+                is_arts: true,
+                is_heal_pure: false,
+                is_vanguard: false,
+                is_fast_redeploy: false,
+                block_cnt: 1.0,
+                atk: 560.0,
+                def: 130.0,
+                res: 25.0,
+                max_hp: 1480.0,
+                base_attack_time: 1.9,
+                is_manual: true,
+                can_stop: false,
+                can_hit_air: true,
+                is_aoe: false,
+                drops_block_on_skill: false,
+                has_heal_skill_or_trait: false,
+                is_unhealable_or_self_sustain: false,
+                is_dp_generator: false,
+                skill_dps_mult: 2.0,
+                skill_cycle_uptime: 0.30,
+                skill_expands_range: false,
+                skill_cost: 30.0,
+                range_offsets: vec![
+                    [0, -1], [0, 0], [0, 1],
+                    [1, -1], [1, 0], [1, 1],
+                    [2, -1], [2, 0], [2, 1],
+                    [3, 0],
+                ],
+            },
+            Self {
+                role: "specialist".into(),
+                cost: 8.0,
+                is_melee: true,
+                is_ranged: false,
+                is_arts: false,
+                is_heal_pure: false,
+                is_vanguard: false,
+                is_fast_redeploy: true,
+                block_cnt: 1.0,
+                atk: 610.0,
+                def: 360.0,
+                res: 10.0,
+                max_hp: 1750.0,
+                base_attack_time: 0.93,
+                is_manual: true,
+                can_stop: false,
+                can_hit_air: false,
+                is_aoe: false,
+                drops_block_on_skill: false,
+                has_heal_skill_or_trait: false,
+                is_unhealable_or_self_sustain: false,
+                is_dp_generator: false,
+                skill_dps_mult: 2.2,
+                skill_cycle_uptime: 0.45,
+                skill_expands_range: false,
+                skill_cost: 15.0,
+                range_offsets: vec![[0, 0], [1, 0]],
+            },
+        ]
+    }
+}
+
+/// MIT 关卡配置预设（由 `android/app/src/main/assets/combat/stages/*.json` 加载）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StagePreset {
+    pub schema_version: u32,
+    pub stage_code: String,
+    pub rows: u8,
+    pub cols: u8,
+    #[serde(default)]
+    pub row_origin: RowOrigin,
+    pub view: [f32; 3],
+    pub view_side: [f32; 3],
+    pub initial_dp: f32,
+    pub dp_rate_per_sec: f32,
+    pub deploy_limit: u8,
+    pub life_points: u8,
+    pub tiles: Vec<StageTilePreset>,
+    #[serde(default)]
+    pub squad_defaults: Vec<SquadSlotPreset>,
+}
+
+/// 关卡加载成功后的精简摘要（用于遥测与 UniFFI 返回值）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageSummary {
+    pub stage_code: String,
+    pub rows: u8,
+    pub cols: u8,
+}
+
+impl StageSummary {
+    pub fn format_label(&self) -> String {
+        format!("{} ({}x{})", self.stage_code, self.rows, self.cols)
+    }
+}
+
+impl StagePreset {
+    /// 从 JSON 解析并执行严格完整性校验。
+    pub fn from_json(json: &str) -> Result<Self, CombatError> {
+        let preset: Self = serde_json::from_str(json)
+            .map_err(|e| CombatError::InvalidConfig(format!("解析 StagePreset JSON 失败: {e}")))?;
+        preset.validate()?;
+        Ok(preset)
+    }
+
+    pub fn summary(&self) -> StageSummary {
+        StageSummary {
+            stage_code: self.stage_code.clone(),
+            rows: self.rows,
+            cols: self.cols,
+        }
+    }
+
+    /// 校验维度、相机参数、费用参数与地块表完整性，防止异常预设污染投影或张量索引。
+    pub fn validate(&self) -> Result<(), CombatError> {
+        if self.schema_version == 0 {
+            return Err(CombatError::InvalidConfig(
+                "StagePreset.schema_version 必须 >= 1".into(),
+            ));
+        }
+        if self.stage_code.trim().is_empty() {
+            return Err(CombatError::InvalidConfig(
+                "StagePreset.stage_code 不能为空".into(),
+            ));
+        }
+        if self.rows == 0
+            || self.cols == 0
+            || self.rows as usize > V7_GRID_H_PAD
+            || self.cols as usize > V7_GRID_W_PAD
+        {
+            return Err(CombatError::InvalidConfig(format!(
+                "StagePreset 网格尺寸({}x{}) 超出 V7 上限 ({}x{})",
+                self.rows, self.cols, V7_GRID_H_PAD, V7_GRID_W_PAD
+            )));
+        }
+        if self.view.iter().any(|v| !v.is_finite()) || self.view_side.iter().any(|v| !v.is_finite())
+        {
+            return Err(CombatError::InvalidConfig(
+                "StagePreset.view / view_side 包含非有限浮点".into(),
+            ));
+        }
+        if !self.initial_dp.is_finite()
+            || !(0.0..=99.0).contains(&self.initial_dp)
+            || !self.dp_rate_per_sec.is_finite()
+            || !(0.0..=10.0).contains(&self.dp_rate_per_sec)
+        {
+            return Err(CombatError::InvalidConfig(
+                "StagePreset.initial_dp 或 dp_rate_per_sec 超出合理范围".into(),
+            ));
+        }
+        if self.deploy_limit == 0 || self.life_points == 0 {
+            return Err(CombatError::InvalidConfig(
+                "StagePreset.deploy_limit 与 life_points 必须 >= 1".into(),
+            ));
+        }
+        if self.tiles.is_empty() {
+            return Err(CombatError::InvalidConfig(
+                "StagePreset.tiles 不能为空".into(),
+            ));
+        }
+        for t in &self.tiles {
+            if t.row >= self.rows || t.col >= self.cols {
+                return Err(CombatError::InvalidConfig(format!(
+                    "StagePreset 地块坐标 ({}, {}) 超出 {}x{}",
+                    t.row, t.col, self.rows, self.cols
+                )));
+            }
+        }
+        for op in &self.squad_defaults {
+            let nums = [
+                op.cost,
+                op.block_cnt,
+                op.atk,
+                op.def,
+                op.res,
+                op.max_hp,
+                op.base_attack_time,
+                op.skill_dps_mult,
+                op.skill_cycle_uptime,
+                op.skill_cost,
+            ];
+            if nums.iter().any(|v| !v.is_finite()) {
+                return Err(CombatError::InvalidConfig(format!(
+                    "StagePreset 槽位 '{}' 包含非有限浮点参数",
+                    op.role
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// 将关卡逻辑行号 `r` 转换为视觉自上而下行号（`0` = 屏幕顶行，`rows - 1` = 屏幕底行）。
+    #[inline]
+    pub fn to_screen_row(&self, r: u8) -> Option<u8> {
+        if r >= self.rows {
+            return None;
+        }
+        Some(match self.row_origin {
+            RowOrigin::BottomUp => (self.rows - 1) - r,
+            RowOrigin::TopDown => r,
+        })
+    }
+
+    /// 将视觉自上而下行号转换回关卡逻辑行号（与 `to_screen_row` 互逆）。
+    #[inline]
+    pub fn from_screen_row(&self, screen_row: u8) -> Option<u8> {
+        self.to_screen_row(screen_row)
+    }
+
+    /// 将关卡逻辑行号转换为 V7 原生自下而上行号（`0` = 视觉底行，`rows - 1` = 视觉顶行）。
+    #[inline]
+    pub fn to_v7_row(&self, r: u8) -> Option<u8> {
+        if r >= self.rows {
+            return None;
+        }
+        Some(match self.row_origin {
+            RowOrigin::BottomUp => r,
+            RowOrigin::TopDown => (self.rows - 1) - r,
+        })
+    }
+
+    /// 将 V7 原生自下而上行号转换回关卡逻辑行号。
+    #[inline]
+    pub fn from_v7_row(&self, v7_row: u8) -> Option<u8> {
+        self.to_v7_row(v7_row)
+    }
+
+    /// 预计算静态地形网格（统一整理至 V7 自下而上行序）、BFS `dist_to_goal`/`dist_to_spawn` 与路径掩码。
+    pub fn precompute_static_fields(&self) -> StageStaticFields {
+        let rows = self.rows as usize;
+        let cols = self.cols as usize;
+        let n = rows * cols;
+
+        let mut tiles_v7: Vec<StageTilePreset> = (0..n)
+            .map(|idx| StageTilePreset {
+                row: (idx / cols) as u8,
+                col: (idx % cols) as u8,
+                height: 0,
+                buildable: BuildableKind::None,
+                tile_key: "tile_forbidden".to_string(),
+            })
+            .collect();
+
+        let mut start_cells: Vec<(usize, usize)> = Vec::new();
+        let mut end_cells: Vec<(usize, usize)> = Vec::new();
+        let mut fly_starts: Vec<(usize, usize)> = Vec::new();
+
+        for t in &self.tiles {
+            if let Some(vr) = self.to_v7_row(t.row) {
+                let r = vr as usize;
+                let c = t.col as usize;
+                let mut norm_t = t.clone();
+                norm_t.row = vr;
+                if norm_t.is_start() {
+                    start_cells.push((r, c));
+                }
+                if norm_t.is_end() {
+                    end_cells.push((r, c));
+                }
+                if norm_t.is_fly_start() {
+                    fly_starts.push((r, c));
+                }
+                tiles_v7[r * cols + c] = norm_t;
+            }
+        }
+
+        let walkable: Vec<bool> = tiles_v7.iter().map(StageTilePreset::is_walkable_ground).collect();
+
+        // 1) 多源 BFS 计算全图到蓝门（goal）与红门（spawn）的地面最短步行距离
+        let bfs_goal = multi_source_bfs(rows, cols, &end_cells, &walkable);
+        let bfs_spawn = multi_source_bfs(rows, cols, &start_cells, &walkable);
+
+        let mut dist_to_goal = vec![0.0f32; n];
+        let mut dist_to_spawn = vec![0.0f32; n];
+        let mut max_goal_dist = 1.0f32;
+
+        for r in 0..rows {
+            for c in 0..cols {
+                let idx = r * cols + c;
+                let dg = bfs_goal[idx].map(|d| d as f32).unwrap_or_else(|| {
+                    if end_cells.is_empty() {
+                        0.0
+                    } else {
+                        end_cells
+                            .iter()
+                            .map(|&(gr, gc)| (r.abs_diff(gr) + c.abs_diff(gc)) as f32)
+                            .fold(f32::INFINITY, f32::min)
+                    }
+                });
+                let ds = bfs_spawn[idx].map(|d| d as f32).unwrap_or_else(|| {
+                    if start_cells.is_empty() {
+                        0.0
+                    } else {
+                        start_cells
+                            .iter()
+                            .map(|&(sr, sc)| (r.abs_diff(sr) + c.abs_diff(sc)) as f32)
+                            .fold(f32::INFINITY, f32::min)
+                    }
+                });
+                dist_to_goal[idx] = dg;
+                dist_to_spawn[idx] = ds;
+                if dg > max_goal_dist {
+                    max_goal_dist = dg;
+                }
+            }
+        }
+
+        let dist_field: Vec<f32> = dist_to_goal.iter().map(|&d| d / max_goal_dist).collect();
+
+        // 2) 由 BFS 最短路径走廊推导地面路径热力图 ground_path_mask ∈ [0.0, 1.5]
+        let min_start_to_end = start_cells
+            .iter()
+            .filter_map(|&(sr, sc)| bfs_goal[sr * cols + sc])
+            .min()
+            .unwrap_or(rows + cols);
+
+        let mut ground_path_mask = vec![0.0f32; n];
+        for r in 0..rows {
+            for c in 0..cols {
+                let idx = r * cols + c;
+                if !walkable[idx] {
+                    continue;
+                }
+                let weight = match (bfs_spawn[idx], bfs_goal[idx]) {
+                    (Some(ds), Some(dg)) => {
+                        let slack = (ds + dg).saturating_sub(min_start_to_end);
+                        if slack <= 1 {
+                            1.30
+                        } else if slack <= 3 {
+                            1.05
+                        } else {
+                            0.80
+                        }
+                    }
+                    (Some(_), None) | (None, Some(_)) => 0.65,
+                    (None, None) => 0.35,
+                };
+                ground_path_mask[idx] = weight;
+            }
+        }
+
+        // 3) 空中走廊掩码（从每个 tile_flystart 直线光栅至最近 tile_end）
+        let mut air_path_mask = vec![0.0f32; n];
+        if !fly_starts.is_empty() && !end_cells.is_empty() {
+            for &(fr, fc) in &fly_starts {
+                let &(er, ec) = end_cells
+                    .iter()
+                    .min_by_key(|&&(gr, gc)| fr.abs_diff(gr) + fc.abs_diff(gc))
+                    .unwrap();
+                let dr = er as f32 - fr as f32;
+                let dc = ec as f32 - fc as f32;
+                let steps = (dr.hypot(dc) * 3.0).ceil().max(1.0) as usize;
+                for s in 0..=steps {
+                    let t = s as f32 / steps as f32;
+                    let rr = (fr as f32 + dr * t).round().clamp(0.0, (rows - 1) as f32) as usize;
+                    let cc = (fc as f32 + dc * t).round().clamp(0.0, (cols - 1) as f32) as usize;
+                    let idx = rr * cols + cc;
+                    air_path_mask[idx] = (air_path_mask[idx] + 0.9).min(1.5);
+                }
+            }
+        }
+
+        StageStaticFields {
+            rows: self.rows,
+            cols: self.cols,
+            tiles_v7,
+            dist_to_goal,
+            dist_to_spawn,
+            dist_field,
+            ground_path_mask,
+            air_path_mask,
+        }
+    }
+
+    /// 根据本关卡的 16:9 相机投影外接四角生成兜底 `GridSpec`（保留精确行列数与近似梯形）。
+    pub fn fallback_grid_spec(&self) -> GridSpec {
+        let proj = CameraProjection::new(1920, 1080, self.view, self.view_side);
+        let half_w = (self.cols as f64 - 1.0) * 0.5;
+        let half_h = (self.rows as f64 - 1.0) * 0.5;
+        let project_corner = |wx: f64, wy: f64| -> Option<(f32, f32)> {
+            let (nx, ny) = proj.project_world_unclamped(wx, wy, 0.0, false, [0.0; 3])?;
+            Some((nx.clamp(0.02, 0.98), ny.clamp(0.02, 0.98)))
+        };
+
+        if let (Some((tlx, tly)), Some((trx, try_)), Some((blx, bly)), Some((brx, bry))) = (
+            project_corner(-half_w - 0.5, half_h + 0.5),
+            project_corner(half_w + 0.5, half_h + 0.5),
+            project_corner(-half_w - 0.5, -half_h - 0.5),
+            project_corner(half_w + 0.5, -half_h - 0.5),
+        ) {
+            let candidate = GridSpec {
+                rows: self.rows,
+                cols: self.cols,
+                top_left_x: tlx,
+                top_left_y: tly,
+                top_right_x: trx,
+                top_right_y: try_,
+                bottom_left_x: blx,
+                bottom_left_y: bly,
+                bottom_right_x: brx,
+                bottom_right_y: bry,
+            };
+            if candidate.validate().is_ok() {
+                return candidate;
+            }
+        }
+        GridSpec::with_dimensions(self.rows, self.cols)
+    }
+}
+
+/// 关卡预计算的静态 V7 地形与 BFS 场（统一按 V7 `bottom_up` `r_v7 * cols + c` 索引）。
+#[derive(Clone, Debug)]
+pub struct StageStaticFields {
+    pub rows: u8,
+    pub cols: u8,
+    pub tiles_v7: Vec<StageTilePreset>,
+    pub dist_to_goal: Vec<f32>,
+    pub dist_to_spawn: Vec<f32>,
+    pub dist_field: Vec<f32>,
+    pub ground_path_mask: Vec<f32>,
+    pub air_path_mask: Vec<f32>,
+}
+
+fn multi_source_bfs(
+    rows: usize,
+    cols: usize,
+    sources: &[(usize, usize)],
+    walkable: &[bool],
+) -> Vec<Option<usize>> {
+    let mut dist = vec![None; rows * cols];
+    let mut queue = VecDeque::new();
+    for &(sr, sc) in sources {
+        if sr < rows && sc < cols {
+            let idx = sr * cols + sc;
+            if dist[idx].is_none() {
+                dist[idx] = Some(0);
+                queue.push_back((sr, sc));
+            }
+        }
+    }
+    const DIRS: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+    while let Some((r, c)) = queue.pop_front() {
+        let d = dist[r * cols + c].unwrap();
+        for (dr, dc) in DIRS {
+            let nr = r as isize + dr;
+            let nc = c as isize + dc;
+            if nr < 0 || nr >= rows as isize || nc < 0 || nc >= cols as isize {
+                continue;
+            }
+            let (nr, nc) = (nr as usize, nc as usize);
+            let nidx = nr * cols + nc;
+            if walkable[nidx] && dist[nidx].is_none() {
+                dist[nidx] = Some(d + 1);
+                queue.push_back((nr, nc));
+            }
+        }
+    }
+    dist
+}
+
+/// MIT `Arknights-Tile-Pos` 4×4 透视相机投影器。
+///
+/// 数学公式与 `Arknights-Tile-Pos`（MIT License）逐项一致：
+/// `MVP = matrix_p * matrix_x * [matrix_y if side] * T(-(view + offset + adapter))`
+/// 其中宽窄屏自适应 `adapter` 仅在 `ratio = H/W >= 9/16` 时线性插值至 `3/4`（`dy=-1.4t, dz=-2.8t`）。
+#[derive(Clone, Copy, Debug)]
+pub struct CameraProjection {
+    pub screen_width: u32,
+    pub screen_height: u32,
+    pub view: [f32; 3],
+    pub view_side: [f32; 3],
+    matrix_p: [[f64; 4]; 4],
+    matrix_x: [[f64; 4]; 4],
+    matrix_y: [[f64; 4]; 4],
+    adapter_y: f64,
+    adapter_z: f64,
+}
+
+impl CameraProjection {
+    pub fn new(screen_width: u32, screen_height: u32, view: [f32; 3], view_side: [f32; 3]) -> Self {
+        let ratio = if screen_width > 0 {
+            screen_height as f64 / screen_width as f64
+        } else {
+            9.0 / 16.0
+        };
+        let tan20 = (20.0_f64.to_radians()).tan();
+        let matrix_p = [
+            [ratio / tan20, 0.0, 0.0, 0.0],
+            [0.0, 1.0 / tan20, 0.0, 0.0],
+            [
+                0.0,
+                0.0,
+                -(1000.0 + 0.3) / (1000.0 - 0.3),
+                -(1000.0 * 0.3 * 2.0) / (1000.0 - 0.3),
+            ],
+            [0.0, 0.0, -1.0, 0.0],
+        ];
+        let cos30 = (30.0_f64.to_radians()).cos();
+        let sin30 = (30.0_f64.to_radians()).sin();
+        let matrix_x = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, cos30, -sin30, 0.0],
+            [0.0, -sin30, -cos30, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let cos10 = (10.0_f64.to_radians()).cos();
+        let sin10 = (10.0_f64.to_radians()).sin();
+        let matrix_y = [
+            [cos10, 0.0, sin10, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [-sin10, 0.0, cos10, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+
+        const FROM_RATIO: f64 = 9.0 / 16.0;
+        const TO_RATIO: f64 = 3.0 / 4.0;
+        let (adapter_y, adapter_z) = if ratio < FROM_RATIO - 1e-5 {
+            (0.0, 0.0)
+        } else {
+            let t = (ratio - FROM_RATIO) / (TO_RATIO - FROM_RATIO);
+            (-1.4 * t, -2.8 * t)
+        };
+
+        Self {
+            screen_width,
+            screen_height,
+            view,
+            view_side,
+            matrix_p,
+            matrix_x,
+            matrix_y,
+            adapter_y,
+            adapter_z,
+        }
+    }
+
+    /// 构造 4×4 世界到裁剪空间矩阵。
+    pub fn world_to_clip_matrix(&self, side: bool, offset: [f64; 3]) -> [[f64; 4]; 4] {
+        let base = if side { self.view_side } else { self.view };
+        let x = base[0] as f64 + offset[0];
+        let y = base[1] as f64 + offset[1] + self.adapter_y;
+        let z = base[2] as f64 + offset[2] + self.adapter_z;
+        let raw = [
+            [1.0, 0.0, 0.0, -x],
+            [0.0, 1.0, 0.0, -y],
+            [0.0, 0.0, 1.0, -z],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let mv = if side {
+            mat4_mul(self.matrix_x, mat4_mul(self.matrix_y, raw))
+        } else {
+            mat4_mul(self.matrix_x, raw)
+        };
+        mat4_mul(self.matrix_p, mv)
+    }
+
+    /// 将世界坐标 `(wx, wy, wz)` 投影为未截断的归一化屏幕坐标 `(nx, ny)`（`ny=0` 在顶部）。
+    pub fn project_world_unclamped(
+        &self,
+        wx: f64,
+        wy: f64,
+        wz: f64,
+        side: bool,
+        offset: [f64; 3],
+    ) -> Option<(f32, f32)> {
+        let mvp = self.world_to_clip_matrix(side, offset);
+        let [cx, cy, _, cw] = mat4_mul_vec4(mvp, [wx, wy, wz, 1.0]);
+        if !cx.is_finite() || !cy.is_finite() || !cw.is_finite() || cw.abs() < 1e-9 {
+            return None;
+        }
+        let nx = ((1.0 + cx / cw) * 0.5) as f32;
+        let ny = ((1.0 - cy / cw) * 0.5) as f32;
+        if nx.is_finite() && ny.is_finite() {
+            Some((nx, ny))
+        } else {
+            None
+        }
+    }
+
+    /// 投影世界坐标并严格校验落在 `[0.0, 1.0]` 内。
+    pub fn project_world(
+        &self,
+        wx: f64,
+        wy: f64,
+        wz: f64,
+        side: bool,
+        offset: [f64; 3],
+    ) -> Option<(f32, f32)> {
+        let (nx, ny) = self.project_world_unclamped(wx, wy, wz, side, offset)?;
+        sanitize_norm(nx, ny)
+    }
+
+    /// 将给定视觉自上而下行号 `screen_row` 与列号 `col`（高度 `height`）投影为归一化中心与外接矩形。
+    pub fn project_screen_tile(
+        &self,
+        rows: u8,
+        cols: u8,
+        screen_row: u8,
+        col: u8,
+        height: u8,
+    ) -> (Option<(f32, f32)>, Option<NormRect>) {
+        if screen_row >= rows || col >= cols {
+            return (None, None);
+        }
+        let wx = col as f64 - (cols as f64 - 1.0) * 0.5;
+        let wy = (rows as f64 - 1.0) * 0.5 - screen_row as f64;
+        let wz = (height as f64) * -0.4;
+
+        let center = self.project_world(wx, wy, wz, false, [0.0; 3]);
+        // 仅当中心点位于屏幕内时才生成外接采样框，并将可能微幅贴边的角点收束至 [0.0, 1.0]
+        let rect = if center.is_some() {
+            let corners = [
+                (wx - 0.48, wy - 0.48),
+                (wx + 0.48, wy - 0.48),
+                (wx + 0.48, wy + 0.48),
+                (wx - 0.48, wy + 0.48),
+            ];
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            let mut ok = true;
+            for (cx, cy) in corners {
+                if let Some((nx, ny)) = self.project_world_unclamped(cx, cy, wz, false, [0.0; 3]) {
+                    let sx = nx.clamp(0.0, 1.0);
+                    let sy = ny.clamp(0.0, 1.0);
+                    min_x = min_x.min(sx);
+                    min_y = min_y.min(sy);
+                    max_x = max_x.max(sx);
+                    max_y = max_y.max(sy);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && min_x < max_x && min_y < max_y {
+                Some(NormRect {
+                    x0: min_x,
+                    y0: min_y,
+                    x1: max_x,
+                    y1: max_y,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (center, rect)
+    }
+
+    /// 为指定关卡预计算全部地块的精确 3D 投影表（按 V7 原生 `bottom_up` 行序 `r_v7 * cols + col` 索引）。
+    ///
+    /// 为什么强制按 V7 `bottom_up` 索引：
+    /// V7 模型输出的 `(row, col)` 永远满足 `row = 0` 为视觉底行、`row = rows - 1` 为视觉顶行；
+    /// 将此表直接传入 `IntentToGesturePlanner` 可确保手势与幽灵覆层与模型坐标严格一一对应。
+    pub fn build_v7_projection_table(
+        &self,
+        static_fields: &StageStaticFields,
+    ) -> TileProjectionTable {
+        let rows = static_fields.rows;
+        let cols = static_fields.cols;
+        let n = (rows as usize) * (cols as usize);
+        let mut centers = Vec::with_capacity(n);
+        let mut boxes = Vec::with_capacity(n);
+
+        for r_v7 in 0..rows {
+            let screen_row = (rows - 1) - r_v7;
+            for c in 0..cols {
+                let idx = (r_v7 as usize) * (cols as usize) + (c as usize);
+                let height = static_fields.tiles_v7[idx].height;
+                let (ctr, rect) = self.project_screen_tile(rows, cols, screen_row, c, height);
+                centers.push(ctr);
+                boxes.push(rect);
+            }
+        }
+
+        TileProjectionTable {
+            frame_w: self.screen_width,
+            frame_h: self.screen_height,
+            rows,
+            cols,
+            centers,
+            boxes,
+        }
+    }
+}
+
+#[inline]
+fn mat4_mul(a: [[f64; 4]; 4], b: [[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let mut out = [[0.0f64; 4]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            out[i][j] =
+                a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j] + a[i][3] * b[3][j];
+        }
+    }
+    out
+}
+
+#[inline]
+fn mat4_mul_vec4(m: [[f64; 4]; 4], v: [f64; 4]) -> [f64; 4] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2] + m[0][3] * v[3],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2] + m[1][3] * v[3],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2] + m[2][3] * v[3],
+        m[3][0] * v[0] + m[3][1] * v[1] + m[3][2] * v[2] + m[3][3] * v[3],
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_1_7_preset() -> StagePreset {
+        // 1-7 (7x11, bottom_up) 最小合法棋盘：左蓝门 (3, 0)，右三红门 (1,10)/(3,10)/(5,10)
+        let mut tiles = Vec::with_capacity(7 * 11);
+        for r in 0..7u8 {
+            for c in 0..11u8 {
+                let (height, buildable, tile_key) = if r == 0 || r == 6 {
+                    (0, BuildableKind::None, "tile_forbidden")
+                } else if r == 3 && c == 0 {
+                    (0, BuildableKind::None, "tile_end")
+                } else if (r == 1 || r == 3 || r == 5) && c == 10 {
+                    (0, BuildableKind::None, "tile_start")
+                } else if (r == 2 || r == 4) && (5..=8).contains(&c) {
+                    (1, BuildableKind::Ranged, "tile_wall")
+                } else if c == 0 || c == 9 || c == 10 {
+                    (0, BuildableKind::None, "tile_forbidden")
+                } else {
+                    (0, BuildableKind::Melee, "tile_road")
+                };
+                tiles.push(StageTilePreset {
+                    row: r,
+                    col: c,
+                    height,
+                    buildable,
+                    tile_key: tile_key.to_string(),
+                });
+            }
+        }
+        StagePreset {
+            schema_version: 1,
+            stage_code: "1-7".into(),
+            rows: 7,
+            cols: 11,
+            row_origin: RowOrigin::BottomUp,
+            view: [0.0, -4.81, -7.76],
+            view_side: [0.59750986, -5.31, -8.642108],
+            initial_dp: 10.0,
+            dp_rate_per_sec: 1.0,
+            deploy_limit: 8,
+            life_points: 3,
+            tiles,
+            squad_defaults: SquadSlotPreset::standard_8op_defaults(),
+        }
+    }
+
+    #[test]
+    fn row_origin_helpers_are_exact_involutions_and_prevent_vertical_flip() {
+        let mut p = sample_1_7_preset();
+        p.row_origin = RowOrigin::BottomUp;
+        assert_eq!(p.to_screen_row(0), Some(6)); // bottom row -> visual bottom
+        assert_eq!(p.to_screen_row(6), Some(0)); // top row -> visual top
+        for r in 0..p.rows {
+            let sr = p.to_screen_row(r).unwrap();
+            assert_eq!(p.from_screen_row(sr), Some(r));
+            assert_eq!(p.to_v7_row(r), Some(r));
+        }
+        assert_eq!(p.to_screen_row(7), None);
+
+        p.row_origin = RowOrigin::TopDown;
+        assert_eq!(p.to_screen_row(0), Some(0));
+        assert_eq!(p.to_v7_row(0), Some(6));
+        for r in 0..p.rows {
+            assert_eq!(p.from_screen_row(p.to_screen_row(r).unwrap()), Some(r));
+            assert_eq!(p.from_v7_row(p.to_v7_row(r).unwrap()), Some(r));
+        }
+    }
+
+    #[test]
+    fn camera_projection_respects_y_up_monotonicity_perspective_and_highland_elevation() {
+        let preset = sample_1_7_preset();
+        let fields = preset.precompute_static_fields();
+
+        for (w, h) in [(1920u32, 1080u32), (2400, 1080), (2656, 1220), (1600, 1200)] {
+            let cam = CameraProjection::new(w, h, preset.view, preset.view_side);
+            let table = cam.build_v7_projection_table(&fields);
+            assert!(table.matches(w, h, preset.rows, preset.cols));
+
+            // V7 r=0（底行）在屏幕上必须位于 r=6（顶行）的下方（ny 更大）
+            let (_, y_bottom) = table.tile_center(0, 5).unwrap();
+            let (_, y_top) = table.tile_center(6, 5).unwrap();
+            assert!(
+                y_bottom > y_top + 0.35,
+                "{w}x{h}: V7 r=0 (y={y_bottom}) must project visually below r=6 (y={y_top})"
+            );
+
+            // 同一行从左到右 nx 单调递增
+            let mut prev_x = -1.0f32;
+            for c in 0..preset.cols {
+                let (cx, cy) = table.tile_center(3, c).unwrap();
+                let bx = table.tile_box(3, c).unwrap();
+                assert!(cx > prev_x, "{w}x{h}: col {c} x must increase");
+                assert!(bx.x0 <= cx && cx <= bx.x1);
+                assert!(bx.y0 <= cy && cy <= bx.y1);
+                prev_x = cx;
+            }
+
+            // 透视效果：底行同列地块在屏幕上比顶行更宽
+            let top_box = table.tile_box(5, 5).unwrap();
+            let bot_box = table.tile_box(1, 5).unwrap();
+            assert!(
+                (bot_box.x1 - bot_box.x0) > (top_box.x1 - top_box.x0),
+                "{w}x{h}: bottom tiles must be wider than top tiles in 3D perspective"
+            );
+
+            // 高台 (z = -0.4) 相比同坐标地面 (z = 0.0) 在屏幕上略微上移（ny 更小）
+            let (_, y_ground) = cam.project_screen_tile(7, 11, 4, 6, 0).0.unwrap();
+            let (_, y_high) = cam.project_screen_tile(7, 11, 4, 6, 1).0.unwrap();
+            assert!(
+                y_high < y_ground,
+                "{w}x{h}: highland z=-0.4 (y={y_high}) must project higher on screen than ground (y={y_ground})"
+            );
+        }
+    }
+
+    #[test]
+    fn static_bfs_computes_goal_spawn_distances_and_corridor_mask() {
+        let preset = sample_1_7_preset();
+        let fields = preset.precompute_static_fields();
+        let cols = preset.cols as usize;
+
+        // 蓝门 (3, 0) 到自身距离为 0；相邻地面 (3, 1) 距离为 1
+        assert_eq!(fields.dist_to_goal[3 * cols + 0], 0.0);
+        assert_eq!(fields.dist_to_goal[3 * cols + 1], 1.0);
+        // 红门 (3, 10) 到 spawn 距离为 0
+        assert_eq!(fields.dist_to_spawn[3 * cols + 10], 0.0);
+        // 可行走路径掩码在地面通道为正，禁区为 0
+        assert!(fields.ground_path_mask[3 * cols + 4] > 0.5);
+        assert_eq!(fields.ground_path_mask[0 * cols + 0], 0.0);
+
+        // 兜底 GridSpec 保留真实 7x11 维度且通过校验
+        let fallback = preset.fallback_grid_spec();
+        assert_eq!(fallback.rows, 7);
+        assert_eq!(fallback.cols, 11);
+        assert!(fallback.validate().is_ok());
+    }
+}

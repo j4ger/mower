@@ -33,6 +33,7 @@ import java.util.Locale
  *   combat_ghost_on / off       开关战术幽灵覆层
  *   combat_demo                 启用内置 Rust DemoHeuristic 演示后端
  *   combat_reload               重新探测本地 ONNX 模型目录并热同步作战会话
+ *   combat_stage --es stage 1-7 切换实时作战关卡地形预设（如 1-7/0-1/CE-6/LS-6）
  *   sanity --ei value 171       入场理智
  *   rounds --ei value 3         最大轮数
  *   pause / resume              INTERACTIVE 暂停 / 恢复（帧流关断/挂回）
@@ -127,6 +128,13 @@ class ControlReceiver : BroadcastReceiver() {
                 MowerPrefs.saveConfig(context, RuntimeBus.state.value)
                 CaptureService.syncCombatMode()
                 RuntimeBus.log("CLI：重载作战模型 → ${probe.status} (${probe.summary})")
+            }
+            "combat_stage" -> {
+                val stage = (intent.getStringExtra("stage") ?: "").trim().uppercase(Locale.US).ifBlank { "1-7" }
+                RuntimeBus.update { it.copy(targetStage = stage, message = "作战关卡已切换：$stage") }
+                MowerPrefs.saveConfig(context, RuntimeBus.state.value)
+                CaptureService.setCombatStage(stage)
+                RuntimeBus.log("CLI：切换作战关卡预设 → $stage")
             }
             "sanity" -> {
                 val v = intent.getIntExtra("value", 30)

@@ -21,6 +21,10 @@ object CombatModelStore {
 
     const val SUB_DIR = "models/combat_v7"
     const val MODEL_FILE = "combat.onnx"
+    const val STAGE_OVERRIDE_FILE = "stage.json"
+    private const val STAGE_ASSETS_DIR = "combat/stages"
+    private const val DEFAULT_STAGE_CODE = "1-7"
+    private const val MAX_STAGE_JSON_BYTES = 256L * 1024L
 
     data class ProbeResult(
         val status: CombatModelStatus,
@@ -123,6 +127,52 @@ object CombatModelStore {
         RuntimeBus.log("已导入作战模型：${result.summary}")
         Log.i(TAG, "CombatModelStore imported ${dstFile.absolutePath} ($totalBytes bytes)")
         result
+    }
+
+    /**
+     * 读取指定关卡代号（如 `1-7` / `0-1` / `CE-6` / `LS-6`）的 MIT 关卡地形预设 JSON。
+     *
+     * 为什么先检查外部覆盖 `models/combat_v7/stage.json` 再读打包 assets：
+     * - 联调新活动关或校准相机梯形时可直接 `adb push` 覆盖 `stage.json`，无需重新打包 APK；
+     * - 限制外部文件 `<= 256 KB` 防止误推大文件引发内存抖动，未命中请求的关卡时安全回落至 `1-7.json`。
+     */
+    fun loadStagePresetJson(context: Context, stageCode: String): String? {
+        val app = context.applicationContext
+        val code = stageCode.trim().uppercase(Locale.US).ifBlank { DEFAULT_STAGE_CODE }
+
+        val extStage = app.getExternalFilesDir(null)?.resolve(SUB_DIR)?.resolve(STAGE_OVERRIDE_FILE)
+        if (extStage != null && extStage.isFile) {
+            val len = extStage.length()
+            if (len in 1L..MAX_STAGE_JSON_BYTES) {
+                val externalJson = runCatching { extStage.readText(Charsets.UTF_8) }
+                    .onFailure { Log.w(TAG, "读取外部关卡预设失败(${extStage.absolutePath}): ${it.message}") }
+                    .getOrNull()
+                if (!externalJson.isNullOrBlank()) {
+                    Log.i(TAG, "CombatModelStore loaded external stage override (${len}B) for $code")
+                    return externalJson
+                }
+            } else {
+                Log.w(TAG, "忽略异常大小的外部关卡预设(${extStage.absolutePath}, ${len}B)")
+            }
+        }
+
+        val assetRead = { targetCode: String ->
+            runCatching {
+                app.assets.open("$STAGE_ASSETS_DIR/$targetCode.json").bufferedReader(Charsets.UTF_8).use {
+                    it.readText()
+                }
+            }.getOrNull()
+        }
+
+        assetRead(code)?.let { return it }
+
+        if (code != DEFAULT_STAGE_CODE) {
+            Log.w(TAG, "未找到内置关卡预设 $code.json，回落至默认关卡 $DEFAULT_STAGE_CODE.json")
+            assetRead(DEFAULT_STAGE_CODE)?.let { return it }
+        }
+
+        Log.w(TAG, "无法加载任何作战关卡预设 JSON（requested=$code）")
+        return null
     }
 
     /** 启用内置 Rust DemoHeuristic 离线联调模式（无需 ONNX 文件即可体验幽灵覆层与控制链路）。 */

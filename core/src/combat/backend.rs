@@ -20,6 +20,9 @@ use crate::combat::types::{CombatDirection, CombatError, CombatIntent, NormRect}
 use crate::perception::ui_encoder::shared_ort_env;
 
 /// `CombatONNXWrapper` 固定特征维度常量（与训练/导出端严格逐维对齐）。
+pub const V7_GRID_H_PAD: usize = 10;
+pub const V7_GRID_W_PAD: usize = 14;
+pub const V7_TILES_PAD: usize = V7_GRID_H_PAD * V7_GRID_W_PAD;
 pub const V7_GRID_CHANNELS: usize = 32;
 pub const V7_SQUAD_SLOTS: usize = 8;
 pub const V7_SQUAD_FEAT: usize = 37;
@@ -526,6 +529,26 @@ impl V7TensorBatch {
 
         Ok(())
     }
+
+    /// 校验已按 V7 静态画布（通常为 `10x14`）填充的观测批是否合法覆盖当前逻辑关卡尺寸 `(stage_rows, stage_cols)`。
+    ///
+    /// 为什么区分 `validate` 与 `validate_for_stage`：
+    /// `combat_v70b_int8.onnx` 导出为静态 `[1, 32, 10, 14]` 网格，小图（如 `1-7` 的 `7x11`）
+    /// 落在左上逻辑索引 `0..7 × 0..11`，外围 padding 由 `grid[ch0]=0` 与 `mask_tile=0` 屏蔽。
+    pub fn validate_for_stage(&self, stage_rows: u8, stage_cols: u8) -> Result<(), CombatError> {
+        if stage_rows == 0 || stage_cols == 0 {
+            return Err(CombatError::InferenceFailed(format!(
+                "逻辑关卡网格维度非法: {stage_rows}x{stage_cols}"
+            )));
+        }
+        if self.rows < stage_rows || self.cols < stage_cols {
+            return Err(CombatError::InferenceFailed(format!(
+                "V7TensorBatch 画布({}x{}) 小于当前关卡({stage_rows}x{stage_cols})",
+                self.rows, self.cols
+            )));
+        }
+        self.validate(self.rows, self.cols)
+    }
 }
 
 /// `CombatONNXWrapper` 4 输出张量解码与严格形状/有限性校验（纯 Rust，便于离线单测）。
@@ -693,7 +716,7 @@ impl OrtV7Backend {
             .map_err(|e| CombatError::ModelLoadFailed(format!("Session::builder: {e}")))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| CombatError::ModelLoadFailed(format!("opt level: {e}")))?
-            .with_intra_threads(2)
+            .with_intra_threads(4)
             .map_err(|e| CombatError::ModelLoadFailed(format!("intra_threads: {e}")))?
             .with_inter_threads(1)
             .map_err(|e| CombatError::ModelLoadFailed(format!("inter_threads: {e}")))?
@@ -767,15 +790,15 @@ impl CombatBackend for OrtV7Backend {
             });
         };
 
-        batch.validate(obs.grid.rows, obs.grid.cols)?;
+        batch.validate_for_stage(obs.grid.rows, obs.grid.cols)?;
         if self.h_mem.len() != V7_MEM_LEN || self.h_mem.iter().any(|v| !v.is_finite()) {
             return Err(CombatError::InferenceFailed(
                 "内部 h_mem 长度或数值异常".into(),
             ));
         }
 
-        let h = obs.grid.rows as usize;
-        let w = obs.grid.cols as usize;
+        let h = batch.rows as usize;
+        let w = batch.cols as usize;
         let hw = h * w;
 
         // 零拷贝视图构造全部 12 个输入张量，消除 4 FPS 热循环中每帧 ~143 KB+ 的 Vec 克隆分配
@@ -909,15 +932,25 @@ impl CombatBackend for OrtV7Backend {
         }
 
         let latency_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let decode_grid = GridSpec::with_dimensions(batch.rows, batch.cols);
         let out = decode_v7_outputs(
             act5_slice,
             slot_slice,
             td_slice,
             mem_slice,
-            &obs.grid,
+            &decode_grid,
             &obs.dock,
             latency_ms,
         )?;
+        // 纵深防御：部署目标格必须严格落在当前关卡真实尺寸内，严禁落到 V7 padding 区域
+        if let CombatIntent::Deploy { row, col, .. } = out.intent {
+            if row >= obs.grid.rows || col >= obs.grid.cols {
+                return Err(CombatError::InferenceFailed(format!(
+                    "V7 解码部署格 ({row}, {col}) 落入关卡({}x{})外围 padding 区",
+                    obs.grid.rows, obs.grid.cols
+                )));
+            }
+        }
 
         // 仅在全部输出通过形状与有限性校验后才写回递归记忆，保证失败帧不污染状态
         self.h_mem.copy_from_slice(mem_slice);

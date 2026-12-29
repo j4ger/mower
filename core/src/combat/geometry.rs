@@ -303,6 +303,97 @@ pub fn sanitize_norm(x: f32, y: f32) -> Option<(f32, f32)> {
     Some((x, y))
 }
 
+/// 可选的逐格精确 3D 透视投影查找表（由 `StagePreset` 的 `CameraProjection` 按物理帧分辨率预计算）。
+///
+/// 为什么使用预计算查找表而非每帧重算 4×4 矩阵乘法：
+/// - 4 FPS 热循环内每帧零堆分配、O(1) 数组索引；
+/// - 屏蔽 V7 `bottom_up` 行序与屏幕 `top_down` 行序的差异，使手势规划器与幽灵覆层永不上下颠倒；
+/// - 未加载关卡预设时回退至 `GridSpec` 四角梯形插值，保持零模型模式完全向后兼容。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TileProjectionTable {
+    pub frame_w: u32,
+    pub frame_h: u32,
+    pub rows: u8,
+    pub cols: u8,
+    /// 按 `row * cols + col` 排列的归一化格点中心 `(nx, ny)`。
+    pub centers: Vec<Option<(f32, f32)>>,
+    /// 按 `row * cols + col` 排列的归一化轴对齐包围盒。
+    pub boxes: Vec<Option<NormRect>>,
+}
+
+impl TileProjectionTable {
+    /// 校验缓存表是否与当前物理帧尺寸和网格维度完全匹配。
+    #[inline]
+    pub fn matches(&self, frame_w: u32, frame_h: u32, rows: u8, cols: u8) -> bool {
+        self.frame_w == frame_w
+            && self.frame_h == frame_h
+            && self.rows == rows
+            && self.cols == cols
+            && self.centers.len() == (rows as usize) * (cols as usize)
+            && self.boxes.len() == (rows as usize) * (cols as usize)
+    }
+
+    /// O(1) 查询 `(row, col)` 的精确归一化中心点。
+    #[inline]
+    pub fn tile_center(&self, row: u8, col: u8) -> Option<(f32, f32)> {
+        if row >= self.rows || col >= self.cols {
+            return None;
+        }
+        let idx = (row as usize) * (self.cols as usize) + (col as usize);
+        let (x, y) = (*self.centers.get(idx)?)?;
+        sanitize_norm(x, y)
+    }
+
+    /// O(1) 查询 `(row, col)` 的精确归一化轴对齐包围盒。
+    #[inline]
+    pub fn tile_box(&self, row: u8, col: u8) -> Option<NormRect> {
+        if row >= self.rows || col >= self.cols {
+            return None;
+        }
+        let idx = (row as usize) * (self.cols as usize) + (col as usize);
+        let rect = (*self.boxes.get(idx)?)?;
+        let (x0, y0) = sanitize_norm(rect.x0, rect.y0)?;
+        let (x1, y1) = sanitize_norm(rect.x1, rect.y1)?;
+        if x0 < x1 && y0 < y1 {
+            Some(NormRect { x0, y0, x1, y1 })
+        } else {
+            None
+        }
+    }
+}
+
+/// 优先从精确 3D 投影表解析 `(row, col)` 中心点；未挂载或维度不匹配时回退至 `GridSpec` 梯形插值。
+pub fn resolve_tile_center(
+    layout: &ScreenLayout,
+    grid: &GridSpec,
+    proj: Option<&TileProjectionTable>,
+    row: u8,
+    col: u8,
+) -> Option<(f32, f32)> {
+    if let Some(table) = proj {
+        if table.matches(layout.frame_w, layout.frame_h, grid.rows, grid.cols) {
+            return table.tile_center(row, col);
+        }
+    }
+    tile_center(layout, grid, row, col)
+}
+
+/// 优先从精确 3D 投影表解析 `(row, col)` 包围盒；未挂载或维度不匹配时回退至 `GridSpec` 梯形插值。
+pub fn resolve_tile_box(
+    layout: &ScreenLayout,
+    grid: &GridSpec,
+    proj: Option<&TileProjectionTable>,
+    row: u8,
+    col: u8,
+) -> Option<NormRect> {
+    if let Some(table) = proj {
+        if table.matches(layout.frame_w, layout.frame_h, grid.rows, grid.cols) {
+            return table.tile_box(row, col);
+        }
+    }
+    tile_box(layout, grid, row, col)
+}
+
 /// 计算战场网格 `(row, col)` 的归一化中心点。
 pub fn tile_center(
     layout: &ScreenLayout,

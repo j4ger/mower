@@ -16,6 +16,8 @@
 #   mowerctl.sh combat_ghost_on | off  开关全屏战术幽灵覆层
 #   mowerctl.sh combat_demo            启用内置 Rust DemoHeuristic 演示后端
 #   mowerctl.sh combat_reload          重探测本地 ONNX 模型目录并热同步作战引擎
+#   mowerctl.sh combat_stage <关卡>    切换作战关卡地形预设（1-7 / 0-1 / CE-6 / LS-6）
+#   mowerctl.sh combat_push <onnx>     推送 v7 ONNX 模型到外部覆盖目录并热重载
 #   mowerctl.sh plan [--stage 1-7]     热更新日常计划（支持 --stage / --no-recruit / --no-checkin / --no-farm）
 #   mowerctl.sh farm_on | farm_off     开关日常引擎（下次启动生效）
 #   mowerctl.sh sanity 135             入场理智初值（进关卡详情后由 PP-OCRv4 自动校准）
@@ -102,6 +104,15 @@ case "$cmd" in
   combat_ghost_off) bc --es cmd combat_ghost_off && echo "战术幽灵覆层 OFF" ;;
   combat_demo)      bc --es cmd combat_demo && echo "作战策略已切至内置演示后端（DemoHeuristic）" ;;
   combat_reload)    bc --es cmd combat_reload && echo "已重探测本地作战模型并热同步" ;;
+  combat_stage)
+    stage="${1:?用法: mowerctl.sh combat_stage <关卡代号，如 1-7/0-1/CE-6/LS-6>}"
+    bc --es cmd combat_stage --es stage "$stage" && echo "作战关卡预设 → $stage" ;;
+  combat_push)
+    onnx="${1:?用法: mowerctl.sh combat_push <combat.onnx路径>}"
+    [ -f "$onnx" ] || { echo "文件不存在：$onnx" >&2; exit 1; }
+    "${A[@]}" shell mkdir -p "$EXT/models/combat_v7" >/dev/null
+    "${A[@]}" push "$onnx" "$EXT/models/combat_v7/combat.onnx"
+    bc --es cmd combat_reload && echo "已推送并热重载作战模型：$EXT/models/combat_v7/combat.onnx" ;;
   plan)
     args=(--es cmd plan)
     while [ $# -gt 0 ]; do

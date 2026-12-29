@@ -1693,6 +1693,11 @@ class CaptureService : Service() {
                 initEnginesForCurrentMode()
             } else {
                 combatDriver?.syncMode(state)
+                // 运行期间目标关卡若发生变更，立即热同步关卡地形预设至视觉状态估计器
+                val desiredStage = state.targetStage.trim().uppercase(java.util.Locale.US).ifBlank { "1-7" }
+                if (combatDriver?.currentStageCode != desiredStage) {
+                    combatDriver?.setStage(this, desiredStage)
+                }
             }
         } else if (combatDriver != null) {
             initEnginesForCurrentMode()
@@ -1818,6 +1823,16 @@ class CaptureService : Service() {
         fun syncCombatMode() {
             val svc = activeService ?: return
             svc.captureHandler.post { svc.syncCombatModeInternal() }
+        }
+
+        /** 切换作战关卡预设并串行热同步到当前 `CombatSession`。 */
+        fun setCombatStage(stageCode: String) {
+            val normalized = stageCode.trim().uppercase(java.util.Locale.US).ifBlank { "1-7" }
+            RuntimeBus.update { it.copy(targetStage = normalized) }
+            val svc = activeService ?: return
+            svc.captureHandler.post {
+                if (!svc.destroyed) svc.combatDriver?.setStage(svc, normalized)
+            }
         }
 
         @Volatile

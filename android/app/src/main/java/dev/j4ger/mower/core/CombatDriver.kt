@@ -20,6 +20,7 @@ import uniffi.mower_core.NormArrow
 import uniffi.mower_core.NormRect
 import uniffi.mower_core.defaultCombatConfig
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.withLock
 
@@ -66,12 +67,18 @@ class CombatDriver(
     @Volatile
     private var hasEnteredBattleOnce: Boolean = false
 
+    @Volatile
+    private var loadedStageCode: String = ""
+
     /** 当前已加载或明确损坏（`ModelLoadFailed`）的 ORT 文件指纹，防止损坏文件死循环重试。 */
     private var activeOrtKey: String? = null
     private var lastFailedOrtKey: String? = null
 
     val available: Boolean
         get() = !closed && session != null
+
+    val currentStageCode: String
+        get() = loadedStageCode
 
     /** 启动或重建作战会话：优先挂载 v7 INT8 ORT，失败或演示模式自动切至 Rust DemoHeuristic。 */
     fun start(state: RuntimeState) {
@@ -169,6 +176,10 @@ class CombatDriver(
             backendTag = label
 
             if (created != null) {
+                // 会话刚建立即加载当前关卡预设，确保第 1 帧就激活 BattleStateEstimator 与精确 3D 投影
+                val activeStage = state.targetStage.ifBlank { RuntimeBus.state.value.targetStage }.ifBlank { "1-7" }
+                applyStagePresetLocked(created, context, activeStage)
+
                 val isDry = currentExecMode != CombatExecMode.TAKEOVER
                 RuntimeBus.updateCombatHud {
                     CombatHudState(
@@ -257,6 +268,27 @@ class CombatDriver(
         }
         if (!inForeground) {
             RuntimeBus.clearCombatHud()
+        }
+    }
+
+    /** 加载并热切换 MIT 关卡地形预设 JSON，激活/更新 Rust 侧视觉状态估计器与精确 3D 投影。 */
+    fun setStage(context: Context, stageCode: String): String? {
+        val normalized = normalizeStageCode(stageCode)
+        val json = CombatModelStore.loadStagePresetJson(context, normalized) ?: return null
+        return rwLock.readLock().withLock {
+            if (closed) return null
+            val s = session ?: return null
+            synchronized(configLock) {
+                applyStageJsonLocked(s, normalized, json)
+            }
+        }
+    }
+
+    /** 开启新一轮试次：重置视觉状态估计器时序基线与事件银行（是否保留 `h_mem` 遵循多试次记忆配置）。 */
+    fun resetTrial() {
+        rwLock.readLock().withLock {
+            if (closed) return
+            session?.resetTrial()
         }
     }
 
@@ -417,7 +449,32 @@ class CombatDriver(
         currentConfig = null
         usingOrtBackend = false
         activeOrtKey = null
+        loadedStageCode = ""
     }
+
+    private fun applyStagePresetLocked(targetSession: CombatSession, ctx: Context, stageCode: String): String? {
+        val normalized = normalizeStageCode(stageCode)
+        val json = CombatModelStore.loadStagePresetJson(ctx, normalized) ?: return null
+        return applyStageJsonLocked(targetSession, normalized, json)
+    }
+
+    private fun applyStageJsonLocked(
+        targetSession: CombatSession,
+        normalizedStage: String,
+        presetJson: String,
+    ): String? = runCatching {
+        val summary = targetSession.loadStagePreset(presetJson)
+        loadedStageCode = normalizedStage
+        Log.i(TAG, "作战关卡预设已加载: $summary")
+        RuntimeBus.log("作战关卡预设已加载: $summary")
+        summary
+    }.onFailure { e ->
+        Log.e(TAG, "加载作战关卡预设失败($normalizedStage): ${e.message}")
+        RuntimeBus.log("作战关卡预设加载失败($normalizedStage)：${e.message}")
+    }.getOrNull()
+
+    private fun normalizeStageCode(stageCode: String): String =
+        stageCode.trim().uppercase(Locale.US).ifBlank { "1-7" }
 
     private fun modelFingerprint(path: String): String {
         val f = File(path)
