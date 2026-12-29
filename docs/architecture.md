@@ -107,3 +107,31 @@ WorldState(now_ms, frame_w/h, stable_screen, screen_epoch, flags, motion, ocr)
 | **跨宽高比坐标** | `Pos::Rel`（Unity `CanvasScaler(Expand, 16:9)` 锚定公式） | 简单按宽高各自归一化在 4:3 与 16:9 间偏差超 100 px；按短边 `min(h, w * 9/16)` 锚定后，经 4:3 / 16:9 / 20:9 挖孔 / 21:9 四档实机验证全命中。 |
 | **热更新机制** | 运行期 `MowerEngine::update_plan`（~3 ms） | 单一门面持有常驻 ONNX Session，切换影子模式或改日常计划只重建纯 Rust `PipelineEngine`，免重加载模型与内存翻倍。 |
 | **调试广播安全** | `ControlReceiver` 仅注册在 `src/debug/AndroidManifest.xml` | 防止 Release 安装包对外暴露 `exported="true"` 的无鉴权控制入口。 |
+
+---
+
+## 5. 未来作战 AI 交互架构（`core/src/combat/` + 战术幽灵层）
+
+面向端侧全离线 V7 作战模型（`combat.onnx`，`ort + XNNPACK QDQ INT8`，4 FPS / 250ms），在严格保持日常托管零侵入、零 GPL 污染的前提下，新增独立 MIT 作战子系统：
+
+```text
+MediaProjection (4 FPS 漂移补偿, FrameBufferPool 零 GC, maxImages <= 3)
+   │  同帧经 MowerUIEncoder 1 帧安全哨兵 (external_danger)
+   ▼
+core/src/combat/ (独立 UniFFI 门面 CombatSession，读写锁与推理锁分离)
+  ├── geometry.rs   Unity CanvasScaler(Expand, 16:9) 梯形战场映射 (10×14 / 10×16 / 12×16) + 8 槽卡栏 + 轮盘坐标
+  ├── backend.rs    可插拔 CombatBackend：DemoHeuristicBackend（零模型真机预演）+ OrtV7Backend（12 输入 / 4 输出 + FP32 h_in/h_out）
+  └── session.rs    IntentToGesturePlanner（Deploy 两段拖放划向 / Skill / Retreat、500ms 冷却下限、DryRun 结构性清零 steps、1 帧 FailSafe 锁死）
+   │  CombatDecision { intent, steps, ghost, cancel_pending, telemetry }
+   ▼
+android/ (RuntimeBus.combatHud 独立高频流)
+  ├── overlay/TacticalGhostView.kt      非触摸 TYPE_ACCESSIBILITY_OVERLAY 战术画布（部署格/卡槽/拖放弧线/朝向箭/置信度角标）
+  ├── accessibility/GestureExecutor.kt  带 token 取消与 API 26+ continueStroke 防粘连抬指兜底的多步手势执行器（支持触屏即时介入）
+  └── ui/RunScreen.kt + CombatCalibrationSheet.kt  Material You 渐进披露（日常页仅 1 条极简入口；支持 SAF 导入 ONNX 与离线 16:9 校准预演）
+```
+
+### 安全四重硬锁
+1. **默认观察预演（`DRY_RUN`）**：Rust `CombatSession`、`CombatDriver`、`CaptureService`、`GestureExecutor` 四层结构性拦截，预演态永不调用无障碍注入；未导入模型或安全哨兵未就绪时自动拒绝进入接管态。
+2. **1 帧高危锁死**：作战态复用 `MowerUIEncoder` 轻量危险哨兵，命中付费/高危屏或推理异常即 1 帧锁死 `FAIL_SAFE`、强制降级 `DRY_RUN`、`setSurface(null)` 停帧并取消全部在途手势（禁用自动恢复，须人工显式确认）。
+3. **跨线程零粘连取消**：`GestureExecutor` 将 `openStroke` 严格限定在 `injectHandler`，取消手势仅移除带 `ACTION_MSG_TOKEN` 的动作队列，绝不误删 1ms 抬指收尾回调。
+4. **锁屏与切后台零延迟**：监听 `ACTION_SCREEN_OFF/ON`、`ACTION_USER_PRESENT`（`KeyguardManager` 门控）与事件驱动前台包变更，切出游戏/拉下通知栏即刻 `setSurface(null)` 并触发 `resync()`。
