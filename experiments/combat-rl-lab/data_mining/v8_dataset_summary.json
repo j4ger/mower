@@ -1,0 +1,27 @@
+{
+  "total_verified_3star": 732,
+  "vs_v65_baseline": {
+    "v65": 273,
+    "gain_abs": 459,
+    "gain_mult": 2.68
+  },
+  "sources": {
+    "maa_track1_core120": 652,
+    "maa_prongA_new_ch9_ss": 78,
+    "video_prongB_tier2": 2
+  },
+  "stages_covered": 132,
+  "unique_ops": 228,
+  "zero_unseen_stage_leakage": true,
+  "zero_unseen_op_replays": 497,
+  "clean_3_to_8_op_setbc_drafts": 363,
+  "tiers": {
+    "TIER_TACTICAL": 317,
+    "TIER_AFK_STABLE": 179,
+    "TIER_ELITE_MICRO": 194,
+    "TIER_RETREAT_MICRO": 40,
+    "VIDEO_VERIFIED": 2
+  },
+  "skipped_leak": 35,
+  "skipped_dup": 6
+}

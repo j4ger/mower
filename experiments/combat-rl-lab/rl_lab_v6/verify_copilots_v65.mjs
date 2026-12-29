@@ -197,6 +197,7 @@ async function replayCopilot(stageId, parsed, tier = 'balanced', groupPickOffset
     // 1. Auto-cast skills ONLY according to each op's explicit skill_usage (NEVER overridden by SkillDaemon!)
     for (let si = 0; si < deckKeys.length; si++) {
       const pol = skillPolicies[si];
+      if (!pol) continue;
       const wantAuto = pol.usage === 1 || pol.usage === 3 || (pol.usage === 2 && autoCastCount[si] < pol.times);
       if (!wantAuto) continue;
       const key = deckKeys[si];
@@ -307,7 +308,12 @@ async function replayCopilot(stageId, parsed, tier = 'balanced', groupPickOffset
       }
     }
 
-    const evs = step(w, fc, cmds);
+    let evs;
+    try {
+      evs = step(w, fc, cmds);
+    } catch (err) {
+      return { ok: false, reason: 'sim_step_err', err: String(err?.message || err).slice(0, 120) };
+    }
     for (const ev of evs) {
       if (ev.type === 'death' && !opIdsBefore.has(ev.id)) kills++;
     }
