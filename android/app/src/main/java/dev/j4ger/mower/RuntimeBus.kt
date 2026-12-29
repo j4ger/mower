@@ -112,6 +112,8 @@ data class RuntimeState(
     val allowRefill: Boolean = false,
     /** 外观模式：system / light / dark。 */
     val themeMode: String = "system",
+    /** 瑞士编辑志强调色板：lime（酸柠）/ orange（国际橙）/ cyan（电光青）。 */
+    val uiAccent: String = "lime",
     /** Android 12+ Material You 壁纸动态取色开关。 */
     val dynamicColor: Boolean = true,
     /** 本地持久化的历史运行记录（最新在前）。 */

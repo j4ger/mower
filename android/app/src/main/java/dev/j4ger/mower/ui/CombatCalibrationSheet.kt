@@ -1,7 +1,9 @@
 package dev.j4ger.mower.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,8 +20,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Info
@@ -27,8 +27,8 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -45,13 +45,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -77,27 +76,24 @@ import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-// 战术画布语义色：固定高对比深色战术面板，确保浅色/深色主题下覆盖层意图均清晰可辨
-private val CanvasBg = Color(0xFF0E1519)
+// 战术画布固定深碳底色，确保浅/深色主题下青柠选位框与拖拽弧线均高对比可读
+private val CanvasBg = Color(0xFF0E1110)
 private val GridSoft = Color(0xFF8AA4B5)
 private val DockAmber = Color(0xFFF5B841)
-private val TileEmerald = Color(0xFF3EE8A5)
 private val DragCyan = Color(0xFF5CE1E6)
 private val DirSky = Color(0xFF7CC6FF)
 private val RadialCoral = Color(0xFFFF9E64)
 
 /**
- * 作战 AI 离线预演校准与模型管理抽屉。
- *
- * 为什么在未开游戏时就提供交互式 16:9 画布与 3 秒悬浮闪现：
- * 让用户在真正接管触控之前，离线确认 ONNX 模型状态、归一化坐标映射与覆盖层渲染链路，
- * 贯彻「先预演校验、后接管点击」的安全铁律。
+ * 作战 AI 模型与离线校准抽屉（瑞士编辑志风格）：
+ * 在真正接管触控之前离线确认 ONNX 模型状态、归一化坐标映射与覆盖层渲染链路。
  */
 @Composable
 fun CombatCalibrationSheetContent(
     state: RuntimeState,
     hint: String?,
     importingModel: Boolean,
+    compact: Boolean = false,
     onImportModel: () -> Unit,
     onEnableDemo: () -> Unit,
     onSwitchToLocalV7: () -> Unit,
@@ -107,6 +103,7 @@ fun CombatCalibrationSheetContent(
     onOpenA11y: () -> Unit,
     onClose: () -> Unit,
 ) {
+    val swiss = SwissTokens.current
     val context = LocalContext.current
     val dm = context.resources.displayMetrics
     // 优先使用捕获到的横屏基准尺寸；未捕获时按设备物理宽高推算横屏参考系
@@ -115,7 +112,7 @@ fun CombatCalibrationSheetContent(
 
     var previewStepIdx by rememberSaveable { mutableIntStateOf(0) }
     // 保留上一帧预览避免切换时闪烁，后台 Default 线程计算新帧以消除首次 dlopen 主线程卡顿
-    var previewHud by remember { mutableStateOf(CombatHudState(badgeText = "战术预演")) }
+    var previewHud by remember { mutableStateOf(CombatHudState(badgeText = "预演")) }
     LaunchedEffect(previewStepIdx, refW, refH) {
         val next = withContext(Dispatchers.Default) {
             CombatDriver.previewDemoStep(refW, refH, previewStepIdx)
@@ -137,40 +134,43 @@ fun CombatCalibrationSheetContent(
             .verticalScroll(rememberScrollState())
             .navigationBarsPadding()
             .imePadding()
-            .padding(horizontal = 20.dp)
-            .padding(bottom = 28.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+            .padding(horizontal = if (compact) 12.dp else 20.dp)
+            .padding(bottom = if (compact) 16.dp else 28.dp),
+        verticalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 14.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text("预演校准与模型管理", style = MaterialTheme.typography.titleLarge)
-            TextButton(onClick = onClose) { Text("完成") }
+            Text("模型与校准", style = MaterialTheme.typography.titleLarge)
+            TextButton(onClick = onClose) {
+                Text("完成", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onBackground)
+            }
         }
 
         if (!hint.isNullOrBlank()) {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(18.dp),
+                shape = RectangleShape,
                 color = MaterialTheme.colorScheme.tertiaryContainer,
+                border = BorderStroke(swiss.ruleBold, swiss.rule),
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Icon(
                         Icons.Rounded.Info,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onTertiaryContainer,
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(16.dp),
                     )
                     Text(
                         hint,
                         fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
+                        fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onTertiaryContainer,
                     )
                 }
@@ -203,11 +203,12 @@ fun CombatCalibrationSheetContent(
         )
 
         if (!state.accessibilityReady) {
-            // 无障碍服务未就绪时悬浮覆盖层不会挂载，提前禁用按钮并给出直达入口，避免静默无反应
+            // 无障碍服务未就绪时悬浮覆盖层不会挂载，提前禁用按钮并给出直达入口
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(18.dp),
+                shape = RectangleShape,
                 color = MaterialTheme.colorScheme.errorContainer,
+                border = BorderStroke(swiss.ruleBold, MaterialTheme.colorScheme.error),
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
@@ -215,24 +216,22 @@ fun CombatCalibrationSheetContent(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
-                        "请先开启无障碍服务以显示战术覆盖层",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
+                        "需开启无障碍",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onErrorContainer,
                         modifier = Modifier.weight(1f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
-                    TextButton(
+                    Button(
                         onClick = onOpenA11y,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        shape = RectangleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     ) {
-                        Text(
-                            "去开启",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                        )
+                        Text("去开启", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -242,31 +241,46 @@ fun CombatCalibrationSheetContent(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            FilledTonalButton(
+            OutlinedButton(
                 onClick = { onFlashOverlayPreview(previewStepIdx) },
                 enabled = state.accessibilityReady,
-                shape = CircleShape,
+                shape = RectangleShape,
+                border = BorderStroke(
+                    swiss.ruleBold,
+                    if (state.accessibilityReady) swiss.rule else swiss.ruleMuted,
+                ),
                 modifier = Modifier
                     .weight(1f)
                     .height(50.dp),
                 contentPadding = PaddingValues(horizontal = 12.dp),
             ) {
                 Text(
-                    "闪现预演 3s",
+                    "闪现 3s",
                     fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    fontWeight = FontWeight.ExtraBold,
                     maxLines = 1,
                     softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
             Button(
                 onClick = onStartSafeDryRun,
                 enabled = state.accessibilityReady,
-                shape = CircleShape,
+                shape = RectangleShape,
+                border = BorderStroke(
+                    swiss.ruleBold,
+                    if (state.accessibilityReady) swiss.rule else swiss.ruleMuted,
+                ),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = swiss.acid,
+                    contentColor = swiss.onAcid,
+                ),
                 modifier = Modifier
                     .weight(1f)
-                    .height(50.dp),
+                    .height(50.dp)
+                    .then(
+                        if (state.accessibilityReady) Modifier.swissHardShadow(2.dp, swiss.shadow)
+                        else Modifier,
+                    ),
                 contentPadding = PaddingValues(horizontal = 12.dp),
             ) {
                 Icon(
@@ -276,19 +290,18 @@ fun CombatCalibrationSheetContent(
                 )
                 Spacer(Modifier.width(4.dp))
                 Text(
-                    "开始预演",
+                    "启动预演",
                     fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.Black,
                     maxLines = 1,
                     softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
     }
 }
 
-/** 作战模型包状态卡：展示导入状态、友好说明以及导入/演示/切回本地入口。 */
+/** 作战模型包状态卡：展示模型状态与导入/演示/切回入口。 */
 @Composable
 private fun ModelPackStatusCard(
     state: RuntimeState,
@@ -298,40 +311,29 @@ private fun ModelPackStatusCard(
     onEnableDemo: () -> Unit,
     onSwitchToLocalV7: () -> Unit,
 ) {
+    val swiss = SwissTokens.current
     val (statusTitle, badgeText, badgeBg, badgeFg) = when (state.combatModelStatus) {
-        CombatModelStatus.V7_INT8_READY -> Quad(
-            "V7 INT8 模型就绪",
-            "已就绪",
-            MaterialTheme.colorScheme.primaryContainer,
-            MaterialTheme.colorScheme.onPrimaryContainer,
-        )
+        CombatModelStatus.V7_INT8_READY -> Quad("V7 INT8", "就绪", swiss.acid, swiss.onAcid)
         CombatModelStatus.DEMO_MOCK -> Quad(
-            "演示模式（Mock 后端）",
-            "演示中",
-            MaterialTheme.colorScheme.secondaryContainer,
-            MaterialTheme.colorScheme.onSecondaryContainer,
+            "演示模式",
+            "演示",
+            MaterialTheme.colorScheme.surfaceContainerHigh,
+            MaterialTheme.colorScheme.onSurface,
         )
         CombatModelStatus.NOT_IMPORTED -> Quad(
-            "未导入作战模型",
+            "未导入",
             "待导入",
-            MaterialTheme.colorScheme.tertiaryContainer,
-            MaterialTheme.colorScheme.onTertiaryContainer,
+            MaterialTheme.colorScheme.surface,
+            MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
-    val modelSummary = when {
-        state.combatModelInfo.isNotBlank() && state.combatModelStatus != CombatModelStatus.NOT_IMPORTED ->
-            state.combatModelInfo
-        else -> "支持导入本地 .onnx 模型（≤256 MB）"
-    }
+    val modelSummary = state.combatModelInfo
+        .takeIf { it.isNotBlank() && state.combatModelStatus != CombatModelStatus.NOT_IMPORTED }
     val showSwitchBackLocal = state.combatModelStatus == CombatModelStatus.DEMO_MOCK && hasLocalOnnx
 
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(24.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-    ) {
+    TonalGroupCard {
         Column(
-            modifier = Modifier.padding(18.dp),
+            modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
@@ -345,90 +347,92 @@ private fun ModelPackStatusCard(
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        modelSummary,
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    if (modelSummary != null) {
+                        Text(
+                            modelSummary,
+                            style = swiss.monoNumStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Normal),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
-                Surface(
-                    shape = CircleShape,
-                    color = badgeBg,
-                ) {
-                    Text(
-                        badgeText,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = badgeFg,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
+                SwissTag(
+                    text = badgeText,
+                    containerColor = badgeBg,
+                    contentColor = badgeFg,
+                    borderColor = swiss.rule,
+                )
             }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                FilledTonalButton(
+                Button(
                     onClick = onImportModel,
                     enabled = !importingModel,
-                    shape = CircleShape,
+                    shape = RectangleShape,
+                    border = BorderStroke(swiss.ruleBold, swiss.rule),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = swiss.ink,
+                        contentColor = MaterialTheme.colorScheme.background,
+                    ),
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                 ) {
                     if (importingModel) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(15.dp),
+                            modifier = Modifier.size(14.dp),
                             strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.background,
                         )
                         Spacer(Modifier.width(6.dp))
                     }
                     Text(
                         if (importingModel) "导入中…" else "导入 ONNX",
                         fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
                     )
                 }
                 if (showSwitchBackLocal) {
                     OutlinedButton(
                         onClick = onSwitchToLocalV7,
                         enabled = !importingModel,
-                        shape = CircleShape,
+                        shape = RectangleShape,
+                        border = BorderStroke(swiss.ruleBold, swiss.rule),
                         modifier = Modifier.weight(1f),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     ) {
                         Text(
-                            "切回本地 V7",
+                            "切回 V7",
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 } else {
+                    val demoEnabled = !importingModel && state.combatModelStatus != CombatModelStatus.DEMO_MOCK
                     OutlinedButton(
                         onClick = onEnableDemo,
-                        enabled = !importingModel && state.combatModelStatus != CombatModelStatus.DEMO_MOCK,
-                        shape = CircleShape,
+                        enabled = demoEnabled,
+                        shape = RectangleShape,
+                        border = BorderStroke(
+                            swiss.ruleBold,
+                            if (demoEnabled) swiss.rule else swiss.ruleMuted,
+                        ),
                         modifier = Modifier.weight(1f),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     ) {
                         Text(
                             "演示模式",
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -437,68 +441,50 @@ private fun ModelPackStatusCard(
     }
 }
 
-/** 3 节点诚实就绪条：仅展示可静态核验的真实前置条件，单行紧凑适配 360dp 窄屏。 */
+/** 3 节点就绪条：无障碍 → 模型 → 覆层，就绪态填充酸性青柠。 */
 @Composable
 private fun PipelineVerifyStrip(state: RuntimeState) {
+    val swiss = SwissTokens.current
     val hasModelOrDemo = state.combatModelStatus != CombatModelStatus.NOT_IMPORTED
     val nodes = listOf(
         "无障碍" to state.accessibilityReady,
-        "模型/演示" to hasModelOrDemo,
-        "战术覆层" to (state.combatGhostOverlay && state.accessibilityReady),
+        "模型" to hasModelOrDemo,
+        "覆层" to (state.combatGhostOverlay && state.accessibilityReady),
     )
 
-    Surface(
+    Row(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(22.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+        nodes.forEachIndexed { idx, (label, ready) ->
+            Surface(
+                modifier = Modifier.weight(1f),
+                shape = RectangleShape,
+                color = if (ready) swiss.acid else MaterialTheme.colorScheme.surface,
+                border = BorderStroke(swiss.ruleBold, if (ready) swiss.rule else swiss.ruleMuted),
             ) {
-                nodes.forEachIndexed { idx, (label, ready) ->
-                    Surface(
-                        modifier = Modifier.weight(1f),
-                        shape = CircleShape,
-                        color = if (ready) MaterialTheme.colorScheme.secondaryContainer
-                        else MaterialTheme.colorScheme.surfaceContainerHigh,
-                    ) {
-                        Box(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                label,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (ready) MaterialTheme.colorScheme.onSecondaryContainer
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                    if (idx < nodes.lastIndex) {
-                        Text(
-                            "→",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                        )
-                    }
+                Box(
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        label,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = if (ready) swiss.onAcid else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
-            Text(
-                "真机建议选择「共享单个应用 → 明日方舟」避免覆盖层入帧",
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            if (idx < nodes.lastIndex) {
+                Text(
+                    "→",
+                    style = swiss.monoNumStyle.copy(fontSize = 12.sp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }
@@ -514,132 +500,135 @@ private fun CombatIntentPreviewCanvas(
     showGrid: Boolean,
     onNextStep: () -> Unit,
 ) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(24.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+    val swiss = SwissTokens.current
+    TonalGroupCard {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Column {
-                    Text(
-                        "战术意图离线预演",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Text(
-                        "模拟帧 #${stepIdx + 1} · 归一化坐标系",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                FilledTonalButton(
-                    onClick = onNextStep,
-                    shape = CircleShape,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                    Icon(
-                        Icons.Rounded.Refresh,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text("切换预演帧", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                }
+                Text(
+                    "预演画布",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    "#${stepIdx + 1}",
+                    style = swiss.monoNumStyle.copy(fontSize = 12.sp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            OutlinedButton(
+                onClick = onNextStep,
+                shape = RectangleShape,
+                border = BorderStroke(swiss.ruleThin, swiss.rule),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            ) {
+                Icon(
+                    Icons.Rounded.Refresh,
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text("下一帧", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+
+        GroupDivider(color = swiss.rule)
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp)
+                .aspectRatio(16f / 9f)
+                .background(CanvasBg)
+                .border(swiss.ruleThin, swiss.rule),
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                drawTacticalGrid(showGrid = showGrid)
+                preview.dockBox?.let { drawTacticalBox(it, DockAmber, withCorners = false) }
+                preview.tileBox?.let { drawTacticalBox(it, swiss.acid, withCorners = true) }
+                preview.dragArrow?.let { drawCurvedDragArrow(it, DragCyan) }
+                preview.dirVector?.let { drawDirectionChevron(it, DirSky) }
+                preview.radialTarget?.let { drawRadialTargetRing(it, RadialCoral) }
             }
 
-            Box(
+            // 顶栏状态角标用 Compose 文本渲染，避免原生 Canvas 中文字体回落发虚
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .aspectRatio(16f / 9f)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(CanvasBg),
+                    .padding(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    drawTacticalGrid(showGrid = showGrid)
-                    preview.dockBox?.let { drawTacticalBox(it, DockAmber, withCorners = false) }
-                    preview.tileBox?.let { drawTacticalBox(it, TileEmerald, withCorners = true) }
-                    preview.dragArrow?.let { drawCurvedDragArrow(it, DragCyan) }
-                    preview.dirVector?.let { drawDirectionChevron(it, DirSky) }
-                    preview.radialTarget?.let { drawRadialTargetRing(it, RadialCoral) }
-                }
-
-                // 顶栏状态角标用 Compose 文本渲染，避免原生 Canvas 中文字体回落发虚
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Box(modifier = Modifier.weight(1f)) {
-                        Surface(
-                            shape = CircleShape,
-                            color = Color(0xCC13222B),
-                        ) {
-                            val safeConf = if (preview.confidence.isFinite()) preview.confidence else 0f
-                            val confPct = (safeConf * 100f).toInt().coerceIn(0, 100)
-                            Text(
-                                "${preview.badgeText.ifBlank { "战术预演" }} · $confPct%",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = Color(0xFFE7F6EE),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            )
-                        }
-                    }
+                Box(modifier = Modifier.weight(1f)) {
                     Surface(
-                        shape = CircleShape,
-                        color = Color(0xB3192630),
+                        shape = RectangleShape,
+                        color = Color(0xDD10100F),
+                        border = BorderStroke(1.dp, swiss.acid),
                     ) {
+                        val safeConf = if (preview.confidence.isFinite()) preview.confidence else 0f
+                        val confPct = (safeConf * 100f).toInt().coerceIn(0, 100)
                         Text(
-                            preview.backendTag.ifBlank { "离线预演" },
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = Color(0xFFAEC7D4),
+                            "${preview.badgeText.ifBlank { "预演" }} · $confPct%",
+                            style = swiss.monoNumStyle.copy(fontSize = 11.sp),
+                            color = swiss.acid,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                         )
                     }
                 }
+                Surface(
+                    shape = RectangleShape,
+                    color = Color(0xCC181816),
+                    border = BorderStroke(1.dp, Color(0xFF555550)),
+                ) {
+                    Text(
+                        preview.backendTag.ifBlank { "DEMO" },
+                        style = swiss.monoNumStyle.copy(fontSize = 10.sp),
+                        color = Color(0xFFE5E4DC),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                    )
+                }
+            }
 
-                preview.failSafeReason?.takeIf { it.isNotBlank() }?.let { reason ->
-                    Surface(
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .padding(10.dp),
-                        shape = CircleShape,
-                        color = Color(0xDD7B1D1D),
+            preview.failSafeReason?.takeIf { it.isNotBlank() }?.let { reason ->
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(8.dp),
+                    shape = RectangleShape,
+                    color = Color(0xE67B1D1D),
+                    border = BorderStroke(1.dp, Color(0xFFFF5A52)),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Icon(
-                                Icons.Rounded.Warning,
-                                contentDescription = null,
-                                tint = Color(0xFFFFDAD6),
-                                modifier = Modifier.size(13.dp),
-                            )
-                            Text(
-                                reason,
-                                fontSize = 11.sp,
-                                color = Color(0xFFFFDAD6),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                        Icon(
+                            Icons.Rounded.Warning,
+                            contentDescription = null,
+                            tint = Color(0xFFFFDAD6),
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Text(
+                            reason,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFFFFDAD6),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }
@@ -647,7 +636,7 @@ private fun CombatIntentPreviewCanvas(
     }
 }
 
-/** 校准选项组：展示横屏画面基准比例与覆层/手势日志开关。 */
+/** 校准选项组：横屏基准比例与参考网格/手势日志开关。 */
 @Composable
 private fun CalibrationOptionsGroup(
     refW: Int,
@@ -662,13 +651,13 @@ private fun CalibrationOptionsGroup(
         ratio in 2.08f..2.14f -> "19.5:9"
         else -> String.format(Locale.US, "%.2f:1", ratio)
     }
-    val resValue = if (refW > 0 && refH > 0) "${refW}×${refH} ($ratioLabel)" else "待捕获校准"
+    val resValue = if (refW > 0 && refH > 0) "${refW}×${refH} ($ratioLabel)" else "待校准"
 
     TonalGroupCard {
-        GroupRow(title = "画面基准与宽高比", value = resValue)
+        GroupRow(title = "基准比例", value = resValue)
         GroupDivider()
         GroupSwitchRow(
-            title = "覆盖层显示参考网格",
+            title = "参考网格",
             checked = state.combatShowGrid,
             onCheckedChange = { checked ->
                 onUpdateOption { it.copy(combatShowGrid = checked) }
@@ -676,7 +665,7 @@ private fun CalibrationOptionsGroup(
         )
         GroupDivider()
         GroupSwitchRow(
-            title = "记录预演手势日志",
+            title = "手势日志",
             checked = state.combatLogDryRunGestures,
             onCheckedChange = { checked ->
                 onUpdateOption { it.copy(combatLogDryRunGestures = checked) }
@@ -730,34 +719,31 @@ private fun DrawScope.drawTacticalBox(
     val w = (right - left).coerceAtLeast(4f)
     val h = (bottom - top).coerceAtLeast(4f)
     if (!left.isFinite() || !top.isFinite() || !w.isFinite() || !h.isFinite()) return
-    val corner = CornerRadius(6.dp.toPx(), 6.dp.toPx())
 
-    drawRoundRect(
-        color = color.copy(alpha = 0.16f),
+    drawRect(
+        color = color.copy(alpha = 0.14f),
         topLeft = Offset(left, top),
         size = Size(w, h),
-        cornerRadius = corner,
     )
-    drawRoundRect(
-        color = color.copy(alpha = 0.92f),
+    drawRect(
+        color = color.copy(alpha = 0.94f),
         topLeft = Offset(left, top),
         size = Size(w, h),
-        cornerRadius = corner,
-        style = Stroke(width = 1.8.dp.toPx()),
+        style = Stroke(width = 1.6.dp.toPx()),
     )
 
     if (withCorners) {
         val tick = min(w, h) * 0.28f
         val stroke = 2.6.dp.toPx()
-        // 四角战术角标强化选位框聚焦感
-        drawLine(color, Offset(left, top), Offset(left + tick, top), stroke, StrokeCap.Round)
-        drawLine(color, Offset(left, top), Offset(left, top + tick), stroke, StrokeCap.Round)
-        drawLine(color, Offset(right, top), Offset(right - tick, top), stroke, StrokeCap.Round)
-        drawLine(color, Offset(right, top), Offset(right, top + tick), stroke, StrokeCap.Round)
-        drawLine(color, Offset(left, bottom), Offset(left + tick, bottom), stroke, StrokeCap.Round)
-        drawLine(color, Offset(left, bottom), Offset(left, bottom - tick), stroke, StrokeCap.Round)
-        drawLine(color, Offset(right, bottom), Offset(right - tick, bottom), stroke, StrokeCap.Round)
-        drawLine(color, Offset(right, bottom), Offset(right, bottom - tick), stroke, StrokeCap.Round)
+        // 四角直角标尺强化选位框聚焦感
+        drawLine(color, Offset(left, top), Offset(left + tick, top), stroke, StrokeCap.Square)
+        drawLine(color, Offset(left, top), Offset(left, top + tick), stroke, StrokeCap.Square)
+        drawLine(color, Offset(right, top), Offset(right - tick, top), stroke, StrokeCap.Square)
+        drawLine(color, Offset(right, top), Offset(right, top + tick), stroke, StrokeCap.Square)
+        drawLine(color, Offset(left, bottom), Offset(left + tick, bottom), stroke, StrokeCap.Square)
+        drawLine(color, Offset(left, bottom), Offset(left, bottom - tick), stroke, StrokeCap.Square)
+        drawLine(color, Offset(right, bottom), Offset(right - tick, bottom), stroke, StrokeCap.Square)
+        drawLine(color, Offset(right, bottom), Offset(right, bottom - tick), stroke, StrokeCap.Square)
     }
 }
 
@@ -786,7 +772,6 @@ private fun DrawScope.drawCurvedDragArrow(arrow: NormArrowUi, color: Color) {
         moveTo(p0.x, p0.y)
         quadraticTo(ctrl.x, ctrl.y, p2.x, p2.y)
     }
-    // 柔光底描边 + 实线核心，避免与底层网格混淆
     drawPath(
         path = curve,
         color = color.copy(alpha = 0.28f),
@@ -834,7 +819,7 @@ private fun DrawScope.drawDirectionChevron(arrow: NormArrowUi, color: Color) {
         start = p0,
         end = p1,
         strokeWidth = 2.6.dp.toPx(),
-        cap = StrokeCap.Round,
+        cap = StrokeCap.Square,
     )
     val angle = atan2(p1.y - p0.y, p1.x - p0.x)
     if (!angle.isFinite()) return
@@ -857,7 +842,7 @@ private fun DrawScope.drawDirectionChevron(arrow: NormArrowUi, color: Color) {
     drawPath(
         path = chevron,
         color = color,
-        style = Stroke(width = 2.8.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+        style = Stroke(width = 2.8.dp.toPx(), cap = StrokeCap.Square, join = StrokeJoin.Miter),
     )
 }
 
@@ -891,8 +876,8 @@ private fun DrawScope.drawRadialTargetRing(rect: NormRectUi, color: Color) {
         style = Stroke(width = 1.4.dp.toPx()),
     )
     val cross = 5.dp.toPx()
-    drawLine(color, Offset(cx - cross, cy), Offset(cx + cross, cy), 1.4.dp.toPx(), StrokeCap.Round)
-    drawLine(color, Offset(cx, cy - cross), Offset(cx, cy + cross), 1.4.dp.toPx(), StrokeCap.Round)
+    drawLine(color, Offset(cx - cross, cy), Offset(cx + cross, cy), 1.4.dp.toPx(), StrokeCap.Square)
+    drawLine(color, Offset(cx, cy - cross), Offset(cx, cy + cross), 1.4.dp.toPx(), StrokeCap.Square)
 }
 
 private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)

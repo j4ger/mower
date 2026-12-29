@@ -25,6 +25,7 @@ object MowerPrefs {
     private const val K_ROUNDS = "max_rounds"
     private const val K_REFILL = "allow_refill"
     private const val K_THEME = "theme_mode"
+    private const val K_UI_ACCENT = "ui_accent"
     private const val K_DYNAMIC = "dynamic_color"
     private const val K_HISTORY = "run_history_json"
     private const val K_WORK_MODE = "work_mode"
@@ -71,6 +72,7 @@ object MowerPrefs {
                     maxRounds = p.getInt(K_ROUNDS, cur.maxRounds).coerceIn(1, 99),
                     allowRefill = p.getBoolean(K_REFILL, cur.allowRefill),
                     themeMode = p.getString(K_THEME, cur.themeMode) ?: "system",
+                    uiAccent = p.getString(K_UI_ACCENT, cur.uiAccent) ?: "lime",
                     dynamicColor = p.getBoolean(K_DYNAMIC, cur.dynamicColor),
                     runHistory = history,
                     workMode = savedWorkMode,
@@ -103,6 +105,7 @@ object MowerPrefs {
             .putInt(K_ROUNDS, s.maxRounds)
             .putBoolean(K_REFILL, s.allowRefill)
             .putString(K_THEME, s.themeMode)
+            .putString(K_UI_ACCENT, s.uiAccent)
             .putBoolean(K_DYNAMIC, s.dynamicColor)
             .putString(K_WORK_MODE, s.workMode.name)
             .putString(K_COMBAT_EXEC, s.combatExecMode.name)

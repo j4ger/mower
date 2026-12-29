@@ -27,13 +27,13 @@ import kotlin.math.min
 import kotlin.math.sin
 
 /**
- * 实时作战战术幽灵覆层（纯原生硬件加速 Canvas View）。
+ * 实时作战与日常意图幽灵覆层（Style D — Swiss Editorial Zine 硬件加速 Canvas View）。
  *
- * 为什么采用深色半透明磨砂徽章 + 深色外描边套壳（Outer Casing）：
- * - 明日方舟同时存在高亮度雪原/沙漠与极暗深海地图，单色亮线在亮图上易丢对比度；
- *   所有括号、拖拽弧线、朝向箭与轮盘环先画 `+2dp` 深色套壳再叠主色，可稳定维持 >7:1 对比度；
+ * 为什么采用锐利直角（SQUARE/MITER）+ 重墨黑套壳（#E6101010）+ 纸白硬边徽章：
+ * - 明日方舟同时存在高亮度雪原/沙漠与极暗深海/深色菜单界面，所有瞄准准星、括号、拖拽轨迹、
+ *   朝向箭与轮盘环均先绘 `+2.2dp` 重墨黑套壳再叠酸橙/电青主色，在亮暗战场均稳定维持 >10:1 对比度；
  * - 所有 `Paint`/`Path`/`RectF`/`FontMetrics` 均预分配，徽章文案在 `render()` 中预格式化缓存，
- *   并在 `STALE_HOLD_MS` 调度单次延迟触发器驱动真实 1800ms 过期淡出，空闲期零 CPU/零堆分配。
+ *   并在 `STALE_HOLD_MS` 调度单次延迟触发器驱动过期淡出，空闲期 View.GONE 零 CPU/零堆分配。
  */
 class TacticalGhostView(context: Context) : View(context) {
 
@@ -46,20 +46,44 @@ class TacticalGhostView(context: Context) : View(context) {
     @Volatile
     private var showGrid: Boolean = false
     @Volatile
+    private var accentKeyCached: String = "lime"
+    @Volatile
+    private var activeAccentColor: Int = COLOR_LIME
+    @Volatile
+    private var dryRunAccentColor: Int = COLOR_CYAN
+    @Volatile
     private var lastUpdateMonoMs: Long = 0L
 
-    /** 超轻日常提示淡出完毕后的回调（通知无障碍服务立刻置 View.GONE，零常驻 GPU 图层）。 */
-    var onFadedOut: (() -> Unit)? = null
+    /** 超轻日常提示淡出完毕后的回调（透传过期项 timestampMs，通知无障碍服务清理 HUD 并置 View.GONE，零常驻 GPU 图层）。 */
+    var onFadedOut: ((expiredTimestampMs: Long) -> Unit)? = null
 
     private var fadeCallbackFired: Boolean = false
 
-    // 预格式化徽章文本缓存（仅在 render() 变更时更新，onDraw 零 String.format 分配）
+    // 预格式化与预截断徽章文本缓存（仅在 render()/onSizeChanged() 变更时更新，onDraw 零分配）
     @Volatile
     private var cachedTitleRaw: String = "预演 · 待机"
     @Volatile
-    private var cachedMetaRaw: String = "演示模式 · 0.0fps · 0ms · T1 · 0%"
+    private var cachedMetaRaw: String = "0fps · 0ms · 0%"
     @Volatile
-    private var cachedMinimalLabel: String = ""
+    private var cachedMinimalRaw: String = ""
+    @Volatile
+    private var cachedTitleText: CharSequence = "预演 · 待机"
+    @Volatile
+    private var cachedTitleW: Float = 0f
+    @Volatile
+    private var cachedMetaText: CharSequence = "0fps · 0ms · 0%"
+    @Volatile
+    private var cachedMetaW: Float = 0f
+    @Volatile
+    private var cachedMinimalText: CharSequence = ""
+    @Volatile
+    private var cachedMinimalW: Float = 0f
+    @Volatile
+    private var textLayoutDirty: Boolean = true
+
+    // 缓存左上角挖孔/状态栏安全起点，避免 onDraw 每帧构造 Pair 与访问 rootWindowInsets
+    private var cachedBadgeX: Float = 12f * dp
+    private var cachedBadgeY: Float = 32f * dp
 
     // 状态栏高度兜底（API < 30 或尚未下发 WindowInsets 时防遮挡状态栏时钟）
     private val fallbackStatusBarHeightPx: Int by lazy {
@@ -73,11 +97,11 @@ class TacticalGhostView(context: Context) : View(context) {
         }
     }
 
-    // 预分配绘制对象，杜绝 onDraw 路径上产生临时 GC 压力
+    // 预分配 Swiss Editorial 锐利几何绘制对象，杜绝 onDraw 路径上产生临时 GC 压力
     private val casingStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
+        strokeCap = Paint.Cap.SQUARE
+        strokeJoin = Paint.Join.MITER
     }
     private val tileFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -85,8 +109,8 @@ class TacticalGhostView(context: Context) : View(context) {
     private val tileBracketPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 2.6f * dp
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
+        strokeCap = Paint.Cap.SQUARE
+        strokeJoin = Paint.Join.MITER
     }
     private val dockFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -94,11 +118,14 @@ class TacticalGhostView(context: Context) : View(context) {
     private val dockStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 2.2f * dp
+        strokeCap = Paint.Cap.SQUARE
+        strokeJoin = Paint.Join.MITER
     }
     private val dragSolidPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 2.6f * dp
-        strokeCap = Paint.Cap.ROUND
+        strokeCap = Paint.Cap.SQUARE
+        strokeJoin = Paint.Join.MITER
     }
     private val dragDashEffect = DashPathEffect(floatArrayOf(9f * dp, 6f * dp), 0f)
     private val arrowFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -107,12 +134,14 @@ class TacticalGhostView(context: Context) : View(context) {
     private val dirChevronPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 3f * dp
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
+        strokeCap = Paint.Cap.SQUARE
+        strokeJoin = Paint.Join.MITER
     }
     private val rippleStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 2.2f * dp
+        strokeCap = Paint.Cap.SQUARE
+        strokeJoin = Paint.Join.MITER
     }
     private val gridLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -122,7 +151,7 @@ class TacticalGhostView(context: Context) : View(context) {
     private val gridBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 1.5f * dp
-        color = Color.argb(135, 56, 189, 248)
+        color = Color.argb(165, 0, 229, 255)
     }
     private val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -130,32 +159,41 @@ class TacticalGhostView(context: Context) : View(context) {
     }
     private val badgeBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 1.1f * dp
-        color = COLOR_BADGE_BORDER
+        strokeWidth = 2f * dp
+        strokeCap = Paint.Cap.SQUARE
+        strokeJoin = Paint.Join.MITER
+        color = COLOR_INK
     }
     private val badgeDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
     }
+    private val dotStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1f * dp
+        strokeCap = Paint.Cap.SQUARE
+        strokeJoin = Paint.Join.MITER
+        color = COLOR_INK
+    }
     private val badgeTitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = COLOR_TEXT_PRIMARY
-        textSize = 12.5f * dp
-        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        color = COLOR_INK
+        textSize = 12f * dp
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
     }
     private val badgeMetaPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = COLOR_TEXT_SECONDARY
-        textSize = 10.5f * dp
-        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+        color = COLOR_INK_MUTED
+        textSize = 10f * dp
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
     }
     private val minimalPillPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = COLOR_TEXT_PRIMARY
-        textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 11f, resources.displayMetrics)
-        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        color = COLOR_INK
+        textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 11.5f, resources.displayMetrics)
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
     }
     private val minimalStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 2f * dp
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
+        strokeWidth = 2.2f * dp
+        strokeCap = Paint.Cap.SQUARE
+        strokeJoin = Paint.Join.MITER
     }
 
     // 预分配 FontMetrics 与几何缓冲，onDraw 零分配
@@ -164,6 +202,7 @@ class TacticalGhostView(context: Context) : View(context) {
     private val minimalFm = Paint.FontMetrics()
     private val workRect = RectF()
     private val badgeRect = RectF()
+    private val dotRect = RectF()
     private val workPath = Path()
 
     init {
@@ -174,6 +213,59 @@ class TacticalGhostView(context: Context) : View(context) {
         badgeTitlePaint.getFontMetrics(titleFm)
         badgeMetaPaint.getFontMetrics(metaFm)
         minimalPillPaint.getFontMetrics(minimalFm)
+        updateSafeBadgeOrigin(null)
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        updateSafeBadgeOrigin(rootWindowInsets)
+    }
+
+    override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
+        updateSafeBadgeOrigin(insets)
+        return super.onApplyWindowInsets(insets)
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        updateSafeBadgeOrigin(rootWindowInsets)
+        if (w > 1) {
+            recomputeEllipsizedTexts(w.toFloat())
+        }
+    }
+
+    /** 仅在主线程调用：按当前视图宽度一次性完成文本省略与宽度测量，确保 onDraw 动画帧零分配。 */
+    private fun recomputeEllipsizedTexts(viewW: Float) {
+        if (viewW <= 1f) return
+        val cornerPadH = 10f * dp
+        val cornerDotSz = 7f * dp
+        val cornerDotGap = 7f * dp
+        val maxBoxW = min(viewW * 0.42f, 240f * dp).coerceAtLeast(110f * dp)
+        val maxTitleW = (maxBoxW - cornerPadH * 2 - cornerDotSz - cornerDotGap).coerceAtLeast(40f * dp)
+        val maxMetaW = (maxBoxW - cornerPadH * 2).coerceAtLeast(40f * dp)
+
+        val titleSeq = TextUtils.ellipsize(cachedTitleRaw, badgeTitlePaint, maxTitleW, TextUtils.TruncateAt.END)
+        val metaSeq = TextUtils.ellipsize(cachedMetaRaw, badgeMetaPaint, maxMetaW, TextUtils.TruncateAt.END)
+        cachedTitleText = titleSeq
+        cachedTitleW = badgeTitlePaint.measureText(titleSeq, 0, titleSeq.length)
+        cachedMetaText = metaSeq
+        cachedMetaW = badgeMetaPaint.measureText(metaSeq, 0, metaSeq.length)
+
+        val minRaw = cachedMinimalRaw
+        if (minRaw.isEmpty()) {
+            cachedMinimalText = ""
+            cachedMinimalW = 0f
+        } else {
+            val minPadH = 8f * dp
+            val minDotSz = 5.5f * dp
+            val minDotGap = 6f * dp
+            val maxPillW = min(viewW * 0.45f, 180f * dp)
+            val maxLabelW = (maxPillW - minPadH * 2 - minDotSz - minDotGap).coerceAtLeast(36f * dp)
+            val minSeq = TextUtils.ellipsize(minRaw, minimalPillPaint, maxLabelW, TextUtils.TruncateAt.END)
+            cachedMinimalText = minSeq
+            cachedMinimalW = minimalPillPaint.measureText(minSeq, 0, minSeq.length)
+        }
+        textLayoutDirty = false
     }
 
     /** 更新覆层显示开关与 16:9 网格线开关。 */
@@ -186,12 +278,40 @@ class TacticalGhostView(context: Context) : View(context) {
         }
     }
 
+    /** 同步主题强调色（lime / orange / cyan）；熔断红线（#EF4444）永不被覆盖，cyan 主题下预演改用信号黄防混淆。 */
+    fun setAccent(accentKey: String) {
+        val normalized = when (accentKey) {
+            "orange", "cyan" -> accentKey
+            else -> "lime"
+        }
+        if (accentKeyCached == normalized) return
+        accentKeyCached = normalized
+        when (normalized) {
+            "orange" -> {
+                activeAccentColor = COLOR_ORANGE
+                dryRunAccentColor = COLOR_CYAN
+            }
+            "cyan" -> {
+                activeAccentColor = COLOR_CYAN
+                dryRunAccentColor = COLOR_DRY_YELLOW
+            }
+            else -> {
+                activeAccentColor = COLOR_LIME
+                dryRunAccentColor = COLOR_CYAN
+            }
+        }
+        gridBorderPaint.color = withAlpha(dryRunAccentColor, 165)
+        if (visibility == VISIBLE) {
+            postInvalidateOnAnimation()
+        }
+    }
+
     /** 推送最新的作战幽灵与遥测投影（可在任意线程调用，内部预格式化文本并重置过期淡出定时器）。 */
     fun render(state: CombatHudState) {
         hudState = state
         fadeCallbackFired = false
         if (state.minimalOverlay) {
-            cachedMinimalLabel = state.badgeText.trim()
+            cachedMinimalRaw = state.badgeText.trim()
         } else {
             val modeTag = when {
                 state.failSafeReason != null -> "熔断"
@@ -205,15 +325,30 @@ class TacticalGhostView(context: Context) : View(context) {
                 "$modeTag · ${state.badgeText.ifBlank { "观察中" }}"
             }
             val confPct = (state.confidence.coerceIn(0f, 1f) * 100f).toInt()
-            cachedMetaRaw = String.format(
-                Locale.US,
-                "%s · %.1ffps · %.0fms · T%d · %d%%",
-                state.backendTag.ifBlank { "演示" },
-                state.fps.coerceAtLeast(0f),
-                state.latencyMs.coerceAtLeast(0f),
-                state.trialIdx.coerceAtLeast(1),
-                confPct,
-            )
+            val backend = state.backendTag.trim()
+            cachedMetaRaw = if (backend.isNotEmpty()) {
+                String.format(
+                    Locale.US,
+                    "%s · %.0ffps · %.0fms · %d%%",
+                    backend,
+                    state.fps.coerceAtLeast(0f),
+                    state.latencyMs.coerceAtLeast(0f),
+                    confPct,
+                )
+            } else {
+                String.format(
+                    Locale.US,
+                    "%.0ffps · %.0fms · %d%%",
+                    state.fps.coerceAtLeast(0f),
+                    state.latencyMs.coerceAtLeast(0f),
+                    confPct,
+                )
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper() && width > 1) {
+            recomputeEllipsizedTexts(width.toFloat())
+        } else {
+            textLayoutDirty = true
         }
 
         val activeNow = state.active || state.calibrationPreviewActive
@@ -237,7 +372,14 @@ class TacticalGhostView(context: Context) : View(context) {
         fadeCallbackFired = false
         cachedTitleRaw = "预演 · 待机"
         cachedMetaRaw = ""
-        cachedMinimalLabel = ""
+        cachedMinimalRaw = ""
+        cachedTitleText = "预演 · 待机"
+        cachedTitleW = 0f
+        cachedMetaText = ""
+        cachedMetaW = 0f
+        cachedMinimalText = ""
+        cachedMinimalW = 0f
+        textLayoutDirty = true
         if (Looper.myLooper() == Looper.getMainLooper()) {
             invalidate()
         } else if (handler != null) {
@@ -305,8 +447,8 @@ class TacticalGhostView(context: Context) : View(context) {
 
         val accentColor = when {
             s.failSafeReason != null -> COLOR_DANGER
-            s.dryRun -> COLOR_DRY_RUN
-            else -> COLOR_TAKEOVER
+            s.dryRun -> dryRunAccentColor
+            else -> activeAccentColor
         }
 
         var needsNextFrame = false
@@ -325,7 +467,7 @@ class TacticalGhostView(context: Context) : View(context) {
             }
         }
 
-        drawCornerBadge(canvas, w, accentColor)
+        drawCornerBadge(canvas, w, accentColor, s.failSafeReason != null)
 
         if (needsNextFrame) {
             postInvalidateOnAnimation()
@@ -333,8 +475,9 @@ class TacticalGhostView(context: Context) : View(context) {
     }
 
     /**
-     * 日常自动化超轻落点提示：
-     * 仅绘制 2dp 翡翠绿细涟漪/虚线箭头 + 紧贴落点上方的微型深色磨砂胶囊，650ms 淡出后回调隐藏整层 View。
+     * 日常自动化超轻落点提示（Swiss Editorial 精密十字准星）：
+     * - 外扩张直角括号 + 十字刻线 + 酸橙中心方点（全套 #E6101010 墨黑套壳），
+     *   配紧贴落点的纸白墨边短标签，650ms 淡出后回调置 View.GONE，零常驻 GPU 图层。
      */
     private fun drawMinimalDailyHint(canvas: Canvas, w: Float, h: Float, s: CombatHudState) {
         val now = SystemClock.elapsedRealtime()
@@ -342,8 +485,9 @@ class TacticalGhostView(context: Context) : View(context) {
         if (ageMs >= MINIMAL_TOTAL_MS) {
             if (!fadeCallbackFired) {
                 fadeCallbackFired = true
-                // 延迟到 onDraw 返回后通知服务置 View.GONE，释放全屏 GPU 图层
-                post { onFadedOut?.invoke() }
+                val expiredTs = s.timestampMs
+                // 延迟到 onDraw 返回后通知服务清理过期 HUD 并置 View.GONE，释放全屏 GPU 图层
+                post { onFadedOut?.invoke(expiredTs) }
             }
             return
         }
@@ -359,40 +503,70 @@ class TacticalGhostView(context: Context) : View(context) {
         var anchorY = h * 0.85f
         var clearanceAbove = 14f * dp
 
+        val dailyAccent = activeAccentColor
         val target = s.radialTarget
         val drag = s.dragArrow
         when {
             target != null && toRectF(target, 0f, 0f, w, h, workRect) -> {
                 val cx = workRect.centerX()
                 val cy = workRect.centerY()
-                val baseR = (min(workRect.width(), workRect.height()) * 0.5f).coerceIn(13f * dp, 22f * dp)
-                val expandR = baseR * (1f + 1.15f * progress)
-                val ringAlpha = ((1f - progress * 0.72f) * alphaFactor).coerceIn(0f, 1f)
+                val baseHalf = (min(workRect.width(), workRect.height()) * 0.5f).coerceIn(13f * dp, 22f * dp)
+                val expandHalf = baseHalf * (1f + 0.72f * progress)
+                val bracketArm = (expandHalf * 0.42f).coerceIn(6f * dp, 12f * dp)
+                val bracketAlpha = ((1f - progress * 0.65f) * alphaFactor).coerceIn(0f, 1f)
 
-                // 外扩张细涟漪环 + 轻套壳描边
-                casingStrokePaint.strokeWidth = 3.8f * dp
+                // 1. 外扩张四角直角括号（墨黑套壳 + 主题强调色主线）
+                val bl = cx - expandHalf
+                val bt = cy - expandHalf
+                val br = cx + expandHalf
+                val bb = cy + expandHalf
+                workPath.reset()
+                workPath.moveTo(bl, bt + bracketArm); workPath.lineTo(bl, bt); workPath.lineTo(bl + bracketArm, bt)
+                workPath.moveTo(br - bracketArm, bt); workPath.lineTo(br, bt); workPath.lineTo(br, bt + bracketArm)
+                workPath.moveTo(br, bb - bracketArm); workPath.lineTo(br, bb); workPath.lineTo(br - bracketArm, bb)
+                workPath.moveTo(bl + bracketArm, bb); workPath.lineTo(bl, bb); workPath.lineTo(bl, bb - bracketArm)
+
+                casingStrokePaint.strokeWidth = 4.6f * dp
                 casingStrokePaint.pathEffect = null
-                casingStrokePaint.color = withAlpha(COLOR_CASING, (115 * ringAlpha).toInt())
-                canvas.drawCircle(cx, cy, expandR, casingStrokePaint)
+                casingStrokePaint.color = withAlpha(COLOR_CASING, (CASING_ALPHA * bracketAlpha).toInt())
+                canvas.drawPath(workPath, casingStrokePaint)
 
+                minimalStrokePaint.strokeWidth = 2.2f * dp
                 minimalStrokePaint.pathEffect = null
-                minimalStrokePaint.color = withAlpha(COLOR_DAILY_EMERALD, (230 * ringAlpha).toInt())
-                canvas.drawCircle(cx, cy, expandR, minimalStrokePaint)
+                minimalStrokePaint.color = withAlpha(dailyAccent, (250 * bracketAlpha).toInt())
+                canvas.drawPath(workPath, minimalStrokePaint)
 
-                // 核心落点细环 + 微圆点
-                casingStrokePaint.strokeWidth = 3.6f * dp
-                casingStrokePaint.color = withAlpha(COLOR_CASING, (130 * alphaFactor).toInt())
-                canvas.drawCircle(cx, cy, baseR * 0.55f, casingStrokePaint)
+                // 2. 内侧 Swiss 十字准星刻线（上/下/左/右四向短刻度）
+                val tickInner = 5.5f * dp
+                val tickOuter = (baseHalf * 0.68f).coerceAtLeast(10.5f * dp)
+                workPath.reset()
+                workPath.moveTo(cx, cy - tickOuter); workPath.lineTo(cx, cy - tickInner)
+                workPath.moveTo(cx, cy + tickInner); workPath.lineTo(cx, cy + tickOuter)
+                workPath.moveTo(cx - tickOuter, cy); workPath.lineTo(cx - tickInner, cy)
+                workPath.moveTo(cx + tickInner, cy); workPath.lineTo(cx + tickOuter, cy)
 
-                minimalStrokePaint.color = withAlpha(COLOR_DAILY_EMERALD, (245 * alphaFactor).toInt())
-                canvas.drawCircle(cx, cy, baseR * 0.55f, minimalStrokePaint)
+                casingStrokePaint.strokeWidth = 4.2f * dp
+                casingStrokePaint.color = withAlpha(COLOR_CASING, (CASING_ALPHA * alphaFactor).toInt())
+                canvas.drawPath(workPath, casingStrokePaint)
 
-                arrowFillPaint.color = withAlpha(COLOR_DAILY_EMERALD, (245 * alphaFactor).toInt())
-                canvas.drawCircle(cx, cy, 3f * dp, arrowFillPaint)
+                minimalStrokePaint.strokeWidth = 2f * dp
+                minimalStrokePaint.color = withAlpha(dailyAccent, (255 * alphaFactor).toInt())
+                canvas.drawPath(workPath, minimalStrokePaint)
+
+                // 3. 中心实心方点（先铺墨黑底框保证亮图对比度）
+                val outerHalf = 3.8f * dp
+                dotRect.set(cx - outerHalf, cy - outerHalf, cx + outerHalf, cy + outerHalf)
+                arrowFillPaint.color = withAlpha(COLOR_CASING, (CASING_ALPHA * alphaFactor).toInt())
+                canvas.drawRect(dotRect, arrowFillPaint)
+
+                val coreHalf = 2.5f * dp
+                dotRect.set(cx - coreHalf, cy - coreHalf, cx + coreHalf, cy + coreHalf)
+                arrowFillPaint.color = withAlpha(dailyAccent, (255 * alphaFactor).toInt())
+                canvas.drawRect(dotRect, arrowFillPaint)
 
                 anchorX = cx
                 anchorY = cy
-                clearanceAbove = baseR + 12f * dp
+                clearanceAbove = baseHalf + 14f * dp
             }
 
             drag != null && isFiniteArrow(drag) -> {
@@ -405,20 +579,29 @@ class TacticalGhostView(context: Context) : View(context) {
                     workPath.moveTo(x1, y1)
                     workPath.lineTo(x2, y2)
 
-                    casingStrokePaint.strokeWidth = 4f * dp
+                    casingStrokePaint.strokeWidth = 4.6f * dp
                     casingStrokePaint.pathEffect = dragDashEffect
-                    casingStrokePaint.color = withAlpha(COLOR_CASING, (135 * alphaFactor).toInt())
+                    casingStrokePaint.color = withAlpha(COLOR_CASING, (CASING_ALPHA * alphaFactor).toInt())
                     canvas.drawPath(workPath, casingStrokePaint)
 
+                    minimalStrokePaint.strokeWidth = 2.2f * dp
                     minimalStrokePaint.pathEffect = dragDashEffect
-                    minimalStrokePaint.color = withAlpha(COLOR_DAILY_EMERALD, (240 * alphaFactor).toInt())
+                    minimalStrokePaint.color = withAlpha(dailyAccent, (250 * alphaFactor).toInt())
                     canvas.drawPath(workPath, minimalStrokePaint)
 
-                    arrowFillPaint.color = withAlpha(COLOR_DAILY_EMERALD, (240 * alphaFactor).toInt())
-                    canvas.drawCircle(x1, y1, 3.2f * dp, arrowFillPaint)
+                    // 锐利方点起点锚标（墨黑套壳 + 主题强调色核心）
+                    val outerHalf = 4.2f * dp
+                    dotRect.set(x1 - outerHalf, y1 - outerHalf, x1 + outerHalf, y1 + outerHalf)
+                    arrowFillPaint.color = withAlpha(COLOR_CASING, (CASING_ALPHA * alphaFactor).toInt())
+                    canvas.drawRect(dotRect, arrowFillPaint)
+
+                    val coreHalf = 2.8f * dp
+                    dotRect.set(x1 - coreHalf, y1 - coreHalf, x1 + coreHalf, y1 + coreHalf)
+                    arrowFillPaint.color = withAlpha(dailyAccent, (255 * alphaFactor).toInt())
+                    canvas.drawRect(dotRect, arrowFillPaint)
 
                     val angle = atan2((y2 - y1).toDouble(), (x2 - x1).toDouble()).toFloat()
-                    drawArrowHead(canvas, x2, y2, angle, 9.5f * dp, COLOR_DAILY_EMERALD, alphaFactor)
+                    drawArrowHead(canvas, x2, y2, angle, 10.5f * dp, dailyAccent, alphaFactor)
 
                     anchorX = (x1 + x2) * 0.5f
                     anchorY = min(y1, y2)
@@ -427,15 +610,18 @@ class TacticalGhostView(context: Context) : View(context) {
             }
         }
 
-        val label = cachedMinimalLabel
+        if (textLayoutDirty) {
+            recomputeEllipsizedTexts(w)
+        }
+        val label = cachedMinimalText
         if (label.isNotEmpty()) {
-            drawMinimalFloatingPill(canvas, w, h, anchorX, anchorY, clearanceAbove, label, alphaFactor)
+            drawMinimalFloatingPill(canvas, w, h, anchorX, anchorY, clearanceAbove, label, cachedMinimalW, alphaFactor)
         }
 
         postInvalidateOnAnimation()
     }
 
-    /** 绘制紧贴落点/滑动中点的小巧微型胶囊，自动避开屏幕四边与挖孔区。 */
+    /** 绘制紧贴落点/滑动中点的 Swiss 纸白墨边短标签，自动避开屏幕四边与挖孔区（onDraw 零分配）。 */
     private fun drawMinimalFloatingPill(
         canvas: Canvas,
         viewW: Float,
@@ -443,23 +629,19 @@ class TacticalGhostView(context: Context) : View(context) {
         anchorX: Float,
         anchorY: Float,
         clearanceAbove: Float,
-        rawText: String,
+        ellipsized: CharSequence,
+        textW: Float,
         alphaFactor: Float,
     ) {
-        val (safeL, safeT) = safeBadgeOrigin()
-        val padH = 9f * dp
+        val safeL = cachedBadgeX
+        val safeT = cachedBadgeY
+        val padH = 8f * dp
         val padV = 4.5f * dp
-        val maxPillW = min(viewW * 0.45f, 180f * dp)
-        val ellipsized = TextUtils.ellipsize(
-            rawText,
-            minimalPillPaint,
-            (maxPillW - padH * 2).coerceAtLeast(36f * dp),
-            TextUtils.TruncateAt.END,
-        ).toString()
+        val dotSz = 5.5f * dp
+        val dotGap = 6f * dp
 
-        val textW = minimalPillPaint.measureText(ellipsized)
         val textH = minimalFm.bottom - minimalFm.top
-        val boxW = textW + padH * 2
+        val boxW = textW + dotSz + dotGap + padH * 2
         val boxH = textH + padV * 2
 
         val minX = maxOf(safeL, 10f * dp)
@@ -477,16 +659,26 @@ class TacticalGhostView(context: Context) : View(context) {
         }
 
         badgeRect.set(left, top, left + boxW, top + boxH)
-        val radius = boxH * 0.5f
+        val corner = 2f * dp
 
-        badgeBgPaint.color = withAlpha(COLOR_BADGE_BG, (224 * alphaFactor).toInt())
-        canvas.drawRoundRect(badgeRect, radius, radius, badgeBgPaint)
-        badgeBorderPaint.color = withAlpha(COLOR_DAILY_EMERALD, (165 * alphaFactor).toInt())
-        canvas.drawRoundRect(badgeRect, radius, radius, badgeBorderPaint)
+        badgeBgPaint.color = withAlpha(COLOR_BADGE_BG, (245 * alphaFactor).toInt())
+        canvas.drawRoundRect(badgeRect, corner, corner, badgeBgPaint)
+        badgeBorderPaint.strokeWidth = 1.8f * dp
+        badgeBorderPaint.color = withAlpha(COLOR_INK, (250 * alphaFactor).toInt())
+        canvas.drawRoundRect(badgeRect, corner, corner, badgeBorderPaint)
 
-        minimalPillPaint.color = withAlpha(COLOR_TEXT_PRIMARY, (248 * alphaFactor).toInt())
+        // 左侧主题强调色小方点 + 1dp 墨线描边
+        val dotLeft = left + padH
+        val dotTop = top + (boxH - dotSz) * 0.5f
+        dotRect.set(dotLeft, dotTop, dotLeft + dotSz, dotTop + dotSz)
+        badgeDotPaint.color = withAlpha(activeAccentColor, (255 * alphaFactor).toInt())
+        canvas.drawRect(dotRect, badgeDotPaint)
+        dotStrokePaint.color = withAlpha(COLOR_INK, (245 * alphaFactor).toInt())
+        canvas.drawRect(dotRect, dotStrokePaint)
+
+        minimalPillPaint.color = withAlpha(COLOR_INK, (252 * alphaFactor).toInt())
         val baseline = top + padV - minimalFm.top
-        canvas.drawText(ellipsized, left + padH, baseline, minimalPillPaint)
+        canvas.drawText(ellipsized, 0, ellipsized.length, dotLeft + dotSz + dotGap, baseline, minimalPillPaint)
     }
 
     /** 16:9 战术参考网格（用于校验不同挖孔/全面屏比例下棋盘坐标是否对齐）。 */
@@ -507,7 +699,7 @@ class TacticalGhostView(context: Context) : View(context) {
         }
     }
 
-    /** 绘制干员部署槽卡片高亮框（带深色外描边套壳）。 */
+    /** 绘制干员部署槽卡片高亮框（2dp 锐利圆角 + 重墨黑套壳）。 */
     private fun drawDockBox(
         canvas: Canvas,
         ox: Float,
@@ -519,20 +711,20 @@ class TacticalGhostView(context: Context) : View(context) {
         alphaFactor: Float,
     ) {
         if (!toRectF(box, ox, oy, w, h, workRect)) return
-        val radius = 8f * dp
-        dockFillPaint.color = withAlpha(accent, (38 * alphaFactor).toInt())
+        val radius = 2f * dp
+        dockFillPaint.color = withAlpha(accent, (36 * alphaFactor).toInt())
         canvas.drawRoundRect(workRect, radius, radius, dockFillPaint)
 
-        casingStrokePaint.strokeWidth = dockStrokePaint.strokeWidth + 2f * dp
+        casingStrokePaint.strokeWidth = dockStrokePaint.strokeWidth + 2.4f * dp
         casingStrokePaint.pathEffect = null
-        casingStrokePaint.color = withAlpha(COLOR_CASING, (150 * alphaFactor).toInt())
+        casingStrokePaint.color = withAlpha(COLOR_CASING, (CASING_ALPHA * alphaFactor).toInt())
         canvas.drawRoundRect(workRect, radius, radius, casingStrokePaint)
 
-        dockStrokePaint.color = withAlpha(accent, (235 * alphaFactor).toInt())
+        dockStrokePaint.color = withAlpha(accent, (245 * alphaFactor).toInt())
         canvas.drawRoundRect(workRect, radius, radius, dockStrokePaint)
     }
 
-    /** 绘制目标棋盘格四角战术括号（带深色套壳，亮暗地图均清晰通透）。 */
+    /** 绘制目标棋盘格四角直角括号（MITER 锐角 + 重墨黑套壳，亮暗地图均清晰通透）。 */
     private fun drawTileBrackets(
         canvas: Canvas,
         ox: Float,
@@ -550,8 +742,8 @@ class TacticalGhostView(context: Context) : View(context) {
         val b = workRect.bottom
         val arm = min(workRect.width(), workRect.height()) * 0.30f
 
-        tileFillPaint.color = withAlpha(accent, (32 * alphaFactor).toInt())
-        canvas.drawRoundRect(workRect, 4f * dp, 4f * dp, tileFillPaint)
+        tileFillPaint.color = withAlpha(accent, (30 * alphaFactor).toInt())
+        canvas.drawRect(workRect, tileFillPaint)
 
         workPath.reset()
         workPath.moveTo(l, t + arm); workPath.lineTo(l, t); workPath.lineTo(l + arm, t)
@@ -559,16 +751,16 @@ class TacticalGhostView(context: Context) : View(context) {
         workPath.moveTo(r, b - arm); workPath.lineTo(r, b); workPath.lineTo(r - arm, b)
         workPath.moveTo(l + arm, b); workPath.lineTo(l, b); workPath.lineTo(l, b - arm)
 
-        casingStrokePaint.strokeWidth = tileBracketPaint.strokeWidth + 2f * dp
+        casingStrokePaint.strokeWidth = tileBracketPaint.strokeWidth + 2.4f * dp
         casingStrokePaint.pathEffect = null
-        casingStrokePaint.color = withAlpha(COLOR_CASING, (150 * alphaFactor).toInt())
+        casingStrokePaint.color = withAlpha(COLOR_CASING, (CASING_ALPHA * alphaFactor).toInt())
         canvas.drawPath(workPath, casingStrokePaint)
 
-        tileBracketPaint.color = withAlpha(accent, (245 * alphaFactor).toInt())
+        tileBracketPaint.color = withAlpha(accent, (252 * alphaFactor).toInt())
         canvas.drawPath(workPath, tileBracketPaint)
     }
 
-    /** 绘制从干员槽位到目标格的弧形拖拽轨迹（深色外描边套壳 + 预演虚线 / 接管实线）。 */
+    /** 绘制从干员槽位到目标格的弧形拖拽轨迹（重墨黑套壳 + 预演虚线 / 接管实线 + 方点起标）。 */
     private fun drawDragArc(
         canvas: Canvas,
         ox: Float,
@@ -598,25 +790,31 @@ class TacticalGhostView(context: Context) : View(context) {
         workPath.moveTo(x1, y1)
         workPath.quadTo(cx, cy, x2, y2)
 
-        casingStrokePaint.strokeWidth = dragSolidPaint.strokeWidth + 2.2f * dp
+        casingStrokePaint.strokeWidth = dragSolidPaint.strokeWidth + 2.4f * dp
         casingStrokePaint.pathEffect = if (dryRun) dragDashEffect else null
-        casingStrokePaint.color = withAlpha(COLOR_CASING, (150 * alphaFactor).toInt())
+        casingStrokePaint.color = withAlpha(COLOR_CASING, (CASING_ALPHA * alphaFactor).toInt())
         canvas.drawPath(workPath, casingStrokePaint)
 
-        dragSolidPaint.color = withAlpha(accent, (240 * alphaFactor).toInt())
+        dragSolidPaint.color = withAlpha(accent, (250 * alphaFactor).toInt())
         dragSolidPaint.pathEffect = if (dryRun) dragDashEffect else null
         canvas.drawPath(workPath, dragSolidPaint)
 
-        arrowFillPaint.color = withAlpha(COLOR_CASING, (150 * alphaFactor).toInt())
-        canvas.drawCircle(x1, y1, 5.5f * dp, arrowFillPaint)
-        arrowFillPaint.color = withAlpha(accent, (245 * alphaFactor).toInt())
-        canvas.drawCircle(x1, y1, 4f * dp, arrowFillPaint)
+        // 起点方标（墨黑套壳 + 强调色核心）
+        val outerHalf = 5f * dp
+        dotRect.set(x1 - outerHalf, y1 - outerHalf, x1 + outerHalf, y1 + outerHalf)
+        arrowFillPaint.color = withAlpha(COLOR_CASING, (CASING_ALPHA * alphaFactor).toInt())
+        canvas.drawRect(dotRect, arrowFillPaint)
+
+        val coreHalf = 3.5f * dp
+        dotRect.set(x1 - coreHalf, y1 - coreHalf, x1 + coreHalf, y1 + coreHalf)
+        arrowFillPaint.color = withAlpha(accent, (252 * alphaFactor).toInt())
+        canvas.drawRect(dotRect, arrowFillPaint)
 
         val angle = atan2((y2 - cy).toDouble(), (x2 - cx).toDouble()).toFloat()
-        drawArrowHead(canvas, x2, y2, angle, 11.5f * dp, accent, alphaFactor)
+        drawArrowHead(canvas, x2, y2, angle, 12f * dp, accent, alphaFactor)
     }
 
-    /** 绘制部署朝向双翼箭头（Chevron Vector + 深色套壳）。 */
+    /** 绘制部署朝向双翼箭头（MITER 尖角 + 重墨黑套壳）。 */
     private fun drawDirectionChevron(
         canvas: Canvas,
         ox: Float,
@@ -649,16 +847,16 @@ class TacticalGhostView(context: Context) : View(context) {
         workPath.lineTo(x2, y2)
         workPath.lineTo(rx, ry)
 
-        casingStrokePaint.strokeWidth = dirChevronPaint.strokeWidth + 2f * dp
+        casingStrokePaint.strokeWidth = dirChevronPaint.strokeWidth + 2.4f * dp
         casingStrokePaint.pathEffect = null
-        casingStrokePaint.color = withAlpha(COLOR_CASING, (150 * alphaFactor).toInt())
+        casingStrokePaint.color = withAlpha(COLOR_CASING, (CASING_ALPHA * alphaFactor).toInt())
         canvas.drawPath(workPath, casingStrokePaint)
 
-        dirChevronPaint.color = withAlpha(accent, (248 * alphaFactor).toInt())
+        dirChevronPaint.color = withAlpha(accent, (252 * alphaFactor).toInt())
         canvas.drawPath(workPath, dirChevronPaint)
     }
 
-    /** 绘制技能/撤退轮盘目标扩张涟漪（带深色套壳）。 */
+    /** 绘制技能/撤退轮盘目标扩张准星环（内外双环均带重墨黑套壳）。 */
     private fun drawRadialRipple(
         canvas: Canvas,
         ox: Float,
@@ -675,27 +873,28 @@ class TacticalGhostView(context: Context) : View(context) {
         val cy = workRect.centerY()
         val baseRadius = (min(workRect.width(), workRect.height()) * 0.5f).coerceAtLeast(14f * dp)
 
-        casingStrokePaint.strokeWidth = rippleStrokePaint.strokeWidth + 2f * dp
+        casingStrokePaint.strokeWidth = rippleStrokePaint.strokeWidth + 2.4f * dp
         casingStrokePaint.pathEffect = null
-        casingStrokePaint.color = withAlpha(COLOR_CASING, (140 * alphaFactor).toInt())
+        casingStrokePaint.color = withAlpha(COLOR_CASING, (CASING_ALPHA * alphaFactor).toInt())
         canvas.drawCircle(cx, cy, baseRadius, casingStrokePaint)
 
-        rippleStrokePaint.color = withAlpha(accent, (240 * alphaFactor).toInt())
+        rippleStrokePaint.color = withAlpha(accent, (250 * alphaFactor).toInt())
         canvas.drawCircle(cx, cy, baseRadius, rippleStrokePaint)
 
         val phase = ((nowMonoMs % RIPPLE_PERIOD_MS).toFloat() / RIPPLE_PERIOD_MS.toFloat())
         val rippleRadius = baseRadius * (1f + 0.85f * phase)
-        val rippleAlpha = ((1f - phase) * 200f * alphaFactor).toInt().coerceIn(0, 255)
-        rippleStrokePaint.color = withAlpha(accent, rippleAlpha)
+        val rippleFactor = (1f - phase) * alphaFactor
+        casingStrokePaint.color = withAlpha(COLOR_CASING, (CASING_ALPHA * 0.85f * rippleFactor).toInt())
+        canvas.drawCircle(cx, cy, rippleRadius, casingStrokePaint)
+        rippleStrokePaint.color = withAlpha(accent, (220f * rippleFactor).toInt().coerceIn(0, 255))
         canvas.drawCircle(cx, cy, rippleRadius, rippleStrokePaint)
     }
 
-    /** 读取挖孔与状态栏安全内边距，避免左上角徽章遮挡前置挖孔摄像头或状态栏时钟。 */
-    private fun safeBadgeOrigin(): Pair<Float, Float> {
+    /** 缓存挖孔与状态栏安全内边距到基本类型字段，避免 onDraw 每帧访问 insets 或分配 Pair。 */
+    private fun updateSafeBadgeOrigin(insets: WindowInsets?) {
         var insetLeft = 0
         var insetTop = 0
         var statusBarTop = fallbackStatusBarHeightPx
-        val insets = rootWindowInsets
         if (insets != null) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val sb = insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars())
@@ -711,28 +910,28 @@ class TacticalGhostView(context: Context) : View(context) {
                 }
             }
         }
-        val left = maxOf(insetLeft, 0) + 12f * dp
-        val top = maxOf(insetTop, statusBarTop) + 8f * dp
-        return left to top
+        cachedBadgeX = maxOf(insetLeft, 0) + 12f * dp
+        cachedBadgeY = maxOf(insetTop, statusBarTop) + 8f * dp
     }
 
-    /** 绘制左上角深色磨砂遥测微徽章（高对比度，自适应挖孔与最大宽度省略）。 */
-    private fun drawCornerBadge(canvas: Canvas, viewW: Float, accent: Int) {
-        val (left, top) = safeBadgeOrigin()
-        val padH = 11f * dp
-        val padV = 7f * dp
-        val dotRadius = 4f * dp
+    /** 绘制左上角 Swiss Editorial 纸白墨边遥测徽章（2dp 锐角 + 2dp 墨线 + 等宽极简遥测，onDraw 零分配）。 */
+    private fun drawCornerBadge(canvas: Canvas, viewW: Float, accent: Int, isFailSafe: Boolean) {
+        if (textLayoutDirty) {
+            recomputeEllipsizedTexts(viewW)
+        }
+        val left = cachedBadgeX
+        val top = cachedBadgeY
+        val padH = 10f * dp
+        val padV = 6.5f * dp
+        val dotSz = 7f * dp
         val dotGap = 7f * dp
-        val maxBoxW = min(viewW * 0.42f, 260f * dp).coerceAtLeast(110f * dp)
-        val maxTitleW = (maxBoxW - padH * 2 - dotRadius * 2 - dotGap).coerceAtLeast(40f * dp)
-        val maxMetaW = (maxBoxW - padH * 2).coerceAtLeast(40f * dp)
+        val maxBoxW = min(viewW * 0.42f, 240f * dp).coerceAtLeast(110f * dp)
 
-        val titleLine = TextUtils.ellipsize(cachedTitleRaw, badgeTitlePaint, maxTitleW, TextUtils.TruncateAt.END).toString()
-        val metaLine = TextUtils.ellipsize(cachedMetaRaw, badgeMetaPaint, maxMetaW, TextUtils.TruncateAt.END).toString()
-
-        val titleW = badgeTitlePaint.measureText(titleLine)
-        val metaW = badgeMetaPaint.measureText(metaLine)
-        val contentW = maxOf(titleW + dotRadius * 2 + dotGap, metaW)
+        val titleLine = cachedTitleText
+        val metaLine = cachedMetaText
+        val titleW = cachedTitleW
+        val metaW = cachedMetaW
+        val contentW = maxOf(titleW + dotSz + dotGap, metaW)
         val titleH = titleFm.bottom - titleFm.top
         val metaH = metaFm.bottom - metaFm.top
         val lineGap = 2f * dp
@@ -741,21 +940,26 @@ class TacticalGhostView(context: Context) : View(context) {
         val boxH = titleH + lineGap + metaH + padV * 2
 
         badgeRect.set(left, top, left + boxW, top + boxH)
-        val corner = 12f * dp
+        val corner = 2f * dp
         badgeBgPaint.color = COLOR_BADGE_BG
         canvas.drawRoundRect(badgeRect, corner, corner, badgeBgPaint)
-        badgeBorderPaint.color = withAlpha(accent, 140)
+        badgeBorderPaint.strokeWidth = 2f * dp
+        badgeBorderPaint.color = if (isFailSafe) COLOR_DANGER else COLOR_INK
         canvas.drawRoundRect(badgeRect, corner, corner, badgeBorderPaint)
 
         val titleBaseline = top + padV - titleFm.top
-        val dotCx = left + padH + dotRadius
-        val dotCy = top + padV + titleH * 0.5f
+        val dotLeft = left + padH
+        val dotTop = top + padV + (titleH - dotSz) * 0.5f
+        dotRect.set(dotLeft, dotTop, dotLeft + dotSz, dotTop + dotSz)
         badgeDotPaint.color = accent
-        canvas.drawCircle(dotCx, dotCy, dotRadius, badgeDotPaint)
-        canvas.drawText(titleLine, dotCx + dotRadius + dotGap, titleBaseline, badgeTitlePaint)
+        canvas.drawRect(dotRect, badgeDotPaint)
+        dotStrokePaint.color = COLOR_INK
+        canvas.drawRect(dotRect, dotStrokePaint)
+
+        canvas.drawText(titleLine, 0, titleLine.length, dotLeft + dotSz + dotGap, titleBaseline, badgeTitlePaint)
 
         val metaBaseline = top + padV + titleH + lineGap - metaFm.top
-        canvas.drawText(metaLine, left + padH, metaBaseline, badgeMetaPaint)
+        canvas.drawText(metaLine, 0, metaLine.length, left + padH, metaBaseline, badgeMetaPaint)
     }
 
     private fun drawArrowHead(
@@ -778,12 +982,12 @@ class TacticalGhostView(context: Context) : View(context) {
         workPath.lineTo(x2, y2)
         workPath.close()
 
-        casingStrokePaint.strokeWidth = 2f * dp
+        casingStrokePaint.strokeWidth = 2.6f * dp
         casingStrokePaint.pathEffect = null
-        casingStrokePaint.color = withAlpha(COLOR_CASING, (150 * alphaFactor).toInt())
+        casingStrokePaint.color = withAlpha(COLOR_CASING, (CASING_ALPHA * alphaFactor).toInt())
         canvas.drawPath(workPath, casingStrokePaint)
 
-        arrowFillPaint.color = withAlpha(accent, (245 * alphaFactor).toInt())
+        arrowFillPaint.color = withAlpha(accent, (252 * alphaFactor).toInt())
         canvas.drawPath(workPath, arrowFillPaint)
     }
 
@@ -814,14 +1018,16 @@ class TacticalGhostView(context: Context) : View(context) {
         private const val MINIMAL_TOTAL_MS = MINIMAL_HOLD_MS + MINIMAL_FADE_MS
         private const val RIPPLE_PERIOD_MS = 900L
 
-        private val COLOR_DRY_RUN = Color.rgb(56, 189, 248)
-        private val COLOR_TAKEOVER = Color.rgb(52, 211, 153)
-        private val COLOR_DAILY_EMERALD = Color.rgb(16, 185, 129)
-        private val COLOR_DANGER = Color.rgb(248, 113, 113)
-        private val COLOR_CASING = Color.rgb(10, 16, 24)
-        private val COLOR_BADGE_BG = Color.argb(230, 17, 24, 32)
-        private val COLOR_BADGE_BORDER = Color.argb(90, 203, 213, 225)
-        private val COLOR_TEXT_PRIMARY = Color.rgb(241, 245, 249)
-        private val COLOR_TEXT_SECONDARY = Color.rgb(203, 213, 225)
+        private const val CASING_ALPHA = 230                     // 0xE6 → #E6101010 重墨套壳
+
+        private val COLOR_LIME = Color.rgb(204, 255, 0)          // #CCFF00 酸橙（默认）
+        private val COLOR_ORANGE = Color.rgb(255, 77, 0)         // #FF4D00 国际橙
+        private val COLOR_CYAN = Color.rgb(0, 229, 255)          // #00E5FF 电青
+        private val COLOR_DRY_YELLOW = Color.rgb(255, 230, 0)    // #FFE600 cyan 主题下的预演区分色
+        private val COLOR_DANGER = Color.rgb(239, 68, 68)        // #EF4444 熔断深红硬锁
+        private val COLOR_CASING = Color.rgb(16, 16, 16)         // #101010 墨黑套壳基色
+        private val COLOR_BADGE_BG = Color.argb(245, 250, 249, 245) // #F5FAF9F5 纸白徽章底
+        private val COLOR_INK = Color.rgb(16, 16, 16)            // #101010 墨黑正文/硬边
+        private val COLOR_INK_MUTED = Color.rgb(88, 87, 82)      // #585752 副标等宽灰
     }
 }

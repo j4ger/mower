@@ -1,24 +1,25 @@
 package dev.j4ger.mower.ui
 
 import android.app.Activity
-import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
@@ -26,116 +27,282 @@ import dev.j4ger.mower.BorderMode
 import dev.j4ger.mower.RuntimeState
 import dev.j4ger.mower.phaseLabel
 
-// 回落色板（Android 11 及以下或关闭动态取色时使用）：柔和翡翠绿 Material 3 Tonal Palette
-private val SageLightScheme = lightColorScheme(
-    primary = Color(0xFF146C43),
-    onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFB4F3CF),
-    onPrimaryContainer = Color(0xFF002111),
-    secondary = Color(0xFF4C6356),
-    onSecondary = Color(0xFFFFFFFF),
-    secondaryContainer = Color(0xFFCFE9D8),
-    onSecondaryContainer = Color(0xFF092015),
-    tertiary = Color(0xFF7D5700),
-    onTertiary = Color(0xFFFFFFFF),
-    tertiaryContainer = Color(0xFFFFEFC4),
-    onTertiaryContainer = Color(0xFF281900),
-    error = Color(0xFFBA1A1A),
-    onError = Color(0xFFFFFFFF),
-    errorContainer = Color(0xFFFFDAD6),
-    onErrorContainer = Color(0xFF410002),
-    background = Color(0xFFF6FBF6),
-    onBackground = Color(0xFF181D19),
-    surface = Color(0xFFF6FBF6),
-    onSurface = Color(0xFF181D19),
-    surfaceVariant = Color(0xFFDEE5DE),
-    onSurfaceVariant = Color(0xFF414942),
-    surfaceContainerLowest = Color(0xFFFFFFFF),
-    surfaceContainerLow = Color(0xFFECF3EC),
-    surfaceContainer = Color(0xFFE6EEE6),
-    surfaceContainerHigh = Color(0xFFE0EAE1),
-    surfaceContainerHighest = Color(0xFFDBE4DC),
-    outline = Color(0xFF727972),
-    outlineVariant = Color(0xFFD2DDD3),
+/**
+ * 瑞士编辑志三款标志性印刷主墨：
+ * 橙墨在浅色纸面配 #101010 炭黑文字对比度达 5.74:1（优于白字 3.33:1），且还原瑞士海报黑墨套印质感。
+ */
+@Immutable
+data class SwissAccentSpec(
+    val key: String,
+    val label: String,
+    val lightAccent: Color,
+    val lightOnAccent: Color,
+    val darkAccent: Color,
+    val darkOnAccent: Color,
 )
 
-private val SageDarkScheme = darkColorScheme(
-    primary = Color(0xFF7FE0A8),
-    onPrimary = Color(0xFF00391F),
-    primaryContainer = Color(0xFF005230),
-    onPrimaryContainer = Color(0xFFB4F3CF),
-    secondary = Color(0xFFB3CCBC),
-    onSecondary = Color(0xFF1F3529),
-    secondaryContainer = Color(0xFF354B3F),
-    onSecondaryContainer = Color(0xFFCFE9D8),
-    tertiary = Color(0xFFF5C148),
-    onTertiary = Color(0xFF422C00),
-    tertiaryContainer = Color(0xFF5D4200),
-    onTertiaryContainer = Color(0xFFFFEFC4),
-    error = Color(0xFFFFB4AB),
-    onError = Color(0xFF690005),
-    errorContainer = Color(0xFF631717),
-    onErrorContainer = Color(0xFFFFDAD6),
-    background = Color(0xFF101511),
-    onBackground = Color(0xFFE2E8E2),
-    surface = Color(0xFF101511),
-    onSurface = Color(0xFFE2E8E2),
-    surfaceVariant = Color(0xFF414942),
-    onSurfaceVariant = Color(0xFFA0ADA3),
-    surfaceContainerLowest = Color(0xFF0B0F0C),
-    surfaceContainerLow = Color(0xFF181E1A),
-    surfaceContainer = Color(0xFF1C231E),
-    surfaceContainerHigh = Color(0xFF232B26),
-    surfaceContainerHighest = Color(0xFF2D3630),
-    outline = Color(0xFF6E7B71),
-    outlineVariant = Color(0xFF29332C),
+val SWISS_ACCENTS: List<SwissAccentSpec> = listOf(
+    SwissAccentSpec(
+        key = "lime",
+        label = "酸柠",
+        lightAccent = Color(0xFFCCFF00),
+        lightOnAccent = Color(0xFF101010),
+        darkAccent = Color(0xFFD4FF2A),
+        darkOnAccent = Color(0xFF10100F),
+    ),
+    SwissAccentSpec(
+        key = "orange",
+        label = "信号橙",
+        lightAccent = Color(0xFFFF4D00),
+        lightOnAccent = Color(0xFF101010),
+        darkAccent = Color(0xFFFF5E1A),
+        darkOnAccent = Color(0xFF10100F),
+    ),
+    SwissAccentSpec(
+        key = "cyan",
+        label = "电光青",
+        lightAccent = Color(0xFF00E5FF),
+        lightOnAccent = Color(0xFF101010),
+        darkAccent = Color(0xFF26ECFF),
+        darkOnAccent = Color(0xFF10100F),
+    ),
 )
+
+private fun resolveAccent(key: String): SwissAccentSpec =
+    SWISS_ACCENTS.firstOrNull { it.key == key } ?: SWISS_ACCENTS.first()
+
+private fun swissLightScheme(accent: SwissAccentSpec): ColorScheme = lightColorScheme(
+    primary = Color(0xFF101010),
+    onPrimary = Color(0xFFFAF9F5),
+    primaryContainer = accent.lightAccent,
+    onPrimaryContainer = accent.lightOnAccent,
+    secondary = Color(0xFF2C2C2A),
+    onSecondary = Color(0xFFFAF9F5),
+    secondaryContainer = Color(0xFFECEAE1),
+    onSecondaryContainer = Color(0xFF101010),
+    tertiary = Color(0xFFD97706),
+    onTertiary = Color(0xFFFFFFFF),
+    tertiaryContainer = Color(0xFFFEF3C7),
+    onTertiaryContainer = Color(0xFF78350F),
+    error = Color(0xFFD91E18),
+    onError = Color(0xFFFFFFFF),
+    errorContainer = Color(0xFFFEECEB),
+    onErrorContainer = Color(0xFF7F1D1D),
+    background = Color(0xFFFAF9F5),
+    onBackground = Color(0xFF101010),
+    surface = Color(0xFFFFFFFF),
+    onSurface = Color(0xFF101010),
+    surfaceVariant = Color(0xFFEAE8DF),
+    onSurfaceVariant = Color(0xFF585752),
+    surfaceContainerLowest = Color(0xFFFFFFFF),
+    surfaceContainerLow = Color(0xFFF3F1EA),
+    surfaceContainer = Color(0xFFECEAE1),
+    surfaceContainerHigh = Color(0xFFE5E3D9),
+    surfaceContainerHighest = Color(0xFFDDDAD0),
+    outline = Color(0xFF101010),
+    outlineVariant = Color(0xFFD4D2C9),
+)
+
+private fun swissDarkScheme(accent: SwissAccentSpec): ColorScheme = darkColorScheme(
+    primary = accent.darkAccent,
+    onPrimary = accent.darkOnAccent,
+    primaryContainer = accent.darkAccent,
+    onPrimaryContainer = accent.darkOnAccent,
+    secondary = Color(0xFFD6D5CD),
+    onSecondary = Color(0xFF10100F),
+    secondaryContainer = Color(0xFF252522),
+    onSecondaryContainer = Color(0xFFF5F4EE),
+    tertiary = Color(0xFFF59E0B),
+    onTertiary = Color(0xFF10100F),
+    tertiaryContainer = Color(0xFF3A2906),
+    onTertiaryContainer = Color(0xFFFDE68A),
+    error = Color(0xFFFF5A52),
+    onError = Color(0xFF10100F),
+    errorContainer = Color(0xFF3B1312),
+    onErrorContainer = Color(0xFFFFDAD6),
+    background = Color(0xFF10100F),
+    onBackground = Color(0xFFF5F4EE),
+    surface = Color(0xFF181816),
+    onSurface = Color(0xFFF5F4EE),
+    surfaceVariant = Color(0xFF282825),
+    onSurfaceVariant = Color(0xFFA3A29A),
+    surfaceContainerLowest = Color(0xFF0C0C0B),
+    surfaceContainerLow = Color(0xFF1A1A18),
+    surfaceContainer = Color(0xFF22221F),
+    surfaceContainerHigh = Color(0xFF2A2A26),
+    surfaceContainerHighest = Color(0xFF33332F),
+    outline = Color(0xFFF5F4EE),
+    outlineVariant = Color(0xFF33332F),
+)
+
+/**
+ * 瑞士编辑志设计令牌：统一墨线粗细、可选印刷主墨、硬偏移阴影与海报级等宽排版。
+ */
+@Immutable
+data class SwissTokenSet(
+    val isDark: Boolean,
+    val accentKey: String,
+    val ink: Color,
+    val rule: Color,
+    val ruleMuted: Color,
+    val acid: Color,
+    val onAcid: Color,
+    val shadow: Color,
+    val paperDot: Color,
+    val ruleThin: Dp = 1.dp,
+    val ruleBold: Dp = 1.5.dp,
+    val ruleHeavy: Dp = 2.dp,
+    val hardShadowOffset: Dp = 3.dp,
+    val heroShadowOffset: Dp = 5.dp,
+    val mastheadStyle: TextStyle = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Black,
+        fontSize = 28.sp,
+        lineHeight = 32.sp,
+        letterSpacing = (-1.4).sp,
+    ),
+    val mastheadCompactStyle: TextStyle = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Black,
+        fontSize = 20.sp,
+        lineHeight = 24.sp,
+        letterSpacing = (-0.9).sp,
+    ),
+    val displayStageStyle: TextStyle = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Black,
+        fontSize = 64.sp,
+        lineHeight = 66.sp,
+        letterSpacing = (-3).sp,
+        fontFeatureSettings = "tnum",
+    ),
+    val displayStageCompactStyle: TextStyle = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Black,
+        fontSize = 36.sp,
+        lineHeight = 40.sp,
+        letterSpacing = (-1.5).sp,
+        fontFeatureSettings = "tnum",
+    ),
+    val displayRoundStyle: TextStyle = TextStyle(
+        fontFamily = FontFamily.Monospace,
+        fontWeight = FontWeight.Black,
+        fontSize = 32.sp,
+        lineHeight = 36.sp,
+        letterSpacing = (-1).sp,
+        fontFeatureSettings = "tnum",
+    ),
+    val displayNumStyle: TextStyle = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Black,
+        fontSize = 44.sp,
+        lineHeight = 48.sp,
+        letterSpacing = (-1.8).sp,
+        fontFeatureSettings = "tnum",
+    ),
+    val monoNumStyle: TextStyle = TextStyle(
+        fontFamily = FontFamily.Monospace,
+        fontWeight = FontWeight.Bold,
+        fontFeatureSettings = "tnum",
+    ),
+)
+
+private fun buildSwissTokens(dark: Boolean, accent: SwissAccentSpec): SwissTokenSet =
+    if (dark) {
+        SwissTokenSet(
+            isDark = true,
+            accentKey = accent.key,
+            ink = Color(0xFFF5F4EE),
+            rule = Color(0xFFF5F4EE),
+            ruleMuted = Color(0xFF3A3A36),
+            acid = accent.darkAccent,
+            onAcid = accent.darkOnAccent,
+            // 深色碳底上纯黑阴影不可见，改用硬灰块偏移保持编辑志版画层次
+            shadow = Color(0xFF3A3A36),
+            paperDot = Color(0xFFF5F4EE).copy(alpha = 0.07f),
+        )
+    } else {
+        SwissTokenSet(
+            isDark = false,
+            accentKey = accent.key,
+            ink = Color(0xFF101010),
+            rule = Color(0xFF101010),
+            ruleMuted = Color(0xFFD4D2C9),
+            acid = accent.lightAccent,
+            onAcid = accent.lightOnAccent,
+            shadow = Color(0xFF101010),
+            paperDot = Color(0xFF101010).copy(alpha = 0.08f),
+        )
+    }
+
+val LocalSwissTokens = staticCompositionLocalOf { buildSwissTokens(false, SWISS_ACCENTS.first()) }
+
+/** 瑞士编辑志令牌快捷入口。 */
+object SwissTokens {
+    val current: SwissTokenSet
+        @Composable get() = LocalSwissTokens.current
+}
 
 private val MowerTypography = Typography(
     headlineLarge = TextStyle(
         fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.Bold,
-        fontSize = 28.sp,
+        fontWeight = FontWeight.Black,
+        fontSize = 30.sp,
         lineHeight = 34.sp,
-        letterSpacing = (-0.6).sp,
+        letterSpacing = (-0.8).sp,
+        fontFeatureSettings = "tnum",
     ),
     headlineMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.Bold,
+        fontWeight = FontWeight.Black,
         fontSize = 24.sp,
-        lineHeight = 30.sp,
-        letterSpacing = (-0.4).sp,
+        lineHeight = 28.sp,
+        letterSpacing = (-0.6).sp,
+        fontFeatureSettings = "tnum",
     ),
     titleLarge = TextStyle(
         fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 19.sp,
-        lineHeight = 25.sp,
-        letterSpacing = (-0.2).sp,
+        fontWeight = FontWeight.ExtraBold,
+        fontSize = 18.sp,
+        lineHeight = 24.sp,
+        letterSpacing = (-0.3).sp,
     ),
     titleMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.SemiBold,
+        fontWeight = FontWeight.Bold,
         fontSize = 15.sp,
-        lineHeight = 21.sp,
+        lineHeight = 20.sp,
+        letterSpacing = (-0.1).sp,
+    ),
+    labelLarge = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Bold,
+        fontSize = 13.sp,
+        lineHeight = 16.sp,
+        fontFeatureSettings = "tnum",
     ),
 )
 
+private val SharpCorner = RoundedCornerShape(0.dp)
+
+// 零圆角锐利几何，保证全站卡片、按钮与抽屉保持统一网格感
 private val MowerShapes = Shapes(
-    small = RoundedCornerShape(12.dp),
-    medium = RoundedCornerShape(20.dp),
-    large = RoundedCornerShape(28.dp),
+    extraSmall = SharpCorner,
+    small = SharpCorner,
+    medium = SharpCorner,
+    large = SharpCorner,
+    extraLarge = SharpCorner,
 )
 
 /**
- * 除草机 Material You（MD3）主题：
- * Android 12+ 默认启用壁纸动态取色（`dynamicLightColorScheme` / `dynamicDarkColorScheme`），
- * 浅/深色默认跟随系统，并在「设置」里支持手动切换。
+ * 除草机瑞士编辑志主题：
+ * 保留 [dynamicColor] 参数以兼容既有调用签名；通过 [accentKey] 切换酸柠/信号橙/电光青三款印刷主墨。
  */
 @Composable
 fun MowerTheme(
     themeMode: String = "system",
-    dynamicColor: Boolean = true,
+    @Suppress("UNUSED_PARAMETER") dynamicColor: Boolean = false,
+    accentKey: String = "lime",
     content: @Composable () -> Unit,
 ) {
     val dark = when (themeMode) {
@@ -143,14 +310,9 @@ fun MowerTheme(
         "light" -> false
         else -> isSystemInDarkTheme()
     }
-    val context = LocalContext.current
-    val scheme = when {
-        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        }
-        dark -> SageDarkScheme
-        else -> SageLightScheme
-    }
+    val accent = resolveAccent(accentKey)
+    val scheme = if (dark) swissDarkScheme(accent) else swissLightScheme(accent)
+    val tokens = buildSwissTokens(dark, accent)
 
     val view = LocalView.current
     if (!view.isInEditMode) {
@@ -163,12 +325,14 @@ fun MowerTheme(
         }
     }
 
-    MaterialTheme(
-        colorScheme = scheme,
-        typography = MowerTypography,
-        shapes = MowerShapes,
-        content = content,
-    )
+    CompositionLocalProvider(LocalSwissTokens provides tokens) {
+        MaterialTheme(
+            colorScheme = scheme,
+            typography = MowerTypography,
+            shapes = MowerShapes,
+            content = content,
+        )
+    }
 }
 
 /** 统一间距令牌。 */
@@ -183,10 +347,10 @@ object Gap {
 /** 状态主色：四态语义。 */
 @Composable
 fun stateColor(mode: BorderMode): Color = when (mode) {
-    BorderMode.MOWING -> MaterialTheme.colorScheme.primary
+    BorderMode.MOWING -> SwissTokens.current.acid
     BorderMode.DETOUR -> MaterialTheme.colorScheme.tertiary
     BorderMode.FAIL_SAFE -> MaterialTheme.colorScheme.error
-    BorderMode.IDLE -> MaterialTheme.colorScheme.primary
+    BorderMode.IDLE -> MaterialTheme.colorScheme.outline
 }
 
 /** 运行状态的极简摘要（标题 + 副标题）。 */

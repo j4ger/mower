@@ -115,6 +115,7 @@ class MainActivity : ComponentActivity() {
             MowerTheme(
                 themeMode = state.themeMode,
                 dynamicColor = state.dynamicColor,
+                accentKey = state.uiAccent,
             ) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     if (showDebug) {
