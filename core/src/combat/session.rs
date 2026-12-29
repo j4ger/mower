@@ -21,8 +21,8 @@ use crate::combat::estimator::{BattleStateEstimator, TrackedDeploy};
 use crate::combat::geometry::{
     detect_active_viewport, direction_drag_end, dock_slot_box, dock_slot_center,
     radial_retreat_point, radial_skill_point, radial_target_box, resolve_tile_box,
-    resolve_tile_center, sanitize_norm, DockSpec, GridSpec, RadialSpec, ScreenLayout,
-    TileProjectionTable,
+    resolve_tile_center, resolve_tile_side_center, sanitize_norm, DockSpec, GridSpec, RadialSpec,
+    ScreenLayout, TileProjectionTable,
 };
 use crate::combat::types::{
     CombatConfig, CombatDecision, CombatDirection, CombatError, CombatIntent, CombatMode,
@@ -541,10 +541,14 @@ impl IntentToGesturePlanner {
                 };
 
                 let is_retreat = matches!(raw.intent, CombatIntent::Retreat { .. });
+                // 第 1 击选中干员后游戏切换至 10° 侧视角 (`view_side`)，第 2 击轮盘按钮必须以侧视角格点为锚点
+                let radial_anchor =
+                    resolve_tile_side_center(layout, &config.grid, tile_proj, row, col)
+                        .unwrap_or((tile_x, tile_y));
                 let radial_pt = if is_retreat {
-                    radial_retreat_point(layout, &config.radial, (tile_x, tile_y))
+                    radial_retreat_point(layout, &config.radial, radial_anchor)
                 } else {
-                    radial_skill_point(layout, &config.radial, (tile_x, tile_y))
+                    radial_skill_point(layout, &config.radial, radial_anchor)
                 };
                 let Some((rad_x, rad_y)) = radial_pt else {
                     return Self::fail_safe("轮盘目标点坐标非法");

@@ -423,8 +423,10 @@ pub struct TileProjectionTable {
     pub frame_h: u32,
     pub rows: u8,
     pub cols: u8,
-    /// 按 `row * cols + col` 排列的归一化格点中心 `(nx, ny)`。
+    /// 按 `row * cols + col` 排列的归一化格点中心 `(nx, ny)`（正常视角 `view`）。
     pub centers: Vec<Option<(f32, f32)>>,
+    /// 按 `row * cols + col` 排列的侧视角归一化格点中心 `(nx, ny)`（选中干员弹轮盘时的 `view_side` 10° 偏转相机）。
+    pub side_centers: Vec<Option<(f32, f32)>>,
     /// 按 `row * cols + col` 排列的归一化轴对齐包围盒。
     pub boxes: Vec<Option<NormRect>>,
 }
@@ -433,10 +435,12 @@ impl TileProjectionTable {
     /// 校验缓存表是否与当前物理帧尺寸匹配且内部缓冲区完整。
     #[inline]
     pub fn matches_frame(&self, frame_w: u32, frame_h: u32) -> bool {
+        let n = (self.rows as usize) * (self.cols as usize);
         self.frame_w == frame_w
             && self.frame_h == frame_h
-            && self.centers.len() == (self.rows as usize) * (self.cols as usize)
-            && self.boxes.len() == (self.rows as usize) * (self.cols as usize)
+            && self.centers.len() == n
+            && self.side_centers.len() == n
+            && self.boxes.len() == n
     }
 
     /// 校验缓存表是否与当前物理帧尺寸和网格维度完全匹配。
@@ -445,7 +449,7 @@ impl TileProjectionTable {
         self.matches_frame(frame_w, frame_h) && self.rows == rows && self.cols == cols
     }
 
-    /// O(1) 查询 `(row, col)` 的精确归一化中心点。
+    /// O(1) 查询 `(row, col)` 的精确归一化中心点（正常视角）。
     #[inline]
     pub fn tile_center(&self, row: u8, col: u8) -> Option<(f32, f32)> {
         if row >= self.rows || col >= self.cols {
@@ -453,6 +457,17 @@ impl TileProjectionTable {
         }
         let idx = (row as usize) * (self.cols as usize) + (col as usize);
         let (x, y) = (*self.centers.get(idx)?)?;
+        sanitize_norm(x, y)
+    }
+
+    /// O(1) 查询 `(row, col)` 在选中干员侧视角 (`view_side`) 下的归一化中心点，供技能/撤退轮盘锚定。
+    #[inline]
+    pub fn tile_side_center(&self, row: u8, col: u8) -> Option<(f32, f32)> {
+        if row >= self.rows || col >= self.cols {
+            return None;
+        }
+        let idx = (row as usize) * (self.cols as usize) + (col as usize);
+        let (x, y) = (*self.side_centers.get(idx)?)?;
         sanitize_norm(x, y)
     }
 
@@ -488,6 +503,25 @@ pub fn resolve_tile_center(
 ) -> Option<(f32, f32)> {
     if let Some(table) = proj {
         if table.matches_frame(layout.frame_w, layout.frame_h) {
+            return table.tile_center(row, col);
+        }
+    }
+    tile_center(layout, grid, row, col)
+}
+
+/// 优先从精确 3D 投影表解析选中干员侧视角 (`view_side`) 下的 `(row, col)` 中心点，供技能/撤退轮盘锚定。
+pub fn resolve_tile_side_center(
+    layout: &ScreenLayout,
+    grid: &GridSpec,
+    proj: Option<&TileProjectionTable>,
+    row: u8,
+    col: u8,
+) -> Option<(f32, f32)> {
+    if let Some(table) = proj {
+        if table.matches_frame(layout.frame_w, layout.frame_h) {
+            if let Some(pt) = table.tile_side_center(row, col) {
+                return Some(pt);
+            }
             return table.tile_center(row, col);
         }
     }

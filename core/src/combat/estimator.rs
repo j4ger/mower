@@ -847,7 +847,9 @@ impl BattleStateEstimator {
                 }
                 if self.ally_present[p_idx] > 0.5 && (sample.yellow_hits >= 1 || sample.crown_gold_hits >= 2) {
                     self.ally_sp[p_idx] = (0.18 * sample.yellow_hits as f32).clamp(0.0, 1.0);
-                    if sample.crown_gold_hits >= 2 || sample.yellow_hits >= 3 {
+                    // 仅当头顶出现高饱和亮金色技能就绪菱形皇冠（crown_gold_hits >= 2）时才置 skill_ready=true：
+                    // 实机半满橙黄技力条也会命中 yellow_hits，若据此误点会反复打开侧视角干员面板导致棋盘透视偏移。
+                    if sample.crown_gold_hits >= 2 {
                         self.ally_skill_ready[p_idx] = true;
                         self.ally_sp[p_idx] = 1.0;
                         skill_ready_tiles = skill_ready_tiles.saturating_add(1);
@@ -1412,13 +1414,13 @@ fn sample_tile_dense(
         py += y_step;
     }
 
-    // 头顶金色 skill_ready 菱形图标扫描（位于地块上沿偏上，与地面黄色地板砖区分）
-    let crown_y0 = y0.saturating_sub(span_y / 4);
+    // 头顶金色 skill_ready 菱形图标扫描（位于干员头顶上方 y0 - 0.65h .. y0 + 0.28h，严格亮金阈值防误检橙黄技力条）
+    let crown_y0 = y0.saturating_sub((span_y * 65) / 100);
     let crown_y1 = (y0 + (span_y * 28) / 100).min(sh).max(crown_y0 + 1);
-    let crown_x0 = (x0 + (span_x * 28) / 100).min(x1 - 1);
-    let crown_x1 = (x0 + (span_x * 72) / 100).clamp(crown_x0 + 1, sw);
-    let c_step_y = ((crown_y1 - crown_y0) / 5).max(1);
-    let c_step_x = ((crown_x1 - crown_x0) / 4).max(1);
+    let crown_x0 = (x0 + (span_x * 24) / 100).min(x1 - 1);
+    let crown_x1 = (x0 + (span_x * 76) / 100).clamp(crown_x0 + 1, sw);
+    let c_step_y = ((crown_y1 - crown_y0) / 8).max(1);
+    let c_step_x = ((crown_x1 - crown_x0) / 6).max(1);
     let mut cy = crown_y0;
     while cy < crown_y1 {
         let row_off = cy * stride;
@@ -1428,7 +1430,7 @@ fn sample_tile_dense(
             let r = rgba[idx] as f32 * (1.0 / 255.0);
             let g = rgba[idx + 1] as f32 * (1.0 / 255.0);
             let b = rgba[idx + 2] as f32 * (1.0 / 255.0);
-            if r >= 0.82 && g >= 0.70 && b <= 0.28 && (r - b) >= 0.50 {
+            if r >= 0.88 && g >= 0.78 && b <= 0.24 && (r - b) >= 0.60 {
                 crown_gold_hits = crown_gold_hits.saturating_add(1);
             }
             cx += c_step_x;

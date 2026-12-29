@@ -1191,11 +1191,17 @@ class CaptureService : Service() {
                         false
                     }
                     detectedScreen == "battle_running" -> {
-                        combatBattleGraceFrames = 1
+                        combatBattleGraceFrames = 2
                         true
                     }
                     detectedScreen == null && combatBattleGraceFrames > 0 -> {
                         // 演习模式红标/1X 按钮/子弹时间暗屏常使 UiEncoder 输出 null，保持战斗态直至识别出明确非战斗页或高危熔断
+                        true
+                    }
+                    combatBattleGraceFrames > 1 -> {
+                        // 战斗中多干员/技能特效偶发单帧误判非战斗页（如 home）：要求连续 2 帧明确非战斗页才退场，
+                        // 高危 externalDanger 仍走上方分支严格 1 帧零延迟熔断。
+                        combatBattleGraceFrames -= 1
                         true
                     }
                     else -> {

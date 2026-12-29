@@ -1069,6 +1069,24 @@ impl CameraProjection {
         (center, rect)
     }
 
+    /// 投影选中干员侧视角（`view_side` + 10° `matrix_y` 偏转相机）下的格点中心。
+    pub fn project_screen_tile_side(
+        &self,
+        rows: u8,
+        cols: u8,
+        screen_row: u8,
+        col: u8,
+        height: u8,
+    ) -> Option<(f32, f32)> {
+        if screen_row >= rows || col >= cols {
+            return None;
+        }
+        let wx = col as f64 - (cols as f64 - 1.0) * 0.5;
+        let wy = (rows as f64 - 1.0) * 0.5 - screen_row as f64;
+        let wz = (height as f64) * -0.4;
+        self.project_world(wx, wy, wz, true, [0.0; 3])
+    }
+
     /// 为指定关卡预计算全部地块的精确 3D 投影表（按 V7 原生 `bottom_up` 行序 `r_v7 * cols + col` 索引）。
     ///
     /// 为什么强制按 V7 `bottom_up` 索引：
@@ -1106,6 +1124,7 @@ impl CameraProjection {
         let cols = static_fields.cols;
         let n = (rows as usize) * (cols as usize);
         let mut centers = Vec::with_capacity(n);
+        let mut side_centers = Vec::with_capacity(n);
         let mut boxes = Vec::with_capacity(n);
 
         let fw = frame_w.max(1) as f32;
@@ -1124,7 +1143,9 @@ impl CameraProjection {
                 let idx = (r_v7 as usize) * (cols as usize) + (c as usize);
                 let height = static_fields.tiles_v7[idx].height;
                 let (ctr, rect) = self.project_screen_tile(rows, cols, screen_row, c, height);
+                let side_ctr = self.project_screen_tile_side(rows, cols, screen_row, c, height);
                 let mapped_ctr = ctr.and_then(|(nx, ny)| map_pt(nx, ny));
+                let mapped_side_ctr = side_ctr.and_then(|(nx, ny)| map_pt(nx, ny));
                 let mapped_rect = rect.and_then(|r| {
                     let (x0, y0) = map_pt(r.x0, r.y0)?;
                     let (x1, y1) = map_pt(r.x1, r.y1)?;
@@ -1135,6 +1156,7 @@ impl CameraProjection {
                     }
                 });
                 centers.push(mapped_ctr);
+                side_centers.push(mapped_side_ctr);
                 boxes.push(mapped_rect);
             }
         }
@@ -1145,6 +1167,7 @@ impl CameraProjection {
             rows,
             cols,
             centers,
+            side_centers,
             boxes,
         }
     }
