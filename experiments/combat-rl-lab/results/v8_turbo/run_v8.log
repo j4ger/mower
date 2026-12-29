@@ -1,0 +1,53 @@
+
+==================== V8 TURBO SINGLE-STREAM COMBAT (300 upd, 120 envs) ====================
+V8 TURBO INIT: v8_turbo | Total=41.46M (Combat=33.74M, Draft=7.72M) | Stages=157 train / 16 unseen | Ops=200 train / 16 unseen | Envs=10x12=120 mb_chunks=120 | Try2=1 BiasedSq=0.3 VisCoarseMax=0.4 | Device=cuda AMP=torch.bfloat16
+V8 COMPILE: torch.compile(dynamic=True) verified on Fused-MoE + SDPA + full eval_chunk!
+V8 STAGE 1A: loaded cached BC checkpoint /content/v8/out_v8_turbo/bc_pretrained.pt
+  >>> [EVAL v8_turbo upd 0 (PURE BC)] SEEN16: win=38% 3*=12% ret=-0.05 | U-V4(8): win=0% 3*=0% ret=-7.13 | U-NEW(8): win=0% kill=25.3% ret=-7.13 | 2x0-V4: kill=23.3% | LOW3-4*: win=0% kill=18.2%
+[v8_turbo|WARM] upd   1/300 diff=0.85 vc=0.00 | sps= 270 (sim=24.9s opt=32.1s) | win= 21.0% 3*= 14.5% kill= 36.2% ret= -3.77 t2w=0% | act(D/S/R)=6.4/5.0/0.3% | vloss=2.456 ev=+0.00 kl=0.0000 fw=0.645 sil=58
+[v8_turbo|WARM] upd   2/300 diff=0.85 vc=0.00 | sps= 506 (sim=29.0s opt=1.4s) | win= 60.9% 3*= 40.6% kill= 88.1% ret= +4.61 t2w=25% | act(D/S/R)=4.7/6.1/0.3% | vloss=3.515 ev=+0.00 kl=0.0000 fw=0.749 sil=250
+[v8_turbo|WARM] upd   3/300 diff=0.85 vc=0.00 | sps= 686 (sim=21.0s opt=1.4s) | win= 56.2% 3*= 34.4% kill= 65.3% ret= +3.61 t2w=38% | act(D/S/R)=5.3/6.0/0.4% | vloss=3.937 ev=+0.02 kl=0.0000 fw=0.778 sil=402
+[v8_turbo|WARM] upd   4/300 diff=0.85 vc=0.00 | sps= 656 (sim=22.0s opt=1.4s) | win= 54.7% 3*= 42.2% kill= 79.6% ret= +4.47 t2w=56% | act(D/S/R)=5.0/6.1/0.3% | vloss=3.482 ev=+0.01 kl=0.0000 fw=0.696 sil=581
+[v8_turbo|WARM] upd   5/300 diff=0.85 vc=0.00 | sps= 681 (sim=21.2s opt=1.4s) | win= 60.9% 3*= 42.2% kill= 80.7% ret= +4.95 t2w=41% | act(D/S/R)=5.2/5.7/0.4% | vloss=3.230 ev=+0.01 kl=0.0000 fw=0.755 sil=787
+[v8_turbo|WARM] upd  10/300 diff=0.85 vc=0.00 | sps= 718 (sim=20.0s opt=1.4s) | win= 60.9% 3*= 48.4% kill= 74.5% ret= +5.07 t2w=44% | act(D/S/R)=4.9/6.0/0.4% | vloss=3.371 ev=+0.01 kl=0.0000 fw=0.672 sil=1552
+  >>> STAGE 1B CRITIC WARMUP DONE at upd 15 (ev=+0.00)! Entering Stage 1C PPO.
+[v8_turbo|PPO ] upd  20/300 diff=0.85 vc=0.00 | sps= 555 (sim=21.4s opt=6.2s) | win= 62.5% 3*= 45.3% kill= 74.0% ret= +5.74 t2w=69% | act(D/S/R)=4.9/6.7/0.1% | vloss=3.245 ev=+0.16 kl=0.0017 fw=0.517 sil=2376
+[v8_turbo|PPO ] upd  30/300 diff=0.86 vc=0.00 | sps= 562 (sim=21.1s opt=6.2s) | win= 56.2% 3*= 34.4% kill= 80.0% ret= +4.09 t2w=59% | act(D/S/R)=5.0/6.7/0.2% | vloss=2.952 ev=+0.65 kl=0.0023 fw=0.460 sil=2400
+[v8_turbo|PPO ] upd  40/300 diff=0.87 vc=0.00 | sps= 551 (sim=21.7s opt=6.2s) | win= 40.6% 3*= 21.9% kill= 71.5% ret= +0.22 t2w=47% | act(D/S/R)=4.8/6.1/0.2% | vloss=2.787 ev=+0.77 kl=0.0007 fw=0.425 sil=2400
+  >>> [EVAL v8_turbo upd 40 in 105.7s] SEEN16: win=50% 3*=19% ret=+1.88 | U-V4(8): win=12% 3*=12% kill=40.5% ret=-3.94 | U-NEW(8): win=12% kill=43.9% ret=-2.96 | 2x0(16): win=0% kill=28.7% | LOW3-4*: win=0% kill=22.9% | TRY2-ABL(16): t1=-3.45 t2_ev=-2.21(19%) t2_zero=-3.54 | VC-UV4: win=12% ret=-3.71
+[v8_turbo|PPO ] upd  50/300 diff=0.89 vc=0.00 | sps= 562 (sim=21.1s opt=6.2s) | win= 45.3% 3*= 15.6% kill= 67.0% ret= +0.82 t2w=41% | act(D/S/R)=4.9/6.3/1.1% | vloss=2.923 ev=+0.75 kl=0.0034 fw=0.397 sil=2400
+[v8_turbo|PPO ] upd  60/300 diff=0.90 vc=0.00 | sps= 558 (sim=21.2s opt=6.3s) | win= 46.9% 3*= 25.0% kill= 84.5% ret= +1.20 t2w=44% | act(D/S/R)=5.0/6.8/1.0% | vloss=3.079 ev=+0.77 kl=0.0042 fw=0.385 sil=2400
+[v8_turbo|PPO ] upd  70/300 diff=0.91 vc=0.00 | sps= 531 (sim=22.6s opt=6.3s) | win= 53.1% 3*= 32.8% kill= 78.3% ret= +3.11 t2w=50% | act(D/S/R)=5.1/6.7/0.5% | vloss=2.953 ev=+0.77 kl=0.0012 fw=0.408 sil=2400
+[v8_turbo|PPO ] upd  80/300 diff=0.93 vc=0.00 | sps= 565 (sim=20.9s opt=6.3s) | win= 42.2% 3*= 29.7% kill= 64.7% ret= +1.51 t2w=41% | act(D/S/R)=5.0/6.8/0.8% | vloss=2.886 ev=+0.79 kl=0.0031 fw=0.366 sil=2400
+  >>> [EVAL v8_turbo upd 80 in 108.6s] SEEN16: win=38% 3*=19% ret=+0.54 | U-V4(8): win=12% 3*=12% kill=46.5% ret=-3.38 | U-NEW(8): win=25% kill=51.2% ret=-1.54 | 2x0(16): win=0% kill=28.6% | LOW3-4*: win=12% kill=39.4% | TRY2-ABL(16): t1=-2.46 t2_ev=-2.73(19%) t2_zero=-2.22 | VC-UV4: win=12% ret=-2.86
+[v8_turbo|PPO ] upd  90/300 diff=0.94 vc=0.04 | sps= 482 (sim=23.7s opt=8.1s) | win= 59.4% 3*= 29.7% kill= 79.5% ret= +3.60 t2w=56% | act(D/S/R)=4.7/6.9/0.7% | vloss=2.810 ev=+0.77 kl=0.0018 fw=0.389 sil=2400
+[v8_turbo|PPO ] upd 100/300 diff=0.95 vc=0.08 | sps= 471 (sim=24.2s opt=8.4s) | win= 51.6% 3*= 34.4% kill= 74.3% ret= +3.47 t2w=31% | act(D/S/R)=4.5/6.8/0.7% | vloss=2.714 ev=+0.81 kl=0.0013 fw=0.396 sil=2400
+[v8_turbo|PPO ] upd 110/300 diff=0.97 vc=0.12 | sps= 484 (sim=23.5s opt=8.3s) | win= 51.6% 3*= 29.7% kill= 78.9% ret= +2.77 t2w=66% | act(D/S/R)=4.8/6.9/0.7% | vloss=2.659 ev=+0.81 kl=0.0017 fw=0.377 sil=2400
+[v8_turbo|PPO ] upd 120/300 diff=0.98 vc=0.16 | sps= 486 (sim=23.6s opt=8.0s) | win= 51.6% 3*= 29.7% kill= 81.2% ret= +3.01 t2w=41% | act(D/S/R)=5.1/6.8/0.5% | vloss=2.758 ev=+0.83 kl=0.0014 fw=0.357 sil=2400
+  >>> [EVAL v8_turbo upd 120 in 110.8s] SEEN16: win=50% 3*=25% ret=+2.85 | U-V4(8): win=12% 3*=12% kill=46.0% ret=-3.42 | U-NEW(8): win=0% kill=41.7% ret=-5.54 | 2x0(16): win=0% kill=27.4% | LOW3-4*: win=12% kill=39.3% | TRY2-ABL(16): t1=-4.48 t2_ev=-3.14(12%) t2_zero=-4.49 | VC-UV4: win=12% ret=-3.62
+[v8_turbo|PPO ] upd 130/300 diff=0.99 vc=0.20 | sps= 494 (sim=23.2s opt=7.9s) | win= 64.1% 3*= 34.4% kill= 85.7% ret= +5.49 t2w=56% | act(D/S/R)=5.0/7.6/0.8% | vloss=2.762 ev=+0.81 kl=0.0009 fw=0.376 sil=2400
+[v8_turbo|PPO ] upd 140/300 diff=1.00 vc=0.24 | sps= 495 (sim=22.9s opt=8.1s) | win= 50.0% 3*= 23.4% kill= 75.3% ret= +2.26 t2w=47% | act(D/S/R)=5.1/6.8/0.4% | vloss=2.734 ev=+0.81 kl=0.0013 fw=0.369 sil=2400
+[v8_turbo|PPO ] upd 150/300 diff=1.00 vc=0.28 | sps= 503 (sim=22.8s opt=7.7s) | win= 37.5% 3*= 12.5% kill= 80.7% ret= -0.15 t2w=25% | act(D/S/R)=4.7/6.7/0.8% | vloss=2.856 ev=+0.84 kl=0.0012 fw=0.371 sil=2400
+[v8_turbo|PPO ] upd 160/300 diff=1.00 vc=0.32 | sps= 485 (sim=23.9s opt=7.8s) | win= 59.4% 3*= 23.4% kill= 83.7% ret= +4.41 t2w=44% | act(D/S/R)=4.7/7.3/0.7% | vloss=2.806 ev=+0.83 kl=0.0016 fw=0.394 sil=2400
+  >>> [EVAL v8_turbo upd 160 in 118.7s] SEEN16: win=38% 3*=25% ret=+0.99 | U-V4(8): win=12% 3*=12% kill=54.1% ret=-3.00 | U-NEW(8): win=12% kill=50.0% ret=-3.99 | 2x0(16): win=0% kill=22.9% | LOW3-4*: win=0% kill=33.0% | TRY2-ABL(16): t1=-3.49 t2_ev=-1.94(19%) t2_zero=-3.45 | VC-UV4: win=12% ret=-2.82
+[v8_turbo|PPO ] upd 170/300 diff=1.00 vc=0.36 | sps= 498 (sim=23.0s opt=7.8s) | win= 48.4% 3*= 25.0% kill= 71.5% ret= +2.71 t2w=47% | act(D/S/R)=4.9/6.9/0.8% | vloss=2.644 ev=+0.81 kl=0.0009 fw=0.374 sil=2400
+[v8_turbo|PPO ] upd 180/300 diff=1.00 vc=0.40 | sps= 488 (sim=23.7s opt=7.8s) | win= 62.5% 3*= 32.8% kill=103.0% ret= +4.84 t2w=50% | act(D/S/R)=4.8/6.8/0.7% | vloss=2.673 ev=+0.85 kl=0.0011 fw=0.374 sil=2400
+[v8_turbo|PPO ] upd 190/300 diff=1.00 vc=0.40 | sps= 494 (sim=23.0s opt=8.1s) | win= 46.9% 3*= 21.9% kill= 71.1% ret= +1.85 t2w=56% | act(D/S/R)=5.0/6.2/0.6% | vloss=2.657 ev=+0.83 kl=0.0012 fw=0.349 sil=2400
+[v8_turbo|PPO ] upd 200/300 diff=1.00 vc=0.40 | sps= 490 (sim=23.4s opt=8.0s) | win= 59.4% 3*= 32.8% kill= 81.8% ret= +4.25 t2w=59% | act(D/S/R)=5.0/6.7/0.5% | vloss=2.549 ev=+0.88 kl=0.0008 fw=0.396 sil=2400
+  >>> [EVAL v8_turbo upd 200 in 119.5s] SEEN16: win=56% 3*=38% ret=+4.46 | U-V4(8): win=12% 3*=12% kill=55.8% ret=-3.08 | U-NEW(8): win=0% kill=29.5% ret=-6.56 | 2x0(16): win=0% kill=25.8% | LOW3-4*: win=0% kill=30.3% | TRY2-ABL(16): t1=-4.82 t2_ev=-4.52(6%) t2_zero=-3.99 | VC-UV4: win=12% ret=-2.95
+[v8_turbo|PPO ] upd 210/300 diff=1.00 vc=0.40 | sps= 471 (sim=24.5s opt=8.1s) | win= 57.8% 3*= 29.7% kill= 81.5% ret= +4.34 t2w=62% | act(D/S/R)=4.9/7.5/0.5% | vloss=2.506 ev=+0.88 kl=0.0011 fw=0.378 sil=2400
+[v8_turbo|PPO ] upd 220/300 diff=1.00 vc=0.40 | sps= 477 (sim=24.1s opt=8.2s) | win= 51.6% 3*= 23.4% kill= 85.9% ret= +2.50 t2w=53% | act(D/S/R)=4.7/6.9/0.6% | vloss=2.610 ev=+0.86 kl=0.0006 fw=0.370 sil=2400
+[v8_turbo|PPO ] upd 230/300 diff=1.00 vc=0.40 | sps= 485 (sim=23.7s opt=8.0s) | win= 57.8% 3*= 31.2% kill= 98.5% ret= +3.78 t2w=59% | act(D/S/R)=4.9/6.9/0.4% | vloss=2.612 ev=+0.87 kl=0.0010 fw=0.351 sil=2400
+[v8_turbo|PPO ] upd 240/300 diff=1.00 vc=0.40 | sps= 512 (sim=22.3s opt=7.7s) | win= 51.6% 3*= 21.9% kill= 74.8% ret= +2.21 t2w=59% | act(D/S/R)=4.5/6.8/0.6% | vloss=2.468 ev=+0.89 kl=0.0006 fw=0.350 sil=2400
+  >>> [EVAL v8_turbo upd 240 in 117.2s] SEEN16: win=56% 3*=31% ret=+4.07 | U-V4(8): win=12% 3*=12% kill=53.1% ret=-2.73 | U-NEW(8): win=25% kill=44.6% ret=-1.55 | 2x0(16): win=6% kill=27.3% | LOW3-4*: win=0% kill=31.5% | TRY2-ABL(16): t1=-2.14 t2_ev=-2.24(19%) t2_zero=-3.55 | VC-UV4: win=12% ret=-2.34
+[v8_turbo|PPO ] upd 250/300 diff=1.00 vc=0.40 | sps= 469 (sim=24.9s opt=7.9s) | win= 42.2% 3*= 25.0% kill= 72.1% ret= +1.10 t2w=47% | act(D/S/R)=4.8/7.1/0.6% | vloss=2.638 ev=+0.88 kl=0.0005 fw=0.358 sil=2400
+[v8_turbo|PPO ] upd 260/300 diff=1.00 vc=0.40 | sps= 483 (sim=23.8s opt=7.9s) | win= 60.9% 3*= 29.7% kill= 92.3% ret= +4.57 t2w=56% | act(D/S/R)=4.5/7.1/0.6% | vloss=2.491 ev=+0.88 kl=0.0003 fw=0.368 sil=2400
+[v8_turbo|PPO ] upd 270/300 diff=1.00 vc=0.40 | sps= 475 (sim=24.1s opt=8.2s) | win= 43.8% 3*= 18.8% kill= 75.1% ret= +1.25 t2w=50% | act(D/S/R)=4.8/7.3/0.6% | vloss=2.613 ev=+0.85 kl=0.0004 fw=0.350 sil=2400
+[v8_turbo|PPO ] upd 280/300 diff=1.00 vc=0.40 | sps= 463 (sim=25.4s opt=7.7s) | win= 62.5% 3*= 35.9% kill= 86.6% ret= +5.36 t2w=50% | act(D/S/R)=4.4/7.0/0.5% | vloss=2.725 ev=+0.86 kl=0.0003 fw=0.363 sil=2400
+  >>> [EVAL v8_turbo upd 280 in 130.7s] SEEN16: win=56% 3*=44% ret=+4.51 | U-V4(8): win=12% 3*=12% kill=52.4% ret=-2.88 | U-NEW(8): win=12% kill=48.7% ret=-3.28 | 2x0(16): win=6% kill=31.6% | LOW3-4*: win=0% kill=33.3% | TRY2-ABL(16): t1=-3.08 t2_ev=-1.25(19%) t2_zero=-2.66 | VC-UV4: win=12% ret=-4.55
+[v8_turbo|PPO ] upd 290/300 diff=1.00 vc=0.40 | sps= 536 (sim=22.3s opt=6.3s) | win= 43.8% 3*= 21.9% kill= 78.3% ret= +2.29 t2w=47% | act(D/S/R)=4.9/6.6/0.4% | vloss=2.480 ev=+0.89 kl=0.0005 fw=0.359 sil=2400
+[v8_turbo|PPO ] upd 300/300 diff=1.00 vc=0.40 | sps= 528 (sim=22.8s opt=6.3s) | win= 56.2% 3*= 23.4% kill= 92.9% ret= +3.25 t2w=44% | act(D/S/R)=4.8/7.0/0.7% | vloss=2.616 ev=+0.88 kl=0.0006 fw=0.356 sil=2400
+  >>> [EVAL v8_turbo upd 300 in 120.7s] SEEN16: win=56% 3*=31% ret=+4.43 | U-V4(8): win=12% 3*=12% kill=54.0% ret=-2.67 | U-NEW(8): win=12% kill=49.2% ret=-3.40 | 2x0(16): win=6% kill=29.0% | LOW3-4*: win=0% kill=27.5% | TRY2-ABL(16): t1=-3.03 t2_ev=-1.23(19%) t2_zero=-2.97 | VC-UV4: win=12% ret=-2.56
+[v8_turbo] COMPLETE in 10267.2s!
+==================== V8 TURBO SINGLE-STREAM COMBAT (300 upd, 120 envs) DONE rc=0 in 173.5 min ====================
+V8 TURBO PIPELINE COMPLETE!

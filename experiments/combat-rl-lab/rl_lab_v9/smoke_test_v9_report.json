@@ -1,0 +1,121 @@
+{
+  "params": {
+    "combat_m": 68.68,
+    "draft_m": 8.9,
+    "total_m": 77.58
+  },
+  "route_dag": {
+    "n_stages": 173,
+    "shape": [
+      174,
+      140,
+      140,
+      4
+    ],
+    "fp16_mb": 27.28,
+    "elapsed_s": 1.087,
+    "finite": true
+  },
+  "masked_frame_ctx_diff": 0.0,
+  "leaky_gru": {
+    "fast_ret": 0.5096,
+    "slow_ret": 0.8685
+  },
+  "train_vs_mobile_diff": 9.5e-07,
+  "grad_accum_parity": {
+    "ppo_max_grad_diff": 1.6391277313232422e-07,
+    "ppo_max_weight_diff": 3.6598248698282987e-06,
+    "ppo_router_bias_diff": 0.0,
+    "sil_max_grad_diff": 5.21540641784668e-07,
+    "sil_router_bias_unchanged": true
+  },
+  "export_int8": {
+    "pt_vs_fp32_max_abs_diff": 1.8e-06,
+    "rewrite": {
+      "rewritten_gather_matmuls": 16,
+      "quantized_3d_tables": 8,
+      "shared_dql_nodes": 12,
+      "excluded_fp32_nodes": [
+        "/action_head/action_head.0/Gemm",
+        "/action_head/action_head.0/Gemm_MatMul",
+        "/action_head/action_head.2/Gemm",
+        "/action_head/action_head.2/Gemm_MatMul",
+        "/blocks.2/ffn/router/Gemm",
+        "/blocks.2/ffn/router/Gemm_MatMul",
+        "/blocks.3/ffn/router/Gemm",
+        "/blocks.3/ffn/router/Gemm_MatMul",
+        "/blocks.4/ffn/router/Gemm",
+        "/blocks.4/ffn/router/Gemm_MatMul",
+        "/blocks.5/ffn/router/Gemm",
+        "/blocks.5/ffn/router/Gemm_MatMul",
+        "/risk_head/risk_head.0/Gemm",
+        "/risk_head/risk_head.0/Gemm_MatMul",
+        "/risk_head/risk_head.2/Gemm",
+        "/risk_head/risk_head.2/Gemm_MatMul",
+        "/slot_k/MatMul",
+        "/slot_q/Gemm",
+        "/slot_q/Gemm_MatMul",
+        "/td_geom_skip/MatMul",
+        "/td_out/MatMul"
+      ]
+    },
+    "combat_fp32": {
+      "file_mb": 273.66,
+      "MatMul_fp32": 141,
+      "Gemm_fp32": 15,
+      "MatMulInteger": 0,
+      "ConvInteger": 0,
+      "DequantizeLinear": 0,
+      "DynamicQuantizeLinear": 0,
+      "Gather": 66,
+      "dtype_mb": {
+        "FLOAT": 273.45
+      },
+      "big_u8_count": 0,
+      "big_s8_count": 0,
+      "big_fp32_count": 110,
+      "fp32_router_weights": 4,
+      "quantized_router_weights": 0,
+      "quantized_head_weights": 0
+    },
+    "combat_int8_u8u8": {
+      "file_mb": 71.33,
+      "MatMul_fp32": 42,
+      "Gemm_fp32": 0,
+      "MatMulInteger": 114,
+      "ConvInteger": 10,
+      "DequantizeLinear": 0,
+      "DynamicQuantizeLinear": 92,
+      "Gather": 98,
+      "dtype_mb": {
+        "FLOAT": 3.19,
+        "UINT8": 67.72,
+        "INT64": 0.0
+      },
+      "big_u8_count": 106,
+      "big_s8_count": 0,
+      "big_fp32_count": 4,
+      "fp32_router_weights": 4,
+      "quantized_router_weights": 0,
+      "quantized_head_weights": 0
+    },
+    "parity_gate": {
+      "n_frames": 16,
+      "act5_top1": 1.0,
+      "td_top1": 1.0,
+      "max_kl_a5": 1e-06,
+      "max_kl_td": 0.002126,
+      "max_kl": 0.002126,
+      "mean_h_out_rel_l2": 0.0287,
+      "passed": true
+    },
+    "draft_encode_int8_mb": 12.62,
+    "draft_step_int8_mb": 2.9
+  },
+  "live_sim_v9": {
+    "passed": true,
+    "stage_idx_0": 43,
+    "stage_idx_1": 130,
+    "bytes_per_env": 66440
+  }
+}
