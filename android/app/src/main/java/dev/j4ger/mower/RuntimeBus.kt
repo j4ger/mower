@@ -39,6 +39,8 @@ data class CombatHudState(
     val radialTarget: NormRectUi? = null,
     val failSafeReason: String? = null,
     val calibrationPreviewActive: Boolean = false,
+    /** 日常超轻提示模式：隐藏左上角遥测徽章与网格，仅在落点/滑动处绘制 650ms 轻量涟漪或虚线箭头与短标签。 */
+    val minimalOverlay: Boolean = false,
     val timestampMs: Long = 0L,
 )
 
@@ -160,6 +162,8 @@ data class RuntimeState(
     val combatLogDryRunGestures: Boolean = true,
     /** 检测到人工触屏时是否立即暂停并取消在途手势。 */
     val combatInterruptOnTouch: Boolean = true,
+    /** 日常自动化模式下是否以超轻涟漪/虚线箭头实时提示下一步点击/滑动落点。 */
+    val dailyActionOverlay: Boolean = true,
     /** 最近一次手势执行/预演状态摘要。 */
     val lastGestureStatus: String = "—",
 )

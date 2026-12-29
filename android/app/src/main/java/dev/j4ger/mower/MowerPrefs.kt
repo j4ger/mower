@@ -34,6 +34,7 @@ object MowerPrefs {
     private const val K_COMBAT_GRID = "combat_show_grid"
     private const val K_COMBAT_LOG_DRY = "combat_log_dry_run_gestures"
     private const val K_COMBAT_TOUCH_INT = "combat_interrupt_on_touch"
+    private const val K_DAILY_ACTION_OVERLAY = "daily_action_overlay"
 
     @Volatile
     private var loaded = false
@@ -81,6 +82,7 @@ object MowerPrefs {
                     combatShowGrid = p.getBoolean(K_COMBAT_GRID, cur.combatShowGrid),
                     combatLogDryRunGestures = p.getBoolean(K_COMBAT_LOG_DRY, cur.combatLogDryRunGestures),
                     combatInterruptOnTouch = p.getBoolean(K_COMBAT_TOUCH_INT, cur.combatInterruptOnTouch),
+                    dailyActionOverlay = p.getBoolean(K_DAILY_ACTION_OVERLAY, cur.dailyActionOverlay),
                 )
             }
             loaded = true
@@ -109,6 +111,7 @@ object MowerPrefs {
             .putBoolean(K_COMBAT_GRID, s.combatShowGrid)
             .putBoolean(K_COMBAT_LOG_DRY, s.combatLogDryRunGestures)
             .putBoolean(K_COMBAT_TOUCH_INT, s.combatInterruptOnTouch)
+            .putBoolean(K_DAILY_ACTION_OVERLAY, s.dailyActionOverlay)
             .apply()
     }
 

@@ -236,7 +236,16 @@ class MowerAccessibilityService : AccessibilityService() {
             gestureExecutor.cancelAll(reason)
         }
         if (!destroyed) {
-            mainHandler.post { if (!destroyed) ghostView?.clearIntent() }
+            mainHandler.post {
+                if (!destroyed) {
+                    ghostView?.clearIntent()
+                    if (RuntimeBus.state.value.workMode == WorkMode.DAILY &&
+                        !RuntimeBus.combatHud.value.calibrationPreviewActive
+                    ) {
+                        ghostView?.visibility = View.GONE
+                    }
+                }
+            }
         }
     }
 
@@ -361,12 +370,17 @@ class MowerAccessibilityService : AccessibilityService() {
 
     /**
      * 按需启停全屏幽灵覆层可见性：
-     * 非作战模式或未开启覆层且非校准闪现时强制 `View.GONE`，释放全屏 SurfaceFlinger/GPU 合成层开销。
+     * - 作战 AI 模式开启覆层、校准闪现预览、或日常模式存在活跃超轻提示时显式置 `VISIBLE`；
+     * - 其余状态（含暂停/切后台/熔断或日常提示 650ms 淡出后）一律 `GONE`，零常驻 GPU 合成层。
      */
     private fun refreshGhostVisibility(state: RuntimeState, hud: CombatHudState) {
         val ghost = ghostView ?: return
-        val shouldShow = (state.capturing && state.workMode == WorkMode.COMBAT_AI && state.combatGhostOverlay) ||
-            hud.calibrationPreviewActive
+        val canShowLive = state.capturing && !state.interactive && !state.targetHidden &&
+            state.border != BorderMode.FAIL_SAFE
+        val showCombat = canShowLive && state.workMode == WorkMode.COMBAT_AI && state.combatGhostOverlay
+        val showDailyMinimal = canShowLive && state.workMode == WorkMode.DAILY &&
+            state.dailyActionOverlay && hud.active && hud.minimalOverlay
+        val shouldShow = showCombat || showDailyMinimal || hud.calibrationPreviewActive
         val targetVis = if (shouldShow) View.VISIBLE else View.GONE
         if (ghost.visibility != targetVis) {
             ghost.visibility = targetVis
@@ -384,12 +398,17 @@ class MowerAccessibilityService : AccessibilityService() {
         val ghost = TacticalGhostView(this)
         val curState = RuntimeBus.state.value
         val curHud = RuntimeBus.combatHud.value
+        ghost.onFadedOut = {
+            if (!destroyed &&
+                RuntimeBus.state.value.workMode == WorkMode.DAILY &&
+                !RuntimeBus.combatHud.value.calibrationPreviewActive
+            ) {
+                ghostView?.visibility = View.GONE
+            }
+        }
         ghost.setDisplayOptions(curState.combatGhostOverlay, curState.combatShowGrid)
         ghost.render(curHud)
-        ghost.visibility = if (
-            (curState.capturing && curState.workMode == WorkMode.COMBAT_AI && curState.combatGhostOverlay) ||
-            curHud.calibrationPreviewActive
-        ) View.VISIBLE else View.GONE
+        ghost.visibility = View.GONE
         val ghostParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -400,6 +419,7 @@ class MowerAccessibilityService : AccessibilityService() {
         runCatching {
             wm.addView(ghost, ghostParams)
             ghostView = ghost
+            refreshGhostVisibility(curState, curHud)
         }.onFailure { Log.e(TAG, "ghost overlay failed: ${it.message}") }
 
         // 2. 顶层状态胶囊（球 + 操作条，初始收起；附带 FLAG_WATCH_OUTSIDE_TOUCH 监听人工触屏介入）

@@ -26,8 +26,11 @@ import androidx.core.content.ContextCompat
 import androidx.core.app.ServiceCompat
 import dev.j4ger.mower.BorderMode
 import dev.j4ger.mower.CombatExecMode
+import dev.j4ger.mower.CombatHudState
 import dev.j4ger.mower.MainActivity
 import dev.j4ger.mower.MowerPrefs
+import dev.j4ger.mower.NormArrowUi
+import dev.j4ger.mower.NormRectUi
 import dev.j4ger.mower.RuntimeBus
 import dev.j4ger.mower.WorkMode
 import dev.j4ger.mower.accessibility.MowerAccessibilityService
@@ -653,6 +656,7 @@ class CaptureService : Service() {
             pipeline?.setForeground(false)
             combatDriver?.setForeground(false)
             MowerAccessibilityService.instance?.cancelPendingGestures("screen_off_or_locked")
+            RuntimeBus.clearCombatHud()
             RuntimeBus.update { it.copy(targetHidden = true, message = "锁屏或熄灭——挂起中") }
             RuntimeBus.log("看门狗：熄屏/锁屏 → 挂起（TARGET_HIDDEN）")
             Log.i(TAG, "watchdog: screen off/locked → suspend")
@@ -681,6 +685,7 @@ class CaptureService : Service() {
             pipeline?.setForeground(false)
             combatDriver?.setForeground(false)
             MowerAccessibilityService.instance?.cancelPendingGestures("target_backgrounded")
+            RuntimeBus.clearCombatHud()
             RuntimeBus.update { it.copy(targetHidden = true, message = "游戏已切后台——挂起中") }
             RuntimeBus.log("看门狗：前台切至 $fgPkg → 挂起（TARGET_HIDDEN）")
             Log.i(TAG, "watchdog: foreground switched to $fgPkg → suspend")
@@ -1074,6 +1079,9 @@ class CaptureService : Service() {
                 ),
             )
         }
+        if (tick.cancelPending || tick.stop != null || phase == "failsafe") {
+            RuntimeBus.clearCombatHud()
+        }
         if (phase == "failsafe" && RuntimeBus.state.value.border != BorderMode.FAIL_SAFE) {
             RuntimeBus.update { it.copy(border = BorderMode.FAIL_SAFE) }
             runCatching { MowerAccessibilityService.instance?.setBorder(BorderMode.FAIL_SAFE) }
@@ -1402,6 +1410,8 @@ class CaptureService : Service() {
             return
         }
         val px = { v: Double, base: Int -> Math.round(v * base).toInt() }
+        // 在无障碍执行前发射日常超轻落点/滑动意图提示（650ms 自动淡出，不遮挡操作）
+        emitDailyActionHint(action)
         when (action) {
             is Action.Tap -> {
                 service.tap(px(action.x, displayWidth), px(action.y, displayHeight))
@@ -1416,6 +1426,91 @@ class CaptureService : Service() {
             }
             Action.Back -> service.globalBack()
             else -> Unit
+        }
+    }
+
+    /** 为日常自动化动作投影超轻幽灵提示（仅 WorkMode.DAILY 且开关开启时生效）。 */
+    private fun emitDailyActionHint(action: Action) {
+        val state = RuntimeBus.state.value
+        if (state.workMode != WorkMode.DAILY || !state.dailyActionOverlay) return
+        val nowMono = SystemClock.elapsedRealtime()
+        val shortContext = extractDailyShortHint(state)
+        when (action) {
+            is Action.Tap -> {
+                val nx = action.x.toFloat().coerceIn(0f, 1f)
+                val ny = action.y.toFloat().coerceIn(0f, 1f)
+                val r = 0.015f
+                val target = NormRectUi(
+                    x0 = (nx - r).coerceIn(0f, 1f),
+                    y0 = (ny - r).coerceIn(0f, 1f),
+                    x1 = (nx + r).coerceIn(0f, 1f),
+                    y1 = (ny + r).coerceIn(0f, 1f),
+                )
+                val label = if (shortContext.isNotEmpty()) "点 · $shortContext" else "点击"
+                RuntimeBus.updateCombatHud {
+                    CombatHudState(
+                        active = true,
+                        dryRun = false,
+                        minimalOverlay = true,
+                        badgeText = label,
+                        radialTarget = target,
+                        timestampMs = nowMono,
+                    )
+                }
+            }
+            is Action.Swipe -> {
+                val arrow = NormArrowUi(
+                    x1 = action.x0.toFloat().coerceIn(0f, 1f),
+                    y1 = action.y0.toFloat().coerceIn(0f, 1f),
+                    x2 = action.x1.toFloat().coerceIn(0f, 1f),
+                    y2 = action.y1.toFloat().coerceIn(0f, 1f),
+                )
+                val label = if (shortContext.isNotEmpty()) "滑 · $shortContext" else "滑 · 翻页"
+                RuntimeBus.updateCombatHud {
+                    CombatHudState(
+                        active = true,
+                        dryRun = false,
+                        minimalOverlay = true,
+                        badgeText = label,
+                        dragArrow = arrow,
+                        timestampMs = nowMono,
+                    )
+                }
+            }
+            Action.Back -> {
+                RuntimeBus.updateCombatHud {
+                    CombatHudState(
+                        active = true,
+                        dryRun = false,
+                        minimalOverlay = true,
+                        badgeText = "← 返回",
+                        timestampMs = nowMono,
+                    )
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    /** 从当前日常任务/识别屏提取 2–8 字精炼动作意图短标，避免落点气泡过长遮挡画面。 */
+    private fun extractDailyShortHint(state: dev.j4ger.mower.RuntimeState): String {
+        val rawNote = state.message.substringBefore(" [sim=").trim()
+        val screen = state.lastScreen.orEmpty()
+        return when {
+            screen == "stage_detail" -> "开始行动"
+            screen == "squad_prep" -> "确认编队"
+            screen.startsWith("battle_result") || screen == "level_up" -> "关闭结算"
+            screen == "mail_inbox" -> "领取邮件"
+            screen == "missions_daily" || screen == "missions_weekly" -> "领取任务"
+            screen == "recruit_main" || screen == "recruit_config" -> "公开招募"
+            screen == "base_overview" -> "基建待办"
+            screen == "credit_mall" -> "信用采购"
+            screen == "home" && state.activeTaskLabel.isNotBlank() -> state.activeTaskLabel.take(6)
+            rawNote.isNotEmpty() && rawNote != "帧流已建立" && rawNote != "待命" -> {
+                rawNote.substringAfter("：").substringAfter(":").trim().take(8)
+            }
+            state.activeTaskLabel.isNotBlank() -> state.activeTaskLabel.take(6)
+            else -> ""
         }
     }
 

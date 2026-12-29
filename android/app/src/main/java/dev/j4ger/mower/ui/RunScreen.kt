@@ -1802,6 +1802,16 @@ private fun SettingsSheetContent(
                     onUpdate { it.copy(dynamicColor = v) }
                 }
             }
+            GroupDivider()
+            GroupSwitchRow(
+                title = "日常操作意图提示",
+                subtitle = "点击或滑动前实时画出轻盈目标涟漪",
+                checked = state.dailyActionOverlay,
+            ) { checked ->
+                onUpdate { it.copy(dailyActionOverlay = checked) }
+                // 关闭后立即清空当前画布残留涟漪，避免屏幕滞留过期提示
+                if (!checked) RuntimeBus.clearCombatHud()
+            }
         }
 
         TonalGroupCard {
