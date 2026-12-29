@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use ort::environment::Environment;
@@ -22,7 +22,9 @@ pub const TARGET_H: usize = 224;
 const MWPR_MAGIC: &[u8; 4] = b"MWPR";
 const MWPR_VERSION: u32 = 1;
 
-static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
+/// 进程级共享 ORT 环境槽位：使用 `Mutex<Option<Environment>>` 而非 `OnceLock<Result<..>>`，
+/// 避免一次性瞬态加载失败（如路径未就绪）永久毒化进程直至强杀。
+static ORT_ENV: Mutex<Option<Environment>> = Mutex::new(None);
 
 #[derive(uniffi::Error, Debug)]
 pub enum UiEncoderError {
@@ -451,16 +453,19 @@ pub fn letterbox_rgba_to_nchw(rgba: &[u8], w: u32, h: u32) -> Result<Vec<f32>, U
     Ok(out)
 }
 
-/// 进程级共享 ORT Environment（UiEncoder 与 OCR 引擎共用同一 `libonnxruntime.so`，
-/// 避免重复 `ort::init_from` 冲突）。
+/// 进程级共享 ORT Environment（UiEncoder、OCR 与 Combat V7 共用同一 `libonnxruntime.so`，
+/// 避免重复 `ort::init_from` 冲突；失败时不缓存错误，允许后续恢复重试）。
 pub(crate) fn shared_ort_env(ort_lib_path: &str) -> Result<Environment, String> {
-    let res = ORT_ENV.get_or_init(|| {
-        ort::init_from(ort_lib_path)
-            .map_err(|e| format!("ort::init_from({ort_lib_path}): {e}"))?
-            .build()
-            .map_err(|e| format!("Environment::build: {e}"))
-    });
-    res.clone()
+    let mut guard = ORT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(env) = guard.as_ref() {
+        return Ok(env.clone());
+    }
+    let env = ort::init_from(ort_lib_path)
+        .map_err(|e| format!("ort::init_from({ort_lib_path}): {e}"))?
+        .build()
+        .map_err(|e| format!("Environment::build: {e}"))?;
+    *guard = Some(env.clone());
+    Ok(env)
 }
 
 fn ensure_ort_env(ort_lib_path: &str) -> Result<Environment, UiEncoderError> {

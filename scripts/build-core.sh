@@ -16,7 +16,10 @@ cargo run --bin uniffi-bindgen -- generate \
   --language kotlin \
   --out-dir "$APP_MAIN/java"
 
-cargo ndk -t arm64-v8a -o "$APP_MAIN/jniLibs" build --release
+# Android 15+ 要求全部 arm64-v8a .so 满足 16 KB 页对齐（PT_LOAD >= 0x4000），
+# 显式传入链接参数以跨 NDK 版本结构性保底。
+RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 ${RUSTFLAGS:-}" \
+  cargo ndk -t arm64-v8a -o "$APP_MAIN/jniLibs" build --release
 if [[ "${MOWER_BUILD_X86_64:-0}" == "1" ]]; then
   cargo ndk -t x86_64 -o "$APP_MAIN/jniLibs" build --release
 fi

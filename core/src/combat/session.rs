@@ -38,6 +38,10 @@ const DEPLOY_DRAG_DIR_MS: u32 = 160;
 const RADIAL_TAP_HOLD_MS: u32 = 50;
 const RADIAL_OPEN_PAUSE_MS: u32 = 110;
 
+/// V7 模型已加载但尚未挂载视觉观测编码器时的状态提示文案。
+const WAITING_V7_OBS_NOTE: &str = "waiting_v7_obs";
+const WAITING_V7_OBS_LABEL: &str = "V7就绪·待视觉编码";
+
 /// 规划器单帧输出（不含外层遥测聚合）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlannedFrame {
@@ -154,22 +158,29 @@ impl IntentToGesturePlanner {
         // 7) 按意图合成手势序列与幽灵覆层提示（此时暂不修改 deployed_slots，待全部门控放行后再提交）
         let mut pending_slot_update: Option<PendingSlotUpdate> = None;
         let mut planned = match &raw.intent {
-            CombatIntent::Wait => PlannedFrame {
-                intent: CombatIntent::Wait,
-                steps: Vec::new(),
-                ghost: Some(GhostOverlayHint {
-                    tile_box: None,
-                    dock_box: None,
-                    drag_arrow: None,
-                    dir_vector: None,
-                    radial_target: None,
-                    badge_text: "待命观察".to_string(),
+            CombatIntent::Wait => {
+                let badge_text = if raw.note.as_deref() == Some(WAITING_V7_OBS_NOTE) {
+                    WAITING_V7_OBS_LABEL.to_string()
+                } else {
+                    "待命观察".to_string()
+                };
+                PlannedFrame {
+                    intent: CombatIntent::Wait,
+                    steps: Vec::new(),
+                    ghost: Some(GhostOverlayHint {
+                        tile_box: None,
+                        dock_box: None,
+                        drag_arrow: None,
+                        dir_vector: None,
+                        radial_target: None,
+                        badge_text,
+                        confidence: raw.confidence,
+                        dry_run: is_dry_run,
+                    }),
+                    cancel_pending: false,
                     confidence: raw.confidence,
-                    dry_run: is_dry_run,
-                }),
-                cancel_pending: false,
-                confidence: raw.confidence,
-            },
+                }
+            }
             CombatIntent::Deploy {
                 slot,
                 row,
@@ -681,7 +692,13 @@ impl CombatSession {
 
         st.step_count = st.step_count.saturating_add(1);
         st.last_latency_ms = elapsed_ms;
-        st.last_intent_label = planned.intent.label();
+        st.last_intent_label = if matches!(planned.intent, CombatIntent::Wait)
+            && raw.note.as_deref() == Some(WAITING_V7_OBS_NOTE)
+        {
+            WAITING_V7_OBS_LABEL.to_string()
+        } else {
+            planned.intent.label()
+        };
         st.last_confidence = planned.confidence;
         st.fail_safe_reason = match &planned.intent {
             CombatIntent::FailSafe { reason } => Some(reason.clone()),
@@ -1416,5 +1433,29 @@ mod tests {
         );
         assert!(dec.steps.is_empty());
         assert!(dec.cancel_pending);
+    }
+
+    #[test]
+    fn waiting_v7_obs_note_surfaces_explicit_label_in_ghost_and_telemetry() {
+        let cfg = default_combat_config();
+        let backend = FixedBackend::new(vec![RawCombatOutput {
+            intent: CombatIntent::Wait,
+            confidence: 0.0,
+            target_tile: None,
+            latency_ms: 0.0,
+            note: Some("waiting_v7_obs".to_string()),
+        }]);
+        let sess = CombatSession::with_backend(Box::new(backend), cfg).unwrap();
+        let frame = vec![0u8; 320 * 180 * 4];
+        let dec = sess
+            .on_frame_slice(&frame, 320, 180, 0, 1000, false)
+            .unwrap();
+        assert_eq!(dec.intent, CombatIntent::Wait);
+        assert!(dec.steps.is_empty());
+        assert_eq!(
+            dec.ghost.as_ref().unwrap().badge_text,
+            "V7就绪·待视觉编码"
+        );
+        assert_eq!(dec.telemetry.last_intent_label, "V7就绪·待视觉编码");
     }
 }

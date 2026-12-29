@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::value::TensorRef;
 
 use crate::combat::geometry::{dock_slot_box, tile_box, DockSpec, GridSpec, ScreenLayout};
 use crate::combat::types::{CombatDirection, CombatError, CombatIntent, NormRect};
@@ -778,36 +778,69 @@ impl CombatBackend for OrtV7Backend {
         let w = obs.grid.cols as usize;
         let hw = h * w;
 
-        let t_grid = Tensor::<f32>::from_array(([1usize, V7_GRID_CHANNELS, h, w], batch.grid.clone()))
-            .map_err(|e| CombatError::InferenceFailed(format!("构造 grid 张量失败: {e}")))?;
-        let t_squad = Tensor::<f32>::from_array(([1usize, V7_SQUAD_SLOTS, V7_SQUAD_FEAT], batch.squad.clone()))
-            .map_err(|e| CombatError::InferenceFailed(format!("构造 squad 张量失败: {e}")))?;
-        let t_glob = Tensor::<f32>::from_array(([1usize, V7_GLOB_FEAT], batch.glob.clone()))
-            .map_err(|e| CombatError::InferenceFailed(format!("构造 glob 张量失败: {e}")))?;
-        let t_entities = Tensor::<f32>::from_array(([1usize, V7_ENTITIES_MAX, V7_ENTITY_FEAT], batch.entities.clone()))
-            .map_err(|e| CombatError::InferenceFailed(format!("构造 entities 张量失败: {e}")))?;
-        let t_entity_tiles = Tensor::<i16>::from_array(([1usize, V7_ENTITIES_MAX], batch.entity_tiles.clone()))
-            .map_err(|e| CombatError::InferenceFailed(format!("构造 entity_tiles 张量失败: {e}")))?;
-        let t_events = Tensor::<f32>::from_array(([1usize, V7_EVENTS_MAX, V7_EVENT_FEAT], batch.events.clone()))
-            .map_err(|e| CombatError::InferenceFailed(format!("构造 events 张量失败: {e}")))?;
-        let t_event_tiles = Tensor::<i16>::from_array(([1usize, V7_EVENTS_MAX], batch.event_tiles.clone()))
-            .map_err(|e| CombatError::InferenceFailed(format!("构造 event_tiles 张量失败: {e}")))?;
-        let t_mask_type = Tensor::<f32>::from_array(([1usize, V7_MASK_TYPES], batch.mask_type.clone()))
-            .map_err(|e| CombatError::InferenceFailed(format!("构造 mask_type 张量失败: {e}")))?;
-        let t_mask_slot = Tensor::<f32>::from_array(([1usize, V7_MASK_TYPES, V7_SQUAD_SLOTS], batch.mask_slot.clone()))
-            .map_err(|e| CombatError::InferenceFailed(format!("构造 mask_slot 张量失败: {e}")))?;
-        let t_mask_tile = Tensor::<f32>::from_array(([1usize, V7_SQUAD_SLOTS, hw], batch.mask_tile.clone()))
-            .map_err(|e| CombatError::InferenceFailed(format!("构造 mask_tile 张量失败: {e}")))?;
-        let t_dir_bias = Tensor::<f32>::from_array((
+        // 零拷贝视图构造全部 12 个输入张量，消除 4 FPS 热循环中每帧 ~143 KB+ 的 Vec 克隆分配
+        let t_grid =
+            TensorRef::from_array_view(([1usize, V7_GRID_CHANNELS, h, w], batch.grid.as_slice()))
+                .map_err(|e| CombatError::InferenceFailed(format!("构造 grid 张量视图失败: {e}")))?;
+        let t_squad = TensorRef::from_array_view((
+            [1usize, V7_SQUAD_SLOTS, V7_SQUAD_FEAT],
+            batch.squad.as_slice(),
+        ))
+        .map_err(|e| CombatError::InferenceFailed(format!("构造 squad 张量视图失败: {e}")))?;
+        let t_glob =
+            TensorRef::from_array_view(([1usize, V7_GLOB_FEAT], batch.glob.as_slice()))
+                .map_err(|e| CombatError::InferenceFailed(format!("构造 glob 张量视图失败: {e}")))?;
+        let t_entities = TensorRef::from_array_view((
+            [1usize, V7_ENTITIES_MAX, V7_ENTITY_FEAT],
+            batch.entities.as_slice(),
+        ))
+        .map_err(|e| CombatError::InferenceFailed(format!("构造 entities 张量视图失败: {e}")))?;
+        let t_entity_tiles = TensorRef::from_array_view((
+            [1usize, V7_ENTITIES_MAX],
+            batch.entity_tiles.as_slice(),
+        ))
+        .map_err(|e| {
+            CombatError::InferenceFailed(format!("构造 entity_tiles 张量视图失败: {e}"))
+        })?;
+        let t_events = TensorRef::from_array_view((
+            [1usize, V7_EVENTS_MAX, V7_EVENT_FEAT],
+            batch.events.as_slice(),
+        ))
+        .map_err(|e| CombatError::InferenceFailed(format!("构造 events 张量视图失败: {e}")))?;
+        let t_event_tiles = TensorRef::from_array_view((
+            [1usize, V7_EVENTS_MAX],
+            batch.event_tiles.as_slice(),
+        ))
+        .map_err(|e| {
+            CombatError::InferenceFailed(format!("构造 event_tiles 张量视图失败: {e}"))
+        })?;
+        let t_mask_type =
+            TensorRef::from_array_view(([1usize, V7_MASK_TYPES], batch.mask_type.as_slice()))
+                .map_err(|e| {
+                    CombatError::InferenceFailed(format!("构造 mask_type 张量视图失败: {e}"))
+                })?;
+        let t_mask_slot = TensorRef::from_array_view((
+            [1usize, V7_MASK_TYPES, V7_SQUAD_SLOTS],
+            batch.mask_slot.as_slice(),
+        ))
+        .map_err(|e| CombatError::InferenceFailed(format!("构造 mask_slot 张量视图失败: {e}")))?;
+        let t_mask_tile = TensorRef::from_array_view((
+            [1usize, V7_SQUAD_SLOTS, hw],
+            batch.mask_tile.as_slice(),
+        ))
+        .map_err(|e| CombatError::InferenceFailed(format!("构造 mask_tile 张量视图失败: {e}")))?;
+        let t_dir_bias = TensorRef::from_array_view((
             [1usize, V7_SQUAD_SLOTS, hw, V7_DIRS, V7_DIR_BIAS_FEAT],
-            batch.dir_bias_f32.clone(),
+            batch.dir_bias_f32.as_slice(),
         ))
-        .map_err(|e| CombatError::InferenceFailed(format!("构造 dir_bias_f32 张量失败: {e}")))?;
-        let t_h_in = Tensor::<f32>::from_array((
+        .map_err(|e| {
+            CombatError::InferenceFailed(format!("构造 dir_bias_f32 张量视图失败: {e}"))
+        })?;
+        let t_h_in = TensorRef::from_array_view((
             [V7_MEM_BATCH, V7_MEM_SLOTS, V7_MEM_DIM],
-            self.h_mem.clone(),
+            self.h_mem.as_slice(),
         ))
-        .map_err(|e| CombatError::InferenceFailed(format!("构造 h_in 张量失败: {e}")))?;
+        .map_err(|e| CombatError::InferenceFailed(format!("构造 h_in 张量视图失败: {e}")))?;
 
         let outputs = self
             .session
