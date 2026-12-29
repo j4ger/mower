@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -25,6 +27,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -33,9 +36,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,7 +57,6 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -69,6 +74,8 @@ import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.sin
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 // 战术画布语义色：固定高对比深色战术面板，确保浅色/深色主题下覆盖层意图均清晰可辨
 private val CanvasBg = Color(0xFF0E1519)
@@ -90,8 +97,10 @@ private val RadialCoral = Color(0xFFFF9E64)
 fun CombatCalibrationSheetContent(
     state: RuntimeState,
     hint: String?,
+    importingModel: Boolean,
     onImportModel: () -> Unit,
     onEnableDemo: () -> Unit,
+    onSwitchToLocalV7: () -> Unit,
     onUpdateOption: ((RuntimeState) -> RuntimeState) -> Unit,
     onFlashOverlayPreview: (Int) -> Unit,
     onStartSafeDryRun: () -> Unit,
@@ -104,15 +113,30 @@ fun CombatCalibrationSheetContent(
     val refW = if (state.screenW > 0) state.screenW else maxOf(dm.widthPixels, dm.heightPixels)
     val refH = if (state.screenH > 0) state.screenH else minOf(dm.widthPixels, dm.heightPixels)
 
-    var previewStepIdx by remember { mutableIntStateOf(0) }
-    val previewHud = remember(previewStepIdx, refW, refH) {
-        CombatDriver.previewDemoStep(refW, refH, previewStepIdx)
+    var previewStepIdx by rememberSaveable { mutableIntStateOf(0) }
+    // 保留上一帧预览避免切换时闪烁，后台 Default 线程计算新帧以消除首次 dlopen 主线程卡顿
+    var previewHud by remember { mutableStateOf(CombatHudState(badgeText = "战术预演")) }
+    LaunchedEffect(previewStepIdx, refW, refH) {
+        val next = withContext(Dispatchers.Default) {
+            CombatDriver.previewDemoStep(refW, refH, previewStepIdx)
+        }
+        previewHud = next
+    }
+
+    // 演示态下探测磁盘是否已有本地 ONNX，允许一键切回而不必重新走文件选择器
+    var hasLocalOnnx by remember { mutableStateOf(false) }
+    LaunchedEffect(state.combatModelStatus, importingModel) {
+        hasLocalOnnx = withContext(Dispatchers.IO) {
+            CombatModelStore.probe(context).modelPath != null
+        }
     }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
+            .navigationBarsPadding()
+            .imePadding()
             .padding(horizontal = 20.dp)
             .padding(bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -155,8 +179,11 @@ fun CombatCalibrationSheetContent(
 
         ModelPackStatusCard(
             state = state,
+            importingModel = importingModel,
+            hasLocalOnnx = hasLocalOnnx,
             onImportModel = onImportModel,
             onEnableDemo = onEnableDemo,
+            onSwitchToLocalV7 = onSwitchToLocalV7,
         )
 
         PipelineVerifyStrip(state = state)
@@ -225,10 +252,11 @@ fun CombatCalibrationSheetContent(
                 contentPadding = PaddingValues(horizontal = 12.dp),
             ) {
                 Text(
-                    "闪现悬浮预演 3s",
+                    "闪现预演 3s",
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -248,10 +276,11 @@ fun CombatCalibrationSheetContent(
                 )
                 Spacer(Modifier.width(4.dp))
                 Text(
-                    "启动安全预演",
+                    "开始预演",
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -259,12 +288,15 @@ fun CombatCalibrationSheetContent(
     }
 }
 
-/** 作战模型包状态卡：展示导入状态、私有目录路径以及导入/演示模式入口。 */
+/** 作战模型包状态卡：展示导入状态、友好说明以及导入/演示/切回本地入口。 */
 @Composable
 private fun ModelPackStatusCard(
     state: RuntimeState,
+    importingModel: Boolean,
+    hasLocalOnnx: Boolean,
     onImportModel: () -> Unit,
     onEnableDemo: () -> Unit,
+    onSwitchToLocalV7: () -> Unit,
 ) {
     val (statusTitle, badgeText, badgeBg, badgeFg) = when (state.combatModelStatus) {
         CombatModelStatus.V7_INT8_READY -> Quad(
@@ -286,6 +318,12 @@ private fun ModelPackStatusCard(
             MaterialTheme.colorScheme.onTertiaryContainer,
         )
     }
+    val modelSummary = when {
+        state.combatModelInfo.isNotBlank() && state.combatModelStatus != CombatModelStatus.NOT_IMPORTED ->
+            state.combatModelInfo
+        else -> "支持导入本地 .onnx 模型（≤256 MB）"
+    }
+    val showSwitchBackLocal = state.combatModelStatus == CombatModelStatus.DEMO_MOCK && hasLocalOnnx
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -307,16 +345,14 @@ private fun ModelPackStatusCard(
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
-                    if (state.combatModelInfo.isNotBlank()) {
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            state.combatModelInfo,
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        modelSummary,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 Surface(
                     shape = CircleShape,
@@ -328,24 +364,10 @@ private fun ModelPackStatusCard(
                         fontWeight = FontWeight.SemiBold,
                         color = badgeFg,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
-            }
-
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            ) {
-                Text(
-                    "files/${CombatModelStore.SUB_DIR}/${CombatModelStore.MODEL_FILE}",
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
             }
 
             Row(
@@ -354,46 +376,75 @@ private fun ModelPackStatusCard(
             ) {
                 FilledTonalButton(
                     onClick = onImportModel,
+                    enabled = !importingModel,
                     shape = CircleShape,
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                 ) {
+                    if (importingModel) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(15.dp),
+                            strokeWidth = 2.dp,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                    }
                     Text(
-                        "导入 ONNX 模型",
+                        if (importingModel) "导入中…" else "导入 ONNX",
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
+                        softWrap = false,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                OutlinedButton(
-                    onClick = onEnableDemo,
-                    shape = CircleShape,
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                ) {
-                    Text(
-                        "启用演示模式（Mock）",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                if (showSwitchBackLocal) {
+                    OutlinedButton(
+                        onClick = onSwitchToLocalV7,
+                        enabled = !importingModel,
+                        shape = CircleShape,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    ) {
+                        Text(
+                            "切回本地 V7",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onEnableDemo,
+                        enabled = !importingModel && state.combatModelStatus != CombatModelStatus.DEMO_MOCK,
+                        shape = CircleShape,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    ) {
+                        Text(
+                            "演示模式",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }
     }
 }
 
-/** 4 阶段链路自检条：直观反映采帧→推理→意图→覆盖层各环节是否就位。 */
+/** 3 节点诚实就绪条：仅展示可静态核验的真实前置条件，单行紧凑适配 360dp 窄屏。 */
 @Composable
 private fun PipelineVerifyStrip(state: RuntimeState) {
     val hasModelOrDemo = state.combatModelStatus != CombatModelStatus.NOT_IMPORTED
     val nodes = listOf(
-        "采帧" to (state.capturing || state.accessibilityReady),
-        "推理" to hasModelOrDemo,
-        "意图" to hasModelOrDemo,
-        "覆盖层" to state.combatGhostOverlay,
+        "无障碍" to state.accessibilityReady,
+        "模型/演示" to hasModelOrDemo,
+        "战术覆层" to (state.combatGhostOverlay && state.accessibilityReady),
     )
 
     Surface(
@@ -408,27 +459,35 @@ private fun PipelineVerifyStrip(state: RuntimeState) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 nodes.forEachIndexed { idx, (label, ready) ->
                     Surface(
+                        modifier = Modifier.weight(1f),
                         shape = CircleShape,
                         color = if (ready) MaterialTheme.colorScheme.secondaryContainer
                         else MaterialTheme.colorScheme.surfaceContainerHigh,
                     ) {
-                        Text(
-                            label,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (ready) MaterialTheme.colorScheme.onSecondaryContainer
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
-                        )
+                        Box(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                label,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (ready) MaterialTheme.colorScheme.onSecondaryContainer
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                     if (idx < nodes.lastIndex) {
                         Text(
                             "→",
-                            fontSize = 13.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                         )
@@ -518,21 +577,25 @@ private fun CombatIntentPreviewCanvas(
                         .fillMaxWidth()
                         .padding(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = Color(0xCC13222B),
-                    ) {
-                        val safeConf = if (preview.confidence.isFinite()) preview.confidence else 0f
-                        val confPct = (safeConf * 100f).toInt().coerceIn(0, 100)
-                        Text(
-                            "${preview.badgeText.ifBlank { "战术预演" }} · $confPct%",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color(0xFFE7F6EE),
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        )
+                    Box(modifier = Modifier.weight(1f)) {
+                        Surface(
+                            shape = CircleShape,
+                            color = Color(0xCC13222B),
+                        ) {
+                            val safeConf = if (preview.confidence.isFinite()) preview.confidence else 0f
+                            val confPct = (safeConf * 100f).toInt().coerceIn(0, 100)
+                            Text(
+                                "${preview.badgeText.ifBlank { "战术预演" }} · $confPct%",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFFE7F6EE),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
                     }
                     Surface(
                         shape = CircleShape,
@@ -540,9 +603,11 @@ private fun CombatIntentPreviewCanvas(
                     ) {
                         Text(
                             preview.backendTag.ifBlank { "离线预演" },
-                            fontSize = 10.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
                             color = Color(0xFFAEC7D4),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                         )
                     }
@@ -569,8 +634,10 @@ private fun CombatIntentPreviewCanvas(
                             )
                             Text(
                                 reason,
-                                fontSize = 10.sp,
+                                fontSize = 11.sp,
                                 color = Color(0xFFFFDAD6),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }

@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -58,18 +59,22 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -101,6 +106,20 @@ import java.util.Locale
 
 private val QUICK_STAGES = listOf("" to "上次", "1-7" to "1-7", "CE-6" to "CE-6", "LS-6" to "LS-6", "AP-5" to "AP-5")
 
+private val NORMAL_STOP_REASONS = setOf(
+    "ROUNDS_DONE",
+    "BUDGET_EXHAUSTED",
+    "RoundsDone",
+    "BudgetExhausted",
+)
+
+/** 统一判定异常停机/高危熔断态：覆盖日常 failsafe、作战 COMBAT_FAIL_SAFE 及任意非正常 stopReason。 */
+private fun isFailSafeState(state: RuntimeState): Boolean {
+    if (state.border == BorderMode.FAIL_SAFE || state.farmPhase == "failsafe") return true
+    val reason = state.stopReason ?: return false
+    return reason !in NORMAL_STOP_REASONS
+}
+
 private enum class ActiveSheet { NONE, PLAN, RECORDS, SETTINGS, COMBAT_CALIBRATION }
 
 /**
@@ -109,16 +128,42 @@ private enum class ActiveSheet { NONE, PLAN, RECORDS, SETTINGS, COMBAT_CALIBRATI
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun RunScreen(onOpenDebug: () -> Unit) {
+fun RunScreen(
+    importingCombatModel: Boolean = false,
+    onOpenDebug: () -> Unit,
+) {
     val context = LocalContext.current
     val activity = context as? MainActivity
     val state by RuntimeBus.state.collectAsState()
-    var activeSheet by remember { mutableStateOf(ActiveSheet.NONE) }
-    var calibrationHint by remember { mutableStateOf<String?>(null) }
+    var activeSheet by rememberSaveable { mutableStateOf(ActiveSheet.NONE) }
+    var calibrationHint by rememberSaveable { mutableStateOf<String?>(null) }
+    val snackbarHostState = remember { SnackbarHostState() }
+    var lastSnackbarMessage by rememberSaveable { mutableStateOf(state.message) }
 
-    val running = state.capturing && !state.interactive && state.stopHint == null
-    val paused = state.interactive
-    val finished = state.stopHint != null
+    // 模型就绪后自动清掉「需导入模型」提示，避免残留过期引导语
+    LaunchedEffect(state.combatModelStatus) {
+        if (state.combatModelStatus != CombatModelStatus.NOT_IMPORTED) {
+            calibrationHint = null
+        }
+    }
+
+    // 把导入结果、未检测到客户端、捕获授权拒绝等一次性状态反馈通过 Snackbar 明确告知用户
+    LaunchedEffect(state.message) {
+        val msg = state.message.trim()
+        if (msg.isNotEmpty() && msg != lastSnackbarMessage && msg != "待命") {
+            lastSnackbarMessage = msg
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(message = msg, duration = SnackbarDuration.Short)
+        } else if (msg != lastSnackbarMessage) {
+            lastSnackbarMessage = msg
+        }
+    }
+
+    // 熔断/收工优先级高于暂停：点击红色 FAIL_SAFE 悬浮胶囊展开面板时必须直达停机卡，不陷入死「继续」按钮
+    val isFailSafe = isFailSafeState(state)
+    val finished = isFailSafe || state.stopHint != null
+    val running = state.capturing && !state.interactive && !finished
+    val paused = state.interactive && !finished
 
     val saveAndUpdate: ((RuntimeState) -> RuntimeState) -> Unit = { transform ->
         RuntimeBus.update(transform)
@@ -140,6 +185,7 @@ fun RunScreen(onOpenDebug: () -> Unit) {
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -198,6 +244,7 @@ fun RunScreen(onOpenDebug: () -> Unit) {
             ) {
                 BottomPrimaryBar(
                     state = state,
+                    isFailSafe = isFailSafe,
                     running = running,
                     paused = paused,
                     finished = finished,
@@ -249,6 +296,11 @@ fun RunScreen(onOpenDebug: () -> Unit) {
                 }
 
                 when {
+                    finished -> FinishedHeroCard(
+                        state = state,
+                        onOpenRecords = { activeSheet = ActiveSheet.RECORDS },
+                        onOpenDebug = onOpenDebug,
+                    )
                     running && state.workMode == WorkMode.COMBAT_AI -> CombatRunningHeroCard(
                         state = state,
                         onDropToDryRun = {
@@ -261,11 +313,18 @@ fun RunScreen(onOpenDebug: () -> Unit) {
                         onDropToDryRun = {
                             cancelAndSyncCombat { it.copy(combatExecMode = CombatExecMode.DRY_RUN) }
                         },
-                    )
-                    finished -> FinishedHeroCard(
-                        state = state,
-                        onOpenRecords = { activeSheet = ActiveSheet.RECORDS },
-                        onOpenDebug = onOpenDebug,
+                        onUpgradeToTakeover = {
+                            if (state.combatModelStatus == CombatModelStatus.NOT_IMPORTED) {
+                                calibrationHint = "需导入 V7 模型或开启演示"
+                                activeSheet = ActiveSheet.COMBAT_CALIBRATION
+                            } else {
+                                saveAndSyncCombat { it.copy(combatExecMode = CombatExecMode.TAKEOVER) }
+                            }
+                        },
+                        onOpenCalibration = {
+                            calibrationHint = null
+                            activeSheet = ActiveSheet.COMBAT_CALIBRATION
+                        },
                     )
                     else -> {
                         // 渐进披露主卡：日常态保持零干扰，仅展开实验入口卡；切入 AI 作战时平滑切换为策略主卡
@@ -288,13 +347,8 @@ fun RunScreen(onOpenDebug: () -> Unit) {
                                     )
                                     CombatAiCompactCard(
                                         state = state,
-                                        onToggleCombatAi = { enabled ->
-                                            val updater = if (enabled) saveAndSyncCombat else cancelAndSyncCombat
-                                            updater {
-                                                it.copy(
-                                                    workMode = if (enabled) WorkMode.COMBAT_AI else WorkMode.DAILY,
-                                                )
-                                            }
+                                        onEnterCombatAi = {
+                                            saveAndSyncCombat { it.copy(workMode = WorkMode.COMBAT_AI) }
                                         },
                                     )
                                 }
@@ -370,12 +424,14 @@ fun RunScreen(onOpenDebug: () -> Unit) {
                 ActiveSheet.COMBAT_CALIBRATION -> CombatCalibrationSheetContent(
                     state = state,
                     hint = calibrationHint,
+                    importingModel = importingCombatModel,
                     onImportModel = { activity?.launchImportCombatModel() },
                     onEnableDemo = {
                         CombatModelStore.enableDemoMode(context)
                         calibrationHint = null
                         CaptureService.syncCombatMode()
                     },
+                    onSwitchToLocalV7 = { activity?.switchToLocalV7Model() },
                     onUpdateOption = saveAndSyncCombat,
                     onFlashOverlayPreview = { stepIdx ->
                         activity?.triggerCalibrationOverlayPreview(stepIdx)
@@ -401,13 +457,15 @@ fun RunScreen(onOpenDebug: () -> Unit) {
 
 @Composable
 private fun StatusDot(state: RuntimeState) {
-    val running = state.capturing && !state.interactive && state.stopHint == null
+    val failSafe = isFailSafeState(state)
+    val running = state.capturing && !state.interactive && !failSafe && state.stopHint == null
     val color = when {
         !state.accessibilityReady -> MaterialTheme.colorScheme.error
-        state.border == BorderMode.FAIL_SAFE -> MaterialTheme.colorScheme.error
+        failSafe -> MaterialTheme.colorScheme.error
         state.interactive -> MaterialTheme.colorScheme.tertiary
         running -> MaterialTheme.colorScheme.primary
-        else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+        // 待机态采用中性 outline，与运行态高亮脉冲 primary 形成清晰区分
+        else -> MaterialTheme.colorScheme.outline
     }
     // 仅运行态挂载呼吸动画，待机/暂停态零帧回调以省电
     val dotAlpha = if (running) {
@@ -615,12 +673,13 @@ private fun IdleHeroCard(
 }
 
 /**
- * 日常模式下的极简 AI 作战入口卡（~68dp 高），保证常规日常界面零干扰，需要时一键展开实验面板。
+ * 日常模式下的极简 AI 作战导航入口卡（~68dp 高）：
+ * 使用右侧箭头而非开关，与展开后的「返回日常」形成清晰的一进一出心智模型。
  */
 @Composable
 private fun CombatAiCompactCard(
     state: RuntimeState,
-    onToggleCombatAi: (Boolean) -> Unit,
+    onEnterCombatAi: () -> Unit,
 ) {
     val subtitle = when (state.combatModelStatus) {
         CombatModelStatus.NOT_IMPORTED -> "未导入模型 · 可预演联调"
@@ -632,7 +691,7 @@ private fun CombatAiCompactCard(
             .fillMaxWidth()
             .heightIn(min = 68.dp)
             .clip(RoundedCornerShape(24.dp))
-            .clickable { onToggleCombatAi(true) },
+            .clickable(onClick = onEnterCombatAi),
         shape = RoundedCornerShape(24.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
@@ -666,9 +725,10 @@ private fun CombatAiCompactCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Switch(
-                checked = state.workMode == WorkMode.COMBAT_AI,
-                onCheckedChange = onToggleCombatAi,
+            Icon(
+                Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = "进入 AI 作战",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }
@@ -760,6 +820,12 @@ private fun CombatAiHeroCard(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    Text(
+                        "管理",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
                     Icon(
                         Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                         contentDescription = "模型管理",
@@ -828,7 +894,7 @@ private fun CombatAiHeroCard(
                 }
             }
 
-            // 底部校准入口
+            // 底部离线画布入口，与上方模型管理行职责区分清晰
             FilledTonalButton(
                 onClick = onOpenCalibration,
                 shape = RoundedCornerShape(16.dp),
@@ -837,7 +903,7 @@ private fun CombatAiHeroCard(
                     .height(46.dp),
             ) {
                 Text(
-                    "预演校准与模型管理",
+                    "离线预演画布",
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -1129,10 +1195,13 @@ private fun RunningHeroCard(state: RuntimeState) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PausedHeroCard(
     state: RuntimeState,
     onDropToDryRun: () -> Unit,
+    onUpgradeToTakeover: () -> Unit,
+    onOpenCalibration: () -> Unit,
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -1144,7 +1213,8 @@ private fun PausedHeroCard(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (state.workMode == WorkMode.COMBAT_AI) {
-                val isTakeover = state.combatExecMode == CombatExecMode.TAKEOVER
+                val isTakeover = state.combatExecMode == CombatExecMode.TAKEOVER &&
+                    state.combatModelStatus != CombatModelStatus.NOT_IMPORTED
                 Surface(
                     shape = CircleShape,
                     color = if (isTakeover) MaterialTheme.colorScheme.primaryContainer
@@ -1176,14 +1246,54 @@ private fun PausedHeroCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                // 切回主面板会自动进入 INTERACTIVE 暂停；在恢复前直接提供一键降级，避免误续接管
-                if (state.combatExecMode == CombatExecMode.TAKEOVER) {
+                // 暂停态支持免中断 MediaProjection 双向切换档位与快速调整参考网格/校准参数
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (state.combatExecMode == CombatExecMode.TAKEOVER) {
+                        FilterChip(
+                            selected = false,
+                            onClick = onDropToDryRun,
+                            label = {
+                                Text(
+                                    "降为观察预演",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            },
+                            shape = CircleShape,
+                            border = null,
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.85f),
+                                labelColor = MaterialTheme.colorScheme.onSurface,
+                            ),
+                        )
+                    } else {
+                        FilterChip(
+                            selected = false,
+                            onClick = onUpgradeToTakeover,
+                            label = {
+                                Text(
+                                    "切为接管作战",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            },
+                            shape = CircleShape,
+                            border = null,
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                labelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            ),
+                        )
+                    }
                     FilterChip(
                         selected = false,
-                        onClick = onDropToDryRun,
+                        onClick = onOpenCalibration,
                         label = {
                             Text(
-                                "降为观察预演",
+                                "校准/网格",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -1213,11 +1323,13 @@ private fun FinishedHeroCard(
     onOpenRecords: () -> Unit,
     onOpenDebug: () -> Unit,
 ) {
-    val failSafe = state.farmPhase == "failsafe" || state.border == BorderMode.FAIL_SAFE
+    val failSafe = isFailSafeState(state)
     val bg = if (failSafe) MaterialTheme.colorScheme.errorContainer
     else MaterialTheme.colorScheme.surfaceContainerLow
     val fg = if (failSafe) MaterialTheme.colorScheme.onErrorContainer
     else MaterialTheme.colorScheme.onSurface
+    val normalHeader = if (state.workMode == WorkMode.COMBAT_AI) "作战已结束" else "今日已完成"
+    val normalBody = if (state.workMode == WorkMode.COMBAT_AI) "本次作战会话已收工" else "全部任务已收工"
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -1229,18 +1341,29 @@ private fun FinishedHeroCard(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                if (failSafe) "已安全停机" else "今日已完成",
+                if (failSafe) "已安全停机" else normalHeader,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = fg.copy(alpha = 0.78f),
             )
             Text(
-                state.stopHint ?: if (failSafe) "需人工查看" else "全部任务已收工",
+                state.stopHint ?: if (failSafe) "需人工查看" else normalBody,
                 style = MaterialTheme.typography.titleLarge,
                 color = fg,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilledTonalButton(onClick = onOpenRecords) {
+                FilledTonalButton(
+                    onClick = onOpenRecords,
+                    colors = if (failSafe) {
+                        // errorContainer 卡片上改用 error 主色按钮，避免绿配红冲突
+                        ButtonDefaults.filledTonalButtonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError,
+                        )
+                    } else {
+                        ButtonDefaults.filledTonalButtonColors()
+                    },
+                ) {
                     Text("查看明细")
                 }
                 if (failSafe) {
@@ -1299,6 +1422,7 @@ private fun AttentionBanner(items: List<AttentionUi>, onDismiss: () -> Unit) {
 @Composable
 private fun BottomPrimaryBar(
     state: RuntimeState,
+    isFailSafe: Boolean,
     running: Boolean,
     paused: Boolean,
     finished: Boolean,
@@ -1322,6 +1446,25 @@ private fun BottomPrimaryBar(
                     modifier = Modifier.weight(1f).height(pillHeight),
                 ) {
                     Text("开启无障碍", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+            // 优先于 paused 匹配：熔断停机后展示「重新开始」，绝不滞留在不可恢复的「继续」按钮
+            finished -> {
+                Button(
+                    onClick = onStart,
+                    shape = CircleShape,
+                    modifier = Modifier.weight(1f).height(pillHeight),
+                ) {
+                    Icon(
+                        if (isFailSafe) Icons.Rounded.Refresh else Icons.Rounded.PlayArrow,
+                        contentDescription = null,
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        if (isFailSafe) "重新开始" else "再来一轮",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
                 }
             }
             running -> {
@@ -1370,25 +1513,6 @@ private fun BottomPrimaryBar(
                     Text("停止", fontSize = 15.sp, fontWeight = FontWeight.Bold)
                 }
             }
-            finished -> {
-                val failSafe = state.border == BorderMode.FAIL_SAFE
-                Button(
-                    onClick = onStart,
-                    shape = CircleShape,
-                    modifier = Modifier.weight(1f).height(pillHeight),
-                ) {
-                    Icon(
-                        if (failSafe) Icons.Rounded.Refresh else Icons.Rounded.PlayArrow,
-                        contentDescription = null,
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        if (failSafe) "重新开始" else "再来一轮",
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-            }
             else -> {
                 val startLabel = when {
                     state.workMode == WorkMode.COMBAT_AI -> {
@@ -1430,6 +1554,8 @@ private fun PlanSheetContent(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
+            .navigationBarsPadding()
+            .imePadding()
             .padding(horizontal = 20.dp)
             .padding(bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -1519,6 +1645,8 @@ private fun RecordsSheetContent(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
+            .navigationBarsPadding()
+            .imePadding()
             .padding(horizontal = 20.dp)
             .padding(bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -1651,6 +1779,8 @@ private fun SettingsSheetContent(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
+            .navigationBarsPadding()
+            .imePadding()
             .padding(horizontal = 20.dp)
             .padding(bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),

@@ -12,6 +12,7 @@ import dev.j4ger.mower.RuntimeState
 import uniffi.mower_core.CombatConfig
 import uniffi.mower_core.CombatDecision
 import uniffi.mower_core.CombatException
+import uniffi.mower_core.CombatIntent
 import uniffi.mower_core.CombatMode
 import uniffi.mower_core.CombatSession
 import uniffi.mower_core.GestureStep
@@ -19,23 +20,27 @@ import uniffi.mower_core.NormArrow
 import uniffi.mower_core.NormRect
 import uniffi.mower_core.defaultCombatConfig
 import java.io.File
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.withLock
 
 /**
  * 实时作战 AI 驱动桥（包装单一 UniFFI 门面 [CombatSession]）。
  *
- * 为什么在 Kotlin 侧额外保留锁保护与 Dry-Run 双重锁：
- * - 所有跨 FFI 会话访问（`start` / `syncMode` / `setForeground` / `resync` / `onFrame` / `close`）
- *   统一串行于 `lock` 内，杜绝销毁与推理并发导致的 native UAF；
- * - Rust `IntentToGesturePlanner` 已经在 `DryRunPreview` 出口结构性清零 `steps`，
- *   Kotlin 桥接层再复核一次 `RuntimeState.combatExecMode == CombatExecMode.TAKEOVER` 与会话缓存态，
- *   确保即便模式切换发生于帧间竞态窗口，预演模式下也绝不会有任何手势越过无障碍边界。
+ * 为什么采用 `ReentrantReadWriteLock` 而非粗粒度互斥锁：
+ * - `onFrame` / `setForeground` / `resync` / 非重建 `syncMode` 共持 `readLock`，
+ *   使 `setForeground(false)` 在切后台或锁屏瞬间无需等待在途 ORT 推理结束即可直接抢占 Rust 内部原子前后台锁；
+ * - 仅在创建、替换或销毁 `CombatSession` 时获取 `writeLock`，彻底杜绝销毁与推理并发导致的 native UAF；
+ * - 拆分 [onFatalFailSafe] 与 [onCancelGesturesOnly]：普通 `TAKEOVER -> DRY_RUN` 退场只取消在途手势，
+ *   绝不误触发停机锁存；真正的外部高危/推理失败才触发 1 帧零延迟 `COMBAT_FAIL_SAFE` 熔断。
  */
 class CombatDriver(
     private val context: Context,
     private val onGestureSteps: (List<GestureStep>, Boolean) -> Unit,
-    private val onCancelPending: (String) -> Unit,
+    private val onFatalFailSafe: (String) -> Unit,
+    private val onCancelGesturesOnly: (String) -> Unit,
 ) {
-    private val lock = Any()
+    private val rwLock = ReentrantReadWriteLock()
+    private val configLock = Any()
 
     @Volatile
     private var closed = false
@@ -55,18 +60,29 @@ class CombatDriver(
     @Volatile
     private var usingOrtBackend: Boolean = false
 
-    /** 当前已加载或加载失败的 ORT 文件指纹（路径 + mtime + 字节数），防止对损坏模型死循环重试。 */
+    @Volatile
+    private var wasInBattle: Boolean = false
+
+    @Volatile
+    private var hasEnteredBattleOnce: Boolean = false
+
+    /** 当前已加载或明确损坏（`ModelLoadFailed`）的 ORT 文件指纹，防止损坏文件死循环重试。 */
     private var activeOrtKey: String? = null
     private var lastFailedOrtKey: String? = null
 
     val available: Boolean
         get() = !closed && session != null
 
-    /** 启动或重建作战会话：优先按模型探测结果挂载 v7 INT8 ORT，失败或演示模式自动切至 Rust DemoHeuristic。 */
+    /** 启动或重建作战会话：优先挂载 v7 INT8 ORT，失败或演示模式自动切至 Rust DemoHeuristic。 */
     fun start(state: RuntimeState) {
-        synchronized(lock) {
+        var cancelReason: String? = null
+        rwLock.writeLock().withLock {
             if (closed) return
-            closeSessionLocked()
+            val prevExec = currentExecMode
+            closeSessionWriteLocked()
+            wasInBattle = false
+            hasEnteredBattleOnce = false
+
             val probe = CombatModelStore.probe(context)
             val ortModelPath = if (state.combatModelStatus == CombatModelStatus.V7_INT8_READY) {
                 probe.modelPath
@@ -76,7 +92,6 @@ class CombatDriver(
             val ortFileKey = ortModelPath?.let { modelFingerprint(it) }
             val canTryOrt = ortModelPath != null && ortFileKey != lastFailedOrtKey
 
-            // 若未导入真实模型且用户未切至演示，兜底启用 DemoHeuristic 并强制锁回预演态
             val effectiveExec = if (ortModelPath == null && state.combatModelStatus == CombatModelStatus.NOT_IMPORTED) {
                 CombatExecMode.DRY_RUN
             } else {
@@ -93,26 +108,37 @@ class CombatDriver(
             var created: CombatSession? = null
             var label = "演示模式"
             if (canTryOrt && ortModelPath != null) {
-                // Android 15 extractNativeLibs=false：先通过 System.loadLibrary 挂入 linker 命名空间
-                runCatching { System.loadLibrary("onnxruntime") }
-                    .onFailure { Log.w(TAG, "System.loadLibrary(onnxruntime) failed: ${it.message}") }
+                val ortLibPath = OrtRuntimeLoader.resolveLibPath(context)
                 created = try {
                     label = "v7 INT8"
                     CombatSession.newOrt(
-                        ortLibPath = "libonnxruntime.so",
+                        ortLibPath = ortLibPath,
                         modelPath = ortModelPath,
                         config = targetCfg,
                     )
-                } catch (e: Throwable) {
-                    // 记住该损坏文件指纹，避免 syncMode() 反复重装陷入失败循环
+                } catch (e: CombatException.ModelLoadFailed) {
+                    // 仅对明确模型加载损坏记入黑名单，InitFailed 等环境瞬态异常允许后续重试
                     lastFailedOrtKey = ortFileKey
-                    Log.e(TAG, "CombatSession.newOrt 失败，降级为 Demo 预演: ${e.message}")
-                    RuntimeBus.log("v7 ORT 初始化失败（${e.message}），已安全降级为演示预演")
+                    Log.e(TAG, "CombatSession.newOrt 模型文件加载失败，降级为 Demo 预演: ${e.message}")
+                    RuntimeBus.log("v7 模型损坏或格式不兼容（${e.v1}），已降级为演示预演")
                     currentExecMode = CombatExecMode.DRY_RUN
+                    if (prevExec == CombatExecMode.TAKEOVER) cancelReason = "ort_fallback_to_demo"
                     RuntimeBus.update {
                         it.copy(
                             combatExecMode = CombatExecMode.DRY_RUN,
                             message = "作战模型加载失败，已降级为演示预演",
+                        )
+                    }
+                    null
+                } catch (e: Throwable) {
+                    Log.e(TAG, "CombatSession.newOrt 初始化失败，降级为 Demo 预演: ${e.message}")
+                    RuntimeBus.log("v7 ORT 初始化失败（${e.message}），已安全降级为演示预演")
+                    currentExecMode = CombatExecMode.DRY_RUN
+                    if (prevExec == CombatExecMode.TAKEOVER) cancelReason = "ort_fallback_to_demo"
+                    RuntimeBus.update {
+                        it.copy(
+                            combatExecMode = CombatExecMode.DRY_RUN,
+                            message = "作战模型初始化失败，已降级为演示预演",
                         )
                     }
                     null
@@ -158,67 +184,74 @@ class CombatDriver(
                 Log.i(TAG, "CombatDriver started: backend=$label exec=$currentExecMode")
             }
         }
+        cancelReason?.let { onCancelGesturesOnly(it) }
     }
 
-    /** 热同步执行档位（预演/接管）、多试次记忆开关；若运行中导入了新 ONNX 模型则热切换至 ORT 后端。 */
+    /** 热同步执行档位（预演/接管）、多试次记忆开关；若导入了新 ONNX 模型则热重建后端并取消在途手势。 */
     fun syncMode(state: RuntimeState) {
+        val probe = CombatModelStore.probe(context)
+        val ortPath = if (state.combatModelStatus == CombatModelStatus.V7_INT8_READY) probe.modelPath else null
+        val ortKey = ortPath?.let { modelFingerprint(it) }
+        val wantOrt = ortPath != null && ortKey != lastFailedOrtKey
+
+        var needRestartBackend = false
         var cancelReason: String? = null
-        synchronized(lock) {
+
+        rwLock.readLock().withLock {
             if (closed) return
-            val probe = CombatModelStore.probe(context)
-            val ortPath = if (state.combatModelStatus == CombatModelStatus.V7_INT8_READY) probe.modelPath else null
-            val ortKey = ortPath?.let { modelFingerprint(it) }
-            val wantOrt = ortPath != null && ortKey != lastFailedOrtKey
-            val needRestartBackend = session == null ||
+            val s = session
+            needRestartBackend = s == null ||
                 (wantOrt && (!usingOrtBackend || ortKey != activeOrtKey)) ||
                 (!wantOrt && usingOrtBackend && state.combatModelStatus != CombatModelStatus.V7_INT8_READY)
 
-            if (needRestartBackend) {
-                start(state)
-                return
+            if (!needRestartBackend && s != null) {
+                synchronized(configLock) {
+                    val prevMode = currentExecMode
+                    val nextExec = if (state.combatModelStatus == CombatModelStatus.NOT_IMPORTED) {
+                        CombatExecMode.DRY_RUN
+                    } else {
+                        state.combatExecMode
+                    }
+                    currentExecMode = nextExec
+                    val rustMode = toRustMode(nextExec)
+                    val updatedCfg = (currentConfig ?: defaultCombatConfig()).copy(
+                        mode = rustMode,
+                        multiTrialMemory = state.combatRetryMemory,
+                    )
+                    runCatching {
+                        s.updateConfig(updatedCfg)
+                        currentConfig = updatedCfg
+                    }.onFailure {
+                        s.setMode(rustMode)
+                        Log.w(TAG, "CombatDriver.updateConfig fallback to setMode: ${it.message}")
+                    }
+                    if (nextExec == CombatExecMode.DRY_RUN && prevMode == CombatExecMode.TAKEOVER) {
+                        cancelReason = "switch_to_dry_run"
+                    }
+                    RuntimeBus.updateCombatHud {
+                        it.copy(
+                            active = true,
+                            dryRun = nextExec != CombatExecMode.TAKEOVER,
+                            backendTag = backendTag,
+                            timestampMs = System.currentTimeMillis(),
+                        )
+                    }
+                    Log.i(TAG, "CombatDriver synced: exec=$nextExec retryMem=${state.combatRetryMemory}")
+                }
             }
-
-            val s = session ?: return
-            val prevMode = currentExecMode
-            val nextExec = if (state.combatModelStatus == CombatModelStatus.NOT_IMPORTED) {
-                CombatExecMode.DRY_RUN
-            } else {
-                state.combatExecMode
-            }
-            currentExecMode = nextExec
-            val rustMode = toRustMode(nextExec)
-            val updatedCfg = (currentConfig ?: defaultCombatConfig()).copy(
-                mode = rustMode,
-                multiTrialMemory = state.combatRetryMemory,
-            )
-            runCatching {
-                s.updateConfig(updatedCfg)
-                currentConfig = updatedCfg
-            }.onFailure {
-                // 若热更配置被拒绝，退回纯模式切换确保安全生效
-                s.setMode(rustMode)
-                Log.w(TAG, "CombatDriver.updateConfig fallback to setMode: ${it.message}")
-            }
-
-            if (nextExec == CombatExecMode.DRY_RUN && prevMode == CombatExecMode.TAKEOVER) {
-                cancelReason = "switch_to_dry_run"
-            }
-            RuntimeBus.updateCombatHud {
-                it.copy(
-                    active = true,
-                    dryRun = nextExec != CombatExecMode.TAKEOVER,
-                    backendTag = backendTag,
-                    timestampMs = System.currentTimeMillis(),
-                )
-            }
-            Log.i(TAG, "CombatDriver synced: exec=$nextExec retryMem=${state.combatRetryMemory}")
         }
-        cancelReason?.let { onCancelPending(it) }
+
+        if (needRestartBackend) {
+            onCancelGesturesOnly("backend_restart")
+            start(state)
+            return
+        }
+        cancelReason?.let { onCancelGesturesOnly(it) }
     }
 
-    /** 通知目标游戏前后台状态；切后台瞬间同步清空幽灵覆层避免残留。 */
+    /** 通知目标游戏前后台状态（仅取 readLock，可即时抢占在途 ORT 推理而不阻塞等待）。 */
     fun setForeground(inForeground: Boolean) {
-        synchronized(lock) {
+        rwLock.readLock().withLock {
             if (closed) return
             session?.setForeground(inForeground)
         }
@@ -234,29 +267,82 @@ class CombatDriver(
      * @param resetMemory 是否强制清空多试次递归记忆 `h_mem`。
      */
     fun resync(nowMs: Long, resetMemory: Boolean = false) {
-        synchronized(lock) {
+        rwLock.readLock().withLock {
             if (closed) return
+            if (resetMemory) {
+                wasInBattle = false
+                hasEnteredBattleOnce = false
+            }
             session?.resync(resetMemory)
         }
         RuntimeBus.log("作战引擎已重同步（t=${nowMs}ms, resetMem=$resetMemory）")
     }
 
-    /** 处理单帧紧排 RGBA 图像，投影幽灵覆层并在双重接管锁通过时派发手势序列。 */
+    /**
+     * 处理单帧紧排 RGBA 图像：
+     * - 外部高危信号直接 1 帧致命熔断；
+     * - `TAKEOVER` 模式严格门控于 `inBattle == true`（`battle_running`）：非战斗界面绝不注入触控，
+     *   离开战斗边沿立即取消在途手势，重入战斗边沿调用 `resync(resetMemory = false)` 推进多试次记忆；
+     * - `DRY_RUN` 模式保留全界面预演能力，方便在任何画面验证幽灵覆层与坐标对齐。
+     */
     fun onFrame(
         rgba: ByteArray,
         width: Int,
         height: Int,
         nowMs: Long,
         externalDanger: Boolean,
+        inBattle: Boolean = true,
+        detectedScreen: String? = null,
     ) {
+        if (externalDanger) {
+            onFatalFailSafe("检测到高危/付费页面，1 帧熔断")
+            return
+        }
+
+        val stateSnapshot = RuntimeBus.state.value
+        val isTakeoverUi = stateSnapshot.combatExecMode == CombatExecMode.TAKEOVER
+
+        // TAKEOVER 严禁在非 battle_running 界面盲点：离战即取消手势并进入安全等待态
+        if (isTakeoverUi && !inBattle) {
+            val leftBattleEdge = wasInBattle
+            wasInBattle = false
+            if (leftBattleEdge) {
+                onCancelGesturesOnly("left_battle")
+            }
+            val screenTag = detectedScreen ?: "非战斗"
+            RuntimeBus.updateCombatHud { cur ->
+                CombatHudState(
+                    active = true,
+                    dryRun = false,
+                    backendTag = backendTag,
+                    fps = cur.fps,
+                    latencyMs = 0f,
+                    trialIdx = cur.trialIdx.coerceAtLeast(1),
+                    badgeText = "等待入战 ($screenTag)",
+                    confidence = 0f,
+                    timestampMs = System.currentTimeMillis(),
+                )
+            }
+            return
+        }
+
         var decision: CombatDecision? = null
         var fatalReason: String? = null
         var snapshotBackend = "演示模式"
         var snapshotSessionExec = CombatExecMode.DRY_RUN
 
-        synchronized(lock) {
+        rwLock.readLock().withLock {
             if (closed) return
             val s = session ?: return
+            // 重新进入 battle_running 边沿：保留 h_mem 推进 trial_idx，清零旧 FPS/冷却基线
+            if (inBattle && !wasInBattle) {
+                wasInBattle = true
+                if (hasEnteredBattleOnce) {
+                    s.resync(false)
+                } else {
+                    hasEnteredBattleOnce = true
+                }
+            }
             snapshotBackend = backendTag
             snapshotSessionExec = currentExecMode
             try {
@@ -266,7 +352,7 @@ class CombatDriver(
                     height = height.toUInt(),
                     strideBytes = 0u,
                     timestampMs = nowMs.toULong(),
-                    externalDanger = externalDanger,
+                    externalDanger = false,
                 )
             } catch (e: CombatException) {
                 Log.e(TAG, "CombatSession.onFrame failed: ${e.message}")
@@ -278,46 +364,54 @@ class CombatDriver(
         }
 
         if (fatalReason != null) {
-            onCancelPending(fatalReason)
+            onFatalFailSafe(fatalReason)
             return
         }
 
         val d = decision ?: return
 
-        // P0 安全硬信号：1 帧零延迟熔断，先触发取消与锁停，绝不派发任何手势或残留幽灵框
-        if (externalDanger || d.cancelPending || d.telemetry.failSafeReason != null) {
-            val reason = d.telemetry.failSafeReason
-                ?: if (externalDanger) "检测到高危/付费页面，1 帧熔断" else "作战安全门控触发熔断"
-            onCancelPending(reason)
+        // 严格区分致命熔断（外部高危 / FailSafe 意图 / 故障原因）与模式退场一次性取消信号
+        val isFatal = d.intent is CombatIntent.FailSafe || d.telemetry.failSafeReason != null
+        if (isFatal) {
+            val reason = (d.intent as? CombatIntent.FailSafe)?.reason
+                ?: d.telemetry.failSafeReason
+                ?: "作战安全门控触发熔断"
+            onFatalFailSafe(reason)
             return
         }
 
-        val stateSnapshot = RuntimeBus.state.value
-        val hud = projectDecisionToHud(d, snapshotBackend, stateSnapshot.combatExecMode)
+        val latestState = RuntimeBus.state.value
+        val hud = projectDecisionToHud(d, snapshotBackend, latestState.combatExecMode)
         RuntimeBus.updateCombatHud { hud }
 
-        // 双重预演硬锁：只有 Rust 输出非空步骤且当前状态严格为 TAKEOVER 时才派发真实手势
-        val allowTakeover = stateSnapshot.combatExecMode == CombatExecMode.TAKEOVER &&
+        if (d.cancelPending) {
+            // 非致命一次性取消锁存（例如刚从 TAKEOVER 切回 DRY_RUN）：仅取消在途手势，不触发停机锁存
+            onCancelGesturesOnly("mode_transition")
+            return
+        }
+
+        // 双重预演硬锁 + 战斗界面门控：只有严格 TAKEOVER 且位于 battle_running 时才派发真实手势
+        val allowTakeover = inBattle &&
+            latestState.combatExecMode == CombatExecMode.TAKEOVER &&
             snapshotSessionExec == CombatExecMode.TAKEOVER
         if (d.steps.isNotEmpty()) {
             if (allowTakeover) {
                 onGestureSteps(d.steps, false)
-            } else if (stateSnapshot.combatLogDryRunGestures) {
-                // 纵深防御兜底：即使未来后端漏放步骤，此处仍强制以 dryRun=true 拦截
+            } else if (latestState.combatLogDryRunGestures) {
                 onGestureSteps(d.steps, true)
             }
         }
     }
 
     fun close() {
-        synchronized(lock) {
+        rwLock.writeLock().withLock {
             closed = true
-            closeSessionLocked()
+            closeSessionWriteLocked()
         }
         RuntimeBus.clearCombatHud()
     }
 
-    private fun closeSessionLocked() {
+    private fun closeSessionWriteLocked() {
         runCatching { session?.close() }
         session = null
         currentConfig = null
@@ -386,7 +480,6 @@ class CombatDriver(
         fun previewDemoStep(width: Int, height: Int, stepIdx: Int = 0): CombatHudState {
             val safeW = if (width > 0 && height > 0) width else 1920
             val safeH = if (width > 0 && height > 0) height else 1080
-            // 保持目标宽高比缩放到 160px 宽的轻量合成帧，单次调用耗时 <2ms
             val simW = 160
             val simH = ((simW.toFloat() * safeH / safeW).toInt()).coerceIn(64, 240)
             val synthetic = buildSyntheticBattleFrame(simW, simH, stepIdx)
@@ -418,7 +511,6 @@ class CombatDriver(
                     runCatching { demo.close() }
                 }
             }.getOrElse {
-                // Compose Preview 等无 native 库环境的静态回落
                 CombatHudState(
                     active = true,
                     dryRun = true,

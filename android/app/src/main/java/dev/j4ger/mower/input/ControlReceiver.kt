@@ -11,6 +11,8 @@ import dev.j4ger.mower.RuntimeBus
 import dev.j4ger.mower.WorkMode
 import dev.j4ger.mower.accessibility.MowerAccessibilityService
 import dev.j4ger.mower.capture.CaptureService
+import dev.j4ger.mower.core.CombatModelStore
+import java.util.Locale
 
 /**
  * 调试控制通道（宿主机 CLI ↔ App，mowerctl.sh 的机内落点）。
@@ -20,17 +22,22 @@ import dev.j4ger.mower.capture.CaptureService
  * CLI 侧 broadcast 完成后 grep 取末行。
  *
  * 用法（am broadcast --es cmd <命令>，参数用 --ei）：
- *   status                      状态快照（阶段/轮数/理智/识别屏/帧数/停机原因）
+ *   status                      状态快照（阶段/轮数/理智/识别屏/作战 HUD/帧数/停机原因）
  *   screen                      当前识别屏 + 最近一次决策
  *   events [--ei value n]       机内事件流水（调试页同源），默认 20 条
  *   farm_on / farm_off          切换刷理智模式（下次启动生效）
+ *   shadow_on / shadow_off      开关影子模式（热更新免重载 ONNX）
+ *   combat_on / combat_off      切换实时作战 AI / 常规日常模式
+ *   combat_dry_run              作战切回只读预演（立即取消在途手势）
+ *   combat_takeover             作战切入主动接管（无模型/演示时安全拒绝）
+ *   combat_ghost_on / off       开关战术幽灵覆层
+ *   combat_demo                 启用内置 Rust DemoHeuristic 演示后端
+ *   combat_reload               重新探测本地 ONNX 模型目录并热同步作战会话
  *   sanity --ei value 171       入场理智
  *   rounds --ei value 3         最大轮数
- *   batch --ei value 3          连续作战批次次数（1=逐轮；需游戏内已开代理指挥）
  *   pause / resume              INTERACTIVE 暂停 / 恢复（帧流关断/挂回）
  *   dump                        转储下一帧 PNG（路径见 events）
- *   reload                      就地重建农场：重读指纹库/模板/路由脚本（外部文件优先，
- *                               采集迭代免重装；FSM 内部计数归零，按屏续跑不迷路）
+ *   reload                      热更新日常计划（免重加载 ONNX）
  *   tap --ei x --ei y           立即注入点击（无随机延迟）
  *   swipe --ei x0 y0 x1 y1 ms   注入滑动
  *   back                        系统返回键
@@ -40,6 +47,8 @@ import dev.j4ger.mower.capture.CaptureService
 class ControlReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val cmd = intent.getStringExtra("cmd") ?: return
+        // 冷进程广播进入时先从磁盘加载持久化配置，避免用默认 RuntimeState 覆盖用户配置
+        MowerPrefs.ensureLoaded(context)
         Log.i(TAG, "ctrl: $cmd")
         val s = RuntimeBus.state.value
         when (cmd) {
@@ -94,6 +103,31 @@ class ControlReceiver : BroadcastReceiver() {
                 MowerPrefs.saveConfig(context, RuntimeBus.state.value)
                 RuntimeBus.log("CLI：关闭战术幽灵覆层")
             }
+            "combat_demo" -> {
+                CombatModelStore.enableDemoMode(context)
+                MowerPrefs.saveConfig(context, RuntimeBus.state.value)
+                CaptureService.syncCombatMode()
+                RuntimeBus.log("CLI：启用演示后端（DemoHeuristic）")
+            }
+            "combat_reload" -> {
+                val probe = CombatModelStore.probe(context)
+                RuntimeBus.update { cur ->
+                    val nextExec = if (probe.status == CombatModelStatus.NOT_IMPORTED) {
+                        CombatExecMode.DRY_RUN
+                    } else {
+                        cur.combatExecMode
+                    }
+                    cur.copy(
+                        combatModelStatus = probe.status,
+                        combatModelInfo = probe.summary,
+                        combatExecMode = nextExec,
+                        message = "已重载作战模型探测：${probe.summary}",
+                    )
+                }
+                MowerPrefs.saveConfig(context, RuntimeBus.state.value)
+                CaptureService.syncCombatMode()
+                RuntimeBus.log("CLI：重载作战模型 → ${probe.status} (${probe.summary})")
+            }
             "sanity" -> {
                 val v = intent.getIntExtra("value", 30)
                 RuntimeBus.update { it.copy(sanityInput = v.coerceIn(0, 999)) }
@@ -121,17 +155,35 @@ class ControlReceiver : BroadcastReceiver() {
                 }
                 CaptureService.reloadFarm()
             }
-            "status" -> Log.i(
-                TAG,
-                "status: capturing=${s.capturing} mode=${s.workMode} combatExec=${s.combatExecMode} " +
-                    "combatModel=${s.combatModelStatus} ghost=${s.combatGhostOverlay} " +
-                    "farm=${s.farmMode} available=${s.farmAvailable} " +
-                    "backend=${s.assetSummary.ifEmpty { "-" }} task=${s.activeTaskLabel.ifEmpty { "-" }}(${s.taskIndex + 1}/${s.taskTotal}) " +
-                    "phase=${s.farmPhase} round=${s.farmRound}/${s.maxRounds} sanity=${s.farmSanity} " +
-                    "screen=${s.lastScreen ?: "UNKNOWN"} attentions=${s.attentions.size} interactive=${s.interactive} " +
-                    "hidden=${s.targetHidden} frames=${s.framesProcessed} taps=${s.tapsDispatched} " +
-                    "gesture=${s.lastGestureStatus} stop=${s.stopReason ?: "-"} msg=${s.message}",
-            )
+            "status" -> {
+                val hudSuffix = if (s.workMode == WorkMode.COMBAT_AI) {
+                    val h = RuntimeBus.combatHud.value
+                    val confPct = (h.confidence.coerceIn(0f, 1f) * 100f).toInt()
+                    String.format(
+                        Locale.US,
+                        " hud=%s@%d%%(%.1ffps,%.0fms,T%d,dry=%s)",
+                        h.badgeText.ifBlank { "-" }.replace(' ', '_'),
+                        confPct,
+                        h.fps,
+                        h.latencyMs,
+                        h.trialIdx,
+                        h.dryRun,
+                    )
+                } else {
+                    ""
+                }
+                Log.i(
+                    TAG,
+                    "status: capturing=${s.capturing} mode=${s.workMode} combatExec=${s.combatExecMode} " +
+                        "combatModel=${s.combatModelStatus} ghost=${s.combatGhostOverlay} " +
+                        "farm=${s.farmMode} available=${s.farmAvailable} " +
+                        "backend=${s.assetSummary.ifEmpty { "-" }} task=${s.activeTaskLabel.ifEmpty { "-" }}(${s.taskIndex + 1}/${s.taskTotal}) " +
+                        "phase=${s.farmPhase} round=${s.farmRound}/${s.maxRounds} sanity=${s.farmSanity} " +
+                        "screen=${s.lastScreen ?: "UNKNOWN"} attentions=${s.attentions.size} interactive=${s.interactive} " +
+                        "hidden=${s.targetHidden} frames=${s.framesProcessed} taps=${s.tapsDispatched} " +
+                        "gesture=${s.lastGestureStatus}$hudSuffix stop=${s.stopReason ?: "-"} msg=${s.message}",
+                )
+            }
             "screen" -> Log.i(
                 TAG,
                 "screen: id=${s.lastScreen ?: "UNKNOWN"} phase=${s.farmPhase} " +

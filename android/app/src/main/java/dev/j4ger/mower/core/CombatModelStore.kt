@@ -71,7 +71,8 @@ object CombatModelStore {
     fun importOnnxFromUri(context: Context, uri: Uri): Result<ProbeResult> = runCatching {
         val app = context.applicationContext
         val dstDir = File(app.filesDir, SUB_DIR).apply { mkdirs() }
-        val tmpFile = File(dstDir, "$MODEL_FILE.tmp")
+        // 每次导入使用独立随机临时文件，防止并发导入互相覆盖写坏目标模型
+        val tmpFile = File.createTempFile("combat_", ".tmp", dstDir)
         val dstFile = File(dstDir, MODEL_FILE)
         var totalBytes = 0L
         try {

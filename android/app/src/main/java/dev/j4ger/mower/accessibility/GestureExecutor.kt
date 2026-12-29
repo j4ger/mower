@@ -37,6 +37,8 @@ class GestureExecutor(
         val y: Float,
     )
 
+    /** 串行化 `execute()` 提交与 `cancelAll()` 的令牌/入队原子切换，绝不在 `dispatchGesture()` 期间持有。 */
+    private val stateLock = Any()
     private val activeToken = AtomicLong(0L)
     private val busy = AtomicBoolean(false)
 
@@ -62,10 +64,12 @@ class GestureExecutor(
      * 保证 API 26+ 未抬起的连续笔画必定补发 1ms 终结抬起。
      */
     fun cancelAll(reason: String = "cancelled") {
-        activeToken.incrementAndGet()
-        injectHandler.removeCallbacksAndMessages(ACTION_MSG_TOKEN)
-        busy.set(false)
-        syntheticTouchUntilMonoMs = 0L
+        synchronized(stateLock) {
+            activeToken.incrementAndGet()
+            injectHandler.removeCallbacksAndMessages(ACTION_MSG_TOKEN)
+            busy.set(false)
+            syntheticTouchUntilMonoMs = 0L
+        }
         // 严格回到 injectHandler 单线程检查并释放 openStroke，避免跨线程读写竞态且绝不被 removeCallbacks 抹掉
         injectHandler.post {
             releaseDanglingStrokeOnInjectThread(reason)
@@ -117,17 +121,18 @@ class GestureExecutor(
             return true
         }
 
-        if (!busy.compareAndSet(false, true)) {
-            return false
+        val token: Long
+        synchronized(stateLock) {
+            if (!busy.compareAndSet(false, true)) {
+                return false
+            }
+            token = activeToken.incrementAndGet()
+            postAction(0L) {
+                runStep(token, validated, 0)
+            }
         }
-
-        val token = activeToken.incrementAndGet()
         val startStatus = "执行中(${validated.size}步): ${formatSummary(validated)}"
         RuntimeBus.update { it.copy(lastGestureStatus = startStatus) }
-
-        postAction(0L) {
-            runStep(token, validated, 0)
-        }
         return true
     }
 

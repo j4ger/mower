@@ -2,6 +2,7 @@ package dev.j4ger.mower.ui
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -21,6 +22,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -136,24 +139,39 @@ fun GroupStepperRow(
             style = MaterialTheme.typography.titleMedium,
             modifier = Modifier.weight(1f),
         )
-        FilledTonalIconButton(
-            onClick = { onChange(value - 1) },
-            enabled = enabled && value > range.first,
-            shape = CircleShape,
-            modifier = Modifier.size(34.dp),
-        ) { Text("−", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+        // 外层 48dp 热区包裹 44dp 视觉按钮，满足无障碍最小触控目标并提供 TalkBack 语义
+        Box(
+            modifier = Modifier.size(48.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            FilledTonalIconButton(
+                onClick = { onChange(value - 1) },
+                enabled = enabled && value > range.first,
+                shape = CircleShape,
+                modifier = Modifier
+                    .size(44.dp)
+                    .semantics { contentDescription = "减少$title" },
+            ) { Text("−", fontSize = 18.sp, fontWeight = FontWeight.Bold) }
+        }
         Text(
             value.toString(),
             fontSize = 16.sp,
             fontWeight = FontWeight.Bold,
             modifier = Modifier.padding(horizontal = Gap.xs),
         )
-        FilledTonalIconButton(
-            onClick = { onChange(value + 1) },
-            enabled = enabled && value < range.last,
-            shape = CircleShape,
-            modifier = Modifier.size(34.dp),
-        ) { Text("+", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+        Box(
+            modifier = Modifier.size(48.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            FilledTonalIconButton(
+                onClick = { onChange(value + 1) },
+                enabled = enabled && value < range.last,
+                shape = CircleShape,
+                modifier = Modifier
+                    .size(44.dp)
+                    .semantics { contentDescription = "增加$title" },
+            ) { Text("+", fontSize = 18.sp, fontWeight = FontWeight.Bold) }
+        }
     }
 }
 

@@ -32,6 +32,7 @@ import dev.j4ger.mower.RuntimeBus
 import dev.j4ger.mower.WorkMode
 import dev.j4ger.mower.accessibility.MowerAccessibilityService
 import dev.j4ger.mower.core.CombatDriver
+import dev.j4ger.mower.core.OrtRuntimeLoader
 import uniffi.mower_core.Action
 import uniffi.mower_core.GestureStep
 import java.util.concurrent.CountDownLatch
@@ -88,6 +89,9 @@ class CaptureService : Service() {
     private var lastNotifKey = ""
     private var autoResumeRunnable: Runnable? = null
     private var pendingGamePollRunnable: Runnable? = null
+    private var pollFrameArmed = false
+    private var suspendedWatchdogArmed = false
+    private var lastFgFallbackProbeMonoMs = 0L
     private var nextPollMonoMs = 0L
     /** 手动转储请求（调试页 / CLI dump）：下一帧无条件落盘。 */
     @Volatile
@@ -101,12 +105,17 @@ class CaptureService : Service() {
     @Volatile
     private var frameIntervalMs = FRAME_INTERVAL_LOW_MS
 
-    /** 系统亮灭屏与解锁即时广播：锁屏界面下绝不提前恢复帧流，必须等待 ACTION_USER_PRESENT。 */
+    /** 系统亮灭屏与解锁即时广播：熄屏立即抢占取消并通知 Rust 离前台，锁屏界面下等待 ACTION_USER_PRESENT。 */
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (destroyed) return
             when (intent.action) {
-                Intent.ACTION_SCREEN_OFF -> captureHandler.post { handleScreenState(false) }
+                Intent.ACTION_SCREEN_OFF -> {
+                    // 不排队等待 captureHandler 当前帧结束，立即抢占 Rust 前后台锁并取消在途手势
+                    combatDriver?.setForeground(false)
+                    MowerAccessibilityService.instance?.cancelPendingGestures("screen_off_preempt")
+                    captureHandler.post { handleScreenState(false) }
+                }
                 Intent.ACTION_SCREEN_ON -> captureHandler.post {
                     // 仅当已真正解锁时才允许恢复；仍在锁屏 Keyguard 时保持挂起等待 ACTION_USER_PRESENT
                     handleScreenState(isScreenUnlockedAndInteractive())
@@ -126,41 +135,101 @@ class CaptureService : Service() {
     private fun isScreenUnlockedAndInteractive(): Boolean =
         powerManager.isInteractive && !keyguardManager.isKeyguardLocked
 
-    private val pollFrame = object : Runnable {
+    /**
+     * 挂起态低频看门狗（2500ms）：仅在 `screenOff || targetBackgrounded || a11yWasDown` 时运行，
+     * 彻底消除锁屏或切后台时 4 FPS 空转与频繁 Binder IPC 带来的电量损耗。
+     */
+    private val suspendedWatchdog = object : Runnable {
         override fun run() {
-            if (destroyed) return
-            val reader = imageReader
-            if (reader == null || projection == null || interactivePaused || combatFailSafeLatched) return
-            val loopStartMono = SystemClock.elapsedRealtime()
-
-            // 兜底复核可见性与锁屏状态（主路径已由 screenReceiver 与 onForegroundPackageChanged 事件驱动）
+            suspendedWatchdogArmed = false
+            if (destroyed || projection == null || interactivePaused || combatFailSafeLatched) return
             handleScreenState(isScreenUnlockedAndInteractive())
             if (!screenOff) {
                 val fgPkg = MowerAccessibilityService.instance?.probeForegroundPackage()
                     ?: MowerAccessibilityService.currentPackage
                 handleForegroundPackage(fgPkg)
             }
+            ensurePollingSchedule()
+        }
+    }
 
-            if (!screenOff && !targetBackgrounded && !interactivePaused && !a11yWasDown && !combatFailSafeLatched) {
-                try {
-                    val image = reader.acquireLatestImage()
-                    if (image != null) {
-                        try {
-                            processImage(image)
-                        } finally {
-                            // 铁律：每帧无条件 close，防止 BufferQueue 卡死
-                            image.close()
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "frame processing failed: ${e.message}")
-                }
+    /** 统一调度活跃 4 FPS 轮询与挂起态 2.5s 看门狗（绝不同时运行，挂起时彻底停掉 4 FPS）。 */
+    private fun ensurePollingSchedule() {
+        if (destroyed || projection == null || interactivePaused || combatFailSafeLatched) {
+            captureHandler.removeCallbacks(pollFrame)
+            pollFrameArmed = false
+            captureHandler.removeCallbacks(suspendedWatchdog)
+            suspendedWatchdogArmed = false
+            return
+        }
+        val suspended = screenOff || targetBackgrounded || a11yWasDown
+        if (suspended) {
+            if (pollFrameArmed) {
+                captureHandler.removeCallbacks(pollFrame)
+                pollFrameArmed = false
+                nextPollMonoMs = 0L
+            }
+            if (!suspendedWatchdogArmed) {
+                suspendedWatchdogArmed = true
+                captureHandler.postDelayed(suspendedWatchdog, SUSPENDED_WATCHDOG_MS)
+            }
+        } else {
+            if (suspendedWatchdogArmed) {
+                captureHandler.removeCallbacks(suspendedWatchdog)
+                suspendedWatchdogArmed = false
+            }
+            if (!pollFrameArmed) {
+                nextPollMonoMs = 0L
+                pollFrameArmed = true
+                captureHandler.post(pollFrame)
+            }
+        }
+    }
+
+    private val pollFrame = object : Runnable {
+        override fun run() {
+            pollFrameArmed = false
+            if (destroyed) return
+            val reader = imageReader
+            if (reader == null || projection == null || interactivePaused || combatFailSafeLatched) return
+            val loopStartMono = SystemClock.elapsedRealtime()
+
+            // 锁屏/熄屏为本地轻量查询，每帧复核；前台包名由事件驱动 + 每 2s 低频兜底，避免 4Hz Binder IPC
+            handleScreenState(isScreenUnlockedAndInteractive())
+            if (!screenOff && loopStartMono - lastFgFallbackProbeMonoMs >= FG_FALLBACK_PROBE_MS) {
+                lastFgFallbackProbeMonoMs = loopStartMono
+                val fgPkg = MowerAccessibilityService.instance?.probeForegroundPackage()
+                    ?: MowerAccessibilityService.currentPackage
+                handleForegroundPackage(fgPkg)
             }
 
-            // 本帧可能已触发熔断锁停或暂停，不再继续调度下一次轮询
-            if (destroyed || interactivePaused || combatFailSafeLatched) return
+            if (screenOff || targetBackgrounded || a11yWasDown || interactivePaused || combatFailSafeLatched) {
+                ensurePollingSchedule()
+                return
+            }
 
-            // 单调时钟漂移补偿：扣除本帧推理耗时，确保作战 AI 模式稳定运行在真实 4.0 FPS
+            try {
+                val image = reader.acquireLatestImage()
+                if (image != null) {
+                    try {
+                        processImage(image)
+                    } finally {
+                        // 铁律：每帧无条件 close，防止 BufferQueue 卡死
+                        image.close()
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "frame processing failed: ${e.message}")
+            }
+
+            // 本帧可能已触发熔断锁停、挂起或暂停
+            if (destroyed || interactivePaused || combatFailSafeLatched || screenOff || targetBackgrounded || a11yWasDown) {
+                ensurePollingSchedule()
+                return
+            }
+
+            // 单调时钟漂移补偿：扣除本帧推理耗时，确保作战 AI 模式稳定运行在真实 4.0 FPS；
+            // 超时退避硬下限 50ms，避免低端机推理超载时 CPU 满载 96%
             val targetInterval = if (RuntimeBus.state.value.workMode == WorkMode.COMBAT_AI) {
                 FRAME_INTERVAL_LOW_MS
             } else {
@@ -169,12 +238,12 @@ class CaptureService : Service() {
             val nowAfter = SystemClock.elapsedRealtime()
             if (nextPollMonoMs <= 0L) nextPollMonoMs = loopStartMono
             var nextDeadline = nextPollMonoMs + targetInterval
-            // 若单帧严重超时导致 deadline 落后于当前时间，直接平滑对齐避免连发突发追赶
             if (nextDeadline < nowAfter) {
-                nextDeadline = nowAfter + MIN_POLL_GAP_MS
+                nextDeadline = nowAfter + MIN_OVERRUN_BACKOFF_MS
             }
             nextPollMonoMs = nextDeadline
-            val delayMs = (nextDeadline - nowAfter).coerceAtLeast(MIN_POLL_GAP_MS)
+            val delayMs = (nextDeadline - nowAfter).coerceAtLeast(MIN_OVERRUN_BACKOFF_MS)
+            pollFrameArmed = true
             captureHandler.postDelayed(this, delayMs)
         }
     }
@@ -201,6 +270,7 @@ class CaptureService : Service() {
                     pipeline?.pause()
                     combatDriver?.setForeground(false)
                     RuntimeBus.clearCombatHud()
+                    ensurePollingSchedule()
                 }
             } else if (connected && a11yWasDown) {
                 a11yWasDown = false
@@ -216,6 +286,7 @@ class CaptureService : Service() {
                     resyncAllEngines(resetCombatMemory = false)
                     pipeline?.resume()
                     combatDriver?.setForeground(!screenOff && !targetBackgrounded && !interactivePaused)
+                    ensurePollingSchedule()
                 }
                 MowerAccessibilityService.instance?.setBorder(RuntimeBus.state.value.border)
             }
@@ -250,11 +321,31 @@ class CaptureService : Service() {
         ContextCompat.registerReceiver(this, screenReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         screenReceiverRegistered = true
         MowerAccessibilityService.onForegroundPackageChanged = { pkg ->
-            if (!destroyed) captureHandler.post { handleForegroundPackage(pkg) }
+            if (!destroyed) {
+                // 检测到切往非游戏前台（如通知栏/微信/桌面）时，不等待当前帧推理结束立即抢占取消
+                if (!isAllowedForegroundPackage(pkg)) {
+                    combatDriver?.setForeground(false)
+                    MowerAccessibilityService.instance?.cancelPendingGestures("bg_preempt")
+                }
+                captureHandler.post { handleForegroundPackage(pkg) }
+            }
         }
         createNotificationChannel()
         activeService = this
         captureHandler.postDelayed(a11yWatchdog, 3_000)
+    }
+
+    /** 内存紧张时主动清空零 GC 帧缓冲池，降低 LMK 强杀风险。 */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (!destroyed && level >= TRIM_MEMORY_RUNNING_LOW) {
+            captureHandler.post {
+                if (!destroyed) {
+                    framePool.clear()
+                    Log.i(TAG, "onTrimMemory(level=$level) → cleared FrameBufferPool")
+                }
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -480,6 +571,11 @@ class CaptureService : Service() {
     /** 释放既有投影流与帧缓冲资源（用于重入建流防泄漏与 onDestroy 清理，严格运行在 captureThread）。 */
     private fun teardownCaptureStreamLocked() {
         captureHandler.removeCallbacks(pollFrame)
+        pollFrameArmed = false
+        captureHandler.removeCallbacks(suspendedWatchdog)
+        suspendedWatchdogArmed = false
+        pendingGamePollRunnable?.let { captureHandler.removeCallbacks(it) }
+        pendingGamePollRunnable = null
         cancelAutoResume()
         runCatching { virtualDisplay?.setSurface(null) }
         surfaceAttached = false
@@ -548,7 +644,7 @@ class CaptureService : Service() {
         }
     }
 
-    /** 统一处理亮/灭屏与锁屏状态切换（事件驱动 + 轮询幂等兜底）。 */
+    /** 统一处理亮/灭屏与锁屏状态切换（事件驱动 + 挂起态看门狗幂等兜底）。 */
     private fun handleScreenState(unlockedInteractiveNow: Boolean) {
         if (destroyed) return
         if (!unlockedInteractiveNow && !screenOff) {
@@ -560,6 +656,7 @@ class CaptureService : Service() {
             RuntimeBus.update { it.copy(targetHidden = true, message = "锁屏或熄灭——挂起中") }
             RuntimeBus.log("看门狗：熄屏/锁屏 → 挂起（TARGET_HIDDEN）")
             Log.i(TAG, "watchdog: screen off/locked → suspend")
+            ensurePollingSchedule()
         } else if (unlockedInteractiveNow && screenOff) {
             screenOff = false
             syncSurfaceAttachment()
@@ -570,10 +667,11 @@ class CaptureService : Service() {
             RuntimeBus.update { it.copy(targetHidden = targetBackgrounded, message = "已解锁恢复（重同步）") }
             RuntimeBus.log("看门狗：亮屏解锁 → 重同步恢复")
             Log.i(TAG, "watchdog: screen unlocked → resync")
+            ensurePollingSchedule()
         }
     }
 
-    /** 统一处理前台应用包名变更（由无障碍窗口事件 <10ms 驱动，轮询幂等兜底）。 */
+    /** 统一处理前台应用包名变更（由无障碍窗口事件 <10ms 驱动，低频看门狗幂等兜底）。 */
     private fun handleForegroundPackage(fgPkg: String?) {
         if (destroyed || screenOff) return
         val gameInFg = isAllowedForegroundPackage(fgPkg)
@@ -586,6 +684,7 @@ class CaptureService : Service() {
             RuntimeBus.update { it.copy(targetHidden = true, message = "游戏已切后台——挂起中") }
             RuntimeBus.log("看门狗：前台切至 $fgPkg → 挂起（TARGET_HIDDEN）")
             Log.i(TAG, "watchdog: foreground switched to $fgPkg → suspend")
+            ensurePollingSchedule()
         } else if (gameInFg && targetBackgrounded) {
             targetBackgrounded = false
             syncSurfaceAttachment()
@@ -596,6 +695,7 @@ class CaptureService : Service() {
             RuntimeBus.update { it.copy(targetHidden = false, message = "游戏回到前台（重同步）") }
             RuntimeBus.log("看门狗：游戏回到前台 → 重同步恢复")
             Log.i(TAG, "watchdog: game returned to foreground → resync")
+            ensurePollingSchedule()
         }
     }
 
@@ -614,13 +714,19 @@ class CaptureService : Service() {
     private fun adaptToDisplay() {
         if (destroyed || virtualDisplay == null || imageReader == null) return
         val (w, h, rot) = currentDisplaySize()
+        val nextFw = w / 2
+        val nextFh = h / 2
+        if (nextFw < 2 || nextFh < 2) {
+            Log.w(TAG, "adaptToDisplay ignored invalid dimensions ${w}×${h}")
+            return
+        }
         if (w == displayWidth && h == displayHeight && rot == displayRotation) return
         MowerAccessibilityService.instance?.cancelPendingGestures("display_resize")
         displayWidth = w
         displayHeight = h
         displayRotation = rot
-        frameWidth = w / 2
-        frameHeight = h / 2
+        frameWidth = nextFw
+        frameHeight = nextFh
         Log.i(TAG, "display changed rot=$rot → resize ${frameWidth}×${frameHeight}")
         runCatching {
             // 先摘除旧 Surface 再 close ImageReader，防止 SurfaceFlinger 写入已释放的 BufferQueue
@@ -727,6 +833,11 @@ class CaptureService : Service() {
 
         MowerPrefs.ensureLoaded(this)
         initEnginesForCurrentMode()
+        // 引擎加载耗时期间若服务已被销毁，立即终止建流避免向已销毁服务注册轮询
+        if (destroyed) {
+            teardownCaptureStreamLocked()
+            return
+        }
 
         // 增强：帧率建议（plan §3.5，API 31+，仅 hint）
         if (android.os.Build.VERSION.SDK_INT >= 31) {
@@ -744,6 +855,7 @@ class CaptureService : Service() {
         attentionNotified = false
         historyRecorded = false
         nextPollMonoMs = 0L
+        lastFgFallbackProbeMonoMs = SystemClock.elapsedRealtime()
         RuntimeBus.update {
             it.copy(
                 frameSize = "$frameWidth×$frameHeight",
@@ -775,7 +887,7 @@ class CaptureService : Service() {
         // 抛异常冒泡到此处的兜底 catch，把整个捕获流程 stopSelf 掉了）。
         runCatching { MowerAccessibilityService.instance?.setBorder(BorderMode.MOWING) }
             .onFailure { Log.w(TAG, "border update failed: ${it.message}") }
-        captureHandler.postDelayed(pollFrame, FRAME_INTERVAL_LOW_MS)
+        ensurePollingSchedule()
         RuntimeBus.log("帧流建立：$frameWidth×$frameHeight（屏幕 $displayWidth×$displayHeight rot=$rot）")
         Log.i(TAG, "capture started: $frameWidth×$frameHeight (display $displayWidth×$displayHeight)")
     }
@@ -795,7 +907,8 @@ class CaptureService : Service() {
                 combatDriver = CombatDriver(
                     context = this,
                     onGestureSteps = ::dispatchCombatSteps,
-                    onCancelPending = ::handleCombatCancelPending,
+                    onFatalFailSafe = ::handleCombatFatalFailSafe,
+                    onCancelGesturesOnly = ::handleCombatCancelGesturesOnly,
                 )
             }
             combatDriver?.start(state)
@@ -853,10 +966,9 @@ class CaptureService : Service() {
     /** 构造仅运行 MowerUIEncoder 高危检测的轻量影子守卫（不启动 OCR 线程，不执行任何日常动作）。 */
     private fun buildDangerWatchPipeline(): dev.j4ger.mower.core.PipelineDriver? {
         val modelDir = ensureUiModelDir() ?: return null
-        runCatching { System.loadLibrary("onnxruntime") }
-            .onFailure { Log.w(TAG, "System.loadLibrary(onnxruntime) failed: ${it.message}") }
+        val ortLibPath = OrtRuntimeLoader.resolveLibPath(this)
         val driver = dev.j4ger.mower.core.PipelineDriver(
-            ortLibPath = "libonnxruntime.so",
+            ortLibPath = ortLibPath,
             uiModelDir = modelDir.absolutePath,
             ocrModelDir = null,
             planJson = dev.j4ger.mower.core.PipelineDriver.buildDangerWatchPlanJson(),
@@ -877,13 +989,11 @@ class CaptureService : Service() {
      */
     private fun buildPipeline(): dev.j4ger.mower.core.PipelineDriver? {
         val modelDir = ensureUiModelDir() ?: return null
-        // Android 15 / AGP 默认 extractNativeLibs=false，先 System.loadLibrary 挂入 linker 命名空间
-        runCatching { System.loadLibrary("onnxruntime") }
-            .onFailure { Log.w(TAG, "System.loadLibrary(onnxruntime) failed: ${it.message}") }
+        val ortLibPath = OrtRuntimeLoader.resolveLibPath(this)
         val ocrDir = ensureOcrModelDir()
         val planJson = dev.j4ger.mower.core.PipelineDriver.buildPlanJson(RuntimeBus.state.value)
         val driver = dev.j4ger.mower.core.PipelineDriver(
-            ortLibPath = "libonnxruntime.so",
+            ortLibPath = ortLibPath,
             uiModelDir = modelDir.absolutePath,
             ocrModelDir = ocrDir?.absolutePath,
             planJson = planJson,
@@ -1054,7 +1164,7 @@ class CaptureService : Service() {
                 dumpFrame(rgba, fw, fh, framesProcessed + 1)
             }
 
-            // 1. 实时作战 AI 路径（4.0 FPS）：复用 MowerUIEncoder 高危守卫 + CombatDriver 决策
+            // 1. 实时作战 AI 路径（4.0 FPS）：复用 MowerUIEncoder 高危守卫 + 战斗态严格门控
             if (RuntimeBus.state.value.workMode == WorkMode.COMBAT_AI) {
                 framesProcessed++
                 val (externalDanger, detectedScreen) = dangerWatchPipeline?.probeDangerShadow(rgba, fw, fh)
@@ -1065,7 +1175,16 @@ class CaptureService : Service() {
                 } else if (framesProcessed % 20L == 0L) {
                     RuntimeBus.update { it.copy(framesProcessed = framesProcessed) }
                 }
-                combatDriver?.onFrame(rgba, fw, fh, captured.monoMs, externalDanger)
+                val inBattle = detectedScreen == "battle_running"
+                combatDriver?.onFrame(
+                    rgba = rgba,
+                    width = fw,
+                    height = fh,
+                    nowMs = captured.monoMs,
+                    externalDanger = externalDanger,
+                    inBattle = inBattle,
+                    detectedScreen = detectedScreen,
+                )
                 return
             }
 
@@ -1319,22 +1438,21 @@ class CaptureService : Service() {
         )
     }
 
+    /** 非致命手势取消（模式切换、离战边沿、后端热重建）：只取消在途手势，绝不锁存 FAIL_SAFE。 */
+    private fun handleCombatCancelGesturesOnly(reason: String) {
+        MowerAccessibilityService.instance?.cancelPendingGestures(reason)
+        Log.i(TAG, "Combat gestures cancelled (non-fatal): $reason")
+    }
+
     /**
-     * 作战引擎触发 1 帧安全熔断：
-     * - 普通切回预演（`switch_to_dry_run`）仅取消在途手势，不触发停机锁存；
-     * - 任何高危/付费页或推理异常熔断立即取消手势、降级 DRY_RUN、切 FAIL_SAFE、清空 HUD、
-     *   摘除 Surface 并停止轮询（永不自动恢复，必须由用户人工重启/确认）。
+     * 作战引擎 1 帧致命熔断：立即取消手势、降级 DRY_RUN、切 FAIL_SAFE、清空 HUD、
+     * 摘除 Surface 并停止轮询（永不自动恢复，必须由用户人工重启/确认）。
      */
-    private fun handleCombatCancelPending(reason: String) {
-        if (reason == "switch_to_dry_run") {
-            MowerAccessibilityService.instance?.cancelPendingGestures("switch_to_dry_run")
-            Log.i(TAG, "Combat downgraded to DRY_RUN → pending gestures cancelled")
-            return
-        }
+    private fun handleCombatFatalFailSafe(reason: String) {
         MowerAccessibilityService.instance?.cancelPendingGestures("combat_fail_safe")
         combatFailSafeLatched = true
         cancelAutoResume()
-        captureHandler.removeCallbacks(pollFrame)
+        ensurePollingSchedule()
         syncSurfaceAttachment()
         RuntimeBus.clearCombatHud()
         Log.e(TAG, "Combat FAIL_SAFE latched: $reason")
@@ -1367,6 +1485,7 @@ class CaptureService : Service() {
         pipeline?.pause()
         combatDriver?.setForeground(false)
         RuntimeBus.clearCombatHud()
+        ensurePollingSchedule()
     }
 
     /** 手动转储下一帧（调试页 / CLI dump 命令）。 */
@@ -1421,7 +1540,7 @@ class CaptureService : Service() {
     ) {
         if (destroyed || !RuntimeBus.state.value.capturing || interactivePaused) return
         interactivePaused = true
-        captureHandler.removeCallbacks(pollFrame)
+        ensurePollingSchedule()
         // 帧流关断：摘掉 VirtualDisplay 的 surface（绝不 release 重建）
         syncSurfaceAttachment()
         MowerAccessibilityService.instance?.cancelPendingGestures("enter_interactive")
@@ -1463,7 +1582,7 @@ class CaptureService : Service() {
         RuntimeBus.update { it.copy(interactive = false, message = "已恢复（重同步）") }
         RuntimeBus.log("恢复运行：surface 挂回 + 状态重同步")
         Log.i(TAG, "resume: surface reattached, core resynced")
-        captureHandler.postDelayed(pollFrame, FRAME_INTERVAL_LOW_MS)
+        ensurePollingSchedule()
     }
 
     /** 运行期同步作战模式 / 预演接管档位 / 记忆配置（严格在捕获线程串行化）。 */
@@ -1531,7 +1650,12 @@ class CaptureService : Service() {
         private const val FAIL_RING_FRAMES = 4
         private const val FRAME_INTERVAL_LOW_MS = 250L   // 4.0 FPS：导航/作战 AI
         private const val FRAME_INTERVAL_IDLE_MS = 1000L // ~1fps：战斗等待/收工
-        private const val MIN_POLL_GAP_MS = 10L
+        /** 推理耗时超帧间隔时的退避下限（防止低端机 CPU 满载 96%）。 */
+        private const val MIN_OVERRUN_BACKOFF_MS = 50L
+        /** 挂起态低频看门狗周期（彻底停掉 4 FPS 空转）。 */
+        private const val SUSPENDED_WATCHDOG_MS = 2_500L
+        /** 活跃态前台包名兜底探测周期（主路径由无障碍事件驱动）。 */
+        private const val FG_FALLBACK_PROBE_MS = 2_000L
         private const val ORIENTATION_SETTLE_MS = 1500L  // 等待游戏完成横屏切换
         private const val AUTO_RESUME_MS = 10 * 60 * 1000L
         const val EXTRA_RESULT_CODE = "result_code"

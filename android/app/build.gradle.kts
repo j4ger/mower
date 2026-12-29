@@ -49,8 +49,8 @@ android {
 }
 
 dependencies {
-    // UniFFI 生成的 Kotlin 绑定依赖 JNA
-    implementation("net.java.dev.jna:jna:5.14.0@aar")
+    // UniFFI 生成的 Kotlin 绑定依赖 JNA（5.15.0+ 提供 Android 15 16 KB 页对齐 libjnidispatch.so）
+    implementation("net.java.dev.jna:jna:5.15.0@aar")
     // ADR-0005 / ADR-0001：官方 16 KB 对齐 ONNX Runtime（供 Rust ort load-dynamic 动态加载）
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
 

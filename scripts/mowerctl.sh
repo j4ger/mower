@@ -10,6 +10,12 @@
 #   mowerctl.sh screen                 当前识别屏 + 最近转储路径
 #   mowerctl.sh events [n]             机内事件流水（调试页同源，默认 20 条）
 #   mowerctl.sh shadow_on | shadow_off 开关影子模式（热更新免重加载 ONNX，只识别不点屏）
+#   mowerctl.sh combat_on | combat_off 切换实时作战 AI / 常规日常模式
+#   mowerctl.sh combat_dry_run         作战切回只读预演（零触控硬锁）
+#   mowerctl.sh combat_takeover        作战切入主动接管（仅战斗态生效，无模型安全拒绝）
+#   mowerctl.sh combat_ghost_on | off  开关全屏战术幽灵覆层
+#   mowerctl.sh combat_demo            启用内置 Rust DemoHeuristic 演示后端
+#   mowerctl.sh combat_reload          重探测本地 ONNX 模型目录并热同步作战引擎
 #   mowerctl.sh plan [--stage 1-7]     热更新日常计划（支持 --stage / --no-recruit / --no-checkin / --no-farm）
 #   mowerctl.sh farm_on | farm_off     开关日常引擎（下次启动生效）
 #   mowerctl.sh sanity 135             入场理智初值（进关卡详情后由 PP-OCRv4 自动校准）
@@ -88,6 +94,14 @@ case "$cmd" in
     cat "$local_dir/$base.txt" 2>/dev/null ;;
   shadow_on)   bc --es cmd shadow_on && echo "影子模式 ON（只识别不点屏，免重载热更）" ;;
   shadow_off)  bc --es cmd shadow_off && echo "影子模式 OFF（恢复自动执行，免重载热更）" ;;
+  combat_on)        bc --es cmd combat_on && echo "工作模式 → COMBAT_AI（实时作战 AI）" ;;
+  combat_off)       bc --es cmd combat_off && echo "工作模式 → DAILY（常规日常）" ;;
+  combat_dry_run)   bc --es cmd combat_dry_run && echo "作战执行档位 → DRY_RUN（只读预演，已取消在途手势）" ;;
+  combat_takeover)  bc --es cmd combat_takeover && echo "已请求切入 TAKEOVER（见 status/events 确认是否通过模型门控）" ;;
+  combat_ghost_on)  bc --es cmd combat_ghost_on && echo "战术幽灵覆层 ON" ;;
+  combat_ghost_off) bc --es cmd combat_ghost_off && echo "战术幽灵覆层 OFF" ;;
+  combat_demo)      bc --es cmd combat_demo && echo "作战策略已切至内置演示后端（DemoHeuristic）" ;;
+  combat_reload)    bc --es cmd combat_reload && echo "已重探测本地作战模型并热同步" ;;
   plan)
     args=(--es cmd plan)
     while [ $# -gt 0 ]; do
@@ -149,8 +163,8 @@ case "$cmd" in
     echo "[1/4] 拉起面板"
     "${A[@]}" shell am start -n "$PKG/.MainActivity" >/dev/null
     sleep 3
-    echo "[2/4] 点开始（日常模式=开始除草）"
-    tap_node text "开始除草" || tap_node text "开始捕获"
+    echo "[2/4] 点开始（日常/作战预演/作战接管主按钮）"
+    tap_node text "开始除草" || tap_node text "开始预演（不点屏）" || tap_node text "接管作战" || tap_node text "开始捕获"
     sleep 3
     echo "[3/4] 授权弹窗：选「共享一个应用」→ 下一步"
     "${A[@]}" shell input tap 784 1844

@@ -17,24 +17,24 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.lifecycle.lifecycleScope
 import dev.j4ger.mower.capture.CaptureService
 import dev.j4ger.mower.core.CombatDriver
 import dev.j4ger.mower.core.CombatModelStore
 import dev.j4ger.mower.ui.DebugScreen
 import dev.j4ger.mower.ui.MowerTheme
 import dev.j4ger.mower.ui.RunScreen
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
-
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private var clearPreviewRunnable: Runnable? = null
 
     private val requestNotificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -57,28 +57,30 @@ class MainActivity : ComponentActivity() {
             // 文件选择器返回同样触发 onResume，关闭防误停标记
             resumeGuard = false
             if (uri == null) return@registerForActivityResult
-            // 用 lifecycleScope + applicationContext 避免后台任务持有 Activity 引用导致内存泄漏
+            if (!_importingCombatModel.compareAndSet(false, true)) return@registerForActivityResult
+            // 应用级 IO 作用域 + applicationContext：旋转屏幕或销毁重建 Activity 不中断拷贝与状态回写
             val appContext = applicationContext
-            lifecycleScope.launch {
-                val result = withContext(Dispatchers.IO) {
-                    runCatching {
-                        val sizeBytes = queryDocumentSizeBytes(appContext, uri)
-                        if (sizeBytes != null && sizeBytes > MAX_ONNX_IMPORT_BYTES) {
-                            throw IllegalArgumentException("所选文件超过 256 MB 限制，请确认是否为量化 ONNX 模型")
-                        }
-                        CombatModelStore.importOnnxFromUri(appContext, uri).getOrThrow()
+            appIoScope.launch {
+                val result = runCatching {
+                    val sizeBytes = queryDocumentSizeBytes(appContext, uri)
+                    if (sizeBytes != null && sizeBytes > MAX_ONNX_IMPORT_BYTES) {
+                        throw IllegalArgumentException("所选文件超过 256 MB 限制，请确认是否为量化 ONNX 模型")
                     }
+                    CombatModelStore.importOnnxFromUri(appContext, uri).getOrThrow()
                 }
-                result.onSuccess { probe ->
-                    RuntimeBus.update { it.copy(message = "已导入作战模型：${probe.summary}") }
-                    CaptureService.syncCombatMode()
-                }.onFailure { err ->
-                    val reason = when (err) {
-                        is OutOfMemoryError -> "内存不足，导入已中止"
-                        else -> err.message ?: "导入失败"
+                withContext(Dispatchers.Main) {
+                    _importingCombatModel.value = false
+                    result.onSuccess { probe ->
+                        RuntimeBus.update { it.copy(message = "已导入作战模型：${probe.summary}") }
+                        CaptureService.syncCombatMode()
+                    }.onFailure { err ->
+                        val reason = when (err) {
+                            is OutOfMemoryError -> "内存不足，导入已中止"
+                            else -> err.message ?: "导入失败"
+                        }
+                        RuntimeBus.log("作战模型导入失败：$reason")
+                        RuntimeBus.update { it.copy(message = "模型导入失败：$reason") }
                     }
-                    RuntimeBus.log("作战模型导入失败：$reason")
-                    RuntimeBus.update { it.copy(message = "模型导入失败：$reason") }
                 }
             }
         }
@@ -89,6 +91,15 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        if (savedInstanceState != null) {
+            resumeGuard = savedInstanceState.getBoolean(KEY_RESUME_GUARD, false)
+            val savedPkg = savedInstanceState.getString(KEY_PENDING_CLIENT_PKG)
+            if (!savedPkg.isNullOrBlank() && pendingClient == null) {
+                // 进程在 MediaProjection 授权弹窗期间被系统回收后，恢复待拉起的游戏包名
+                pendingClient = GameLauncher.KNOWN_CLIENTS.firstOrNull { it.packageName == savedPkg }
+                    ?: GameLauncher.Client(savedPkg, savedPkg)
+            }
+        }
         MowerPrefs.ensureLoaded(this)
         probeCombatModelOnLaunch()
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -99,7 +110,8 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             val state by RuntimeBus.state.collectAsState()
-            var showDebug by remember { mutableStateOf(false) }
+            val importingModel by importingCombatModel.collectAsState()
+            var showDebug by rememberSaveable { mutableStateOf(false) }
             MowerTheme(
                 themeMode = state.themeMode,
                 dynamicColor = state.dynamicColor,
@@ -108,11 +120,20 @@ class MainActivity : ComponentActivity() {
                     if (showDebug) {
                         DebugScreen(onBack = { showDebug = false })
                     } else {
-                        RunScreen(onOpenDebug = { showDebug = true })
+                        RunScreen(
+                            importingCombatModel = importingModel,
+                            onOpenDebug = { showDebug = true },
+                        )
                     }
                 }
             }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(KEY_PENDING_CLIENT_PKG, pendingClient?.packageName)
+        outState.putBoolean(KEY_RESUME_GUARD, resumeGuard)
     }
 
     override fun onResume() {
@@ -130,10 +151,12 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        clearPreviewRunnable?.let { mainHandler.removeCallbacks(it) }
-        clearPreviewRunnable = null
-        if (RuntimeBus.combatHud.value.calibrationPreviewActive) {
-            RuntimeBus.clearCombatHud()
+        // 仅在真正退出 Activity 时清理校准预演覆层；横竖屏旋转等配置变更保留 3 秒预演倒计时
+        if (!isChangingConfigurations) {
+            cancelScheduledPreviewClear()
+            if (RuntimeBus.combatHud.value.calibrationPreviewActive) {
+                RuntimeBus.clearCombatHud()
+            }
         }
         super.onDestroy()
     }
@@ -188,13 +211,41 @@ class MainActivity : ComponentActivity() {
 
     /** 打开系统文档选择器导入 V7 INT8 ONNX 模型文件。 */
     fun launchImportCombatModel() {
+        if (_importingCombatModel.value) return
         resumeGuard = true
         // 部分 OEM 文件管理器不识别 .onnx 的 MIME，使用通配类型确保可选中
         requestImportCombatModel.launch(arrayOf("*/*"))
     }
 
+    /** 从演示模式切回磁盘已有的本地 V7 INT8 ONNX 模型，避免重复导入。 */
+    fun switchToLocalV7Model() {
+        val probe = CombatModelStore.probe(this)
+        if (probe.status == CombatModelStatus.V7_INT8_READY) {
+            RuntimeBus.update {
+                it.copy(
+                    combatModelStatus = probe.status,
+                    combatModelInfo = probe.summary,
+                    message = "已切回本地模型：${probe.summary}",
+                )
+            }
+            CaptureService.syncCombatMode()
+        } else {
+            RuntimeBus.update {
+                it.copy(
+                    combatModelStatus = CombatModelStatus.NOT_IMPORTED,
+                    combatModelInfo = probe.summary,
+                    combatExecMode = CombatExecMode.DRY_RUN,
+                    message = "本地模型不存在，请重新导入",
+                )
+            }
+            MowerPrefs.saveConfig(this)
+            CaptureService.syncCombatMode()
+        }
+    }
+
     /**
      * 闪现悬浮战术意图覆盖层 3 秒，供用户离线核验全屏坐标映射。
+     * 在后台 Default 线程构造预演帧，避免首次加载原生库时阻塞主线程掉帧；
      * 到期仅清理校准预演态，避免误伤正在运行的真实作战 HUD。
      */
     fun triggerCalibrationOverlayPreview(stepIdx: Int) {
@@ -202,24 +253,20 @@ class MainActivity : ComponentActivity() {
         val cur = RuntimeBus.state.value
         val w = if (cur.screenW > 0) cur.screenW else maxOf(dm.widthPixels, dm.heightPixels)
         val h = if (cur.screenH > 0) cur.screenH else minOf(dm.widthPixels, dm.heightPixels)
-        val preview = CombatDriver.previewDemoStep(w, h, stepIdx)
-        RuntimeBus.updateCombatHud {
-            preview.copy(
-                active = true,
-                dryRun = true,
-                calibrationPreviewActive = true,
-                timestampMs = System.currentTimeMillis(),
-            )
-        }
-        clearPreviewRunnable?.let { mainHandler.removeCallbacks(it) }
-        val clearTask = Runnable {
-            if (RuntimeBus.combatHud.value.calibrationPreviewActive) {
-                RuntimeBus.clearCombatHud()
+        appIoScope.launch(Dispatchers.Default) {
+            val preview = CombatDriver.previewDemoStep(w, h, stepIdx)
+            withContext(Dispatchers.Main) {
+                RuntimeBus.updateCombatHud {
+                    preview.copy(
+                        active = true,
+                        dryRun = true,
+                        calibrationPreviewActive = true,
+                        timestampMs = System.currentTimeMillis(),
+                    )
+                }
+                scheduleCalibrationPreviewClear()
             }
-            clearPreviewRunnable = null
         }
-        clearPreviewRunnable = clearTask
-        mainHandler.postDelayed(clearTask, 3000L)
     }
 
     /**
@@ -304,9 +351,37 @@ class MainActivity : ComponentActivity() {
     companion object {
         /** SAF 导入 ONNX 文件上限（256 MB），防止误选无关大文件占满存储或引发异常。 */
         private const val MAX_ONNX_IMPORT_BYTES = 256L * 1024L * 1024L
+        private const val KEY_PENDING_CLIENT_PKG = "pending_client_pkg"
+        private const val KEY_RESUME_GUARD = "resume_guard"
+
+        /** 应用级后台作用域：跨配置变更执行 SAF 文件拷贝与离线预演计算。 */
+        private val appIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        private val previewHandler = Handler(Looper.getMainLooper())
+        private var clearPreviewRunnable: Runnable? = null
+
+        private val _importingCombatModel = MutableStateFlow(false)
+        val importingCombatModel: StateFlow<Boolean> = _importingCombatModel
 
         /** 待拉起的客户端（授权回调时传给服务）。 */
         @Volatile
         var pendingClient: GameLauncher.Client? = null
+
+        private fun scheduleCalibrationPreviewClear() {
+            cancelScheduledPreviewClear()
+            val task = Runnable {
+                if (RuntimeBus.combatHud.value.calibrationPreviewActive) {
+                    RuntimeBus.clearCombatHud()
+                }
+                clearPreviewRunnable = null
+            }
+            clearPreviewRunnable = task
+            previewHandler.postDelayed(task, 3000L)
+        }
+
+        private fun cancelScheduledPreviewClear() {
+            clearPreviewRunnable?.let { previewHandler.removeCallbacks(it) }
+            clearPreviewRunnable = null
+        }
     }
 }
