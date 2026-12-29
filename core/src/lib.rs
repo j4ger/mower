@@ -8,6 +8,7 @@
 
 uniffi::setup_scaffolding!("mower_core");
 
+pub mod combat;
 pub mod engine;
 pub mod perception;
 pub mod tasks;
