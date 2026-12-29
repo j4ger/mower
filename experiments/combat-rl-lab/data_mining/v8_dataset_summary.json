@@ -1,27 +1,25 @@
 {
-  "total_verified_3star": 732,
+  "total_verified_3star": 734,
   "vs_v65_baseline": {
     "v65": 273,
-    "gain_abs": 459,
-    "gain_mult": 2.68
+    "gain_abs": 461,
+    "gain_mult": 2.69
   },
   "sources": {
     "maa_track1_core120": 652,
     "maa_prongA_new_ch9_ss": 78,
-    "video_prongB_tier2": 2
+    "video_prongB_tier2": 4
   },
-  "stages_covered": 132,
-  "unique_ops": 228,
+  "stages_covered": 134,
+  "unique_ops": 229,
   "zero_unseen_stage_leakage": true,
-  "zero_unseen_op_replays": 497,
-  "clean_3_to_8_op_setbc_drafts": 363,
+  "zero_unseen_op_replays": 499,
+  "clean_3_to_8_op_setbc_drafts": 364,
   "tiers": {
     "TIER_TACTICAL": 317,
     "TIER_AFK_STABLE": 179,
     "TIER_ELITE_MICRO": 194,
     "TIER_RETREAT_MICRO": 40,
-    "VIDEO_VERIFIED": 2
-  },
-  "skipped_leak": 35,
-  "skipped_dup": 6
+    "VIDEO_VERIFIED": 4
+  }
 }

@@ -1,0 +1,248 @@
+[
+  {
+    "upd": 0,
+    "phase": "set_bc",
+    "train51": {
+      "tier1_fixed": {
+        "win": 0.062,
+        "3s": 0.062,
+        "kr": 0.394,
+        "ret": -4.82
+      },
+      "tier2_self_draft": {
+        "win": 0.062,
+        "3s": 0.0,
+        "kr": 0.422,
+        "ret": -5.03
+      },
+      "tier25_same_sq_try2": {
+        "win": 0.062,
+        "3s": 0.0,
+        "kr": 0.436,
+        "ret": -4.91
+      },
+      "tier3_try2_redraft": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.356,
+        "ret": -5.99
+      }
+    },
+    "unseen2x0": {
+      "tier1_fixed": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.249,
+        "ret": -7.3
+      },
+      "tier2_self_draft": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.147,
+        "ret": -8.01
+      },
+      "tier25_same_sq_try2": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.19,
+        "ret": -7.7
+      },
+      "tier3_try2_redraft": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.192,
+        "ret": -7.7
+      }
+    },
+    "low_rarity": {
+      "tier1_fixed": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.329,
+        "ret": -6.85
+      },
+      "tier2_self_draft": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.263,
+        "ret": -7.09
+      },
+      "tier25_same_sq_try2": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.272,
+        "ret": -7.07
+      },
+      "tier3_try2_redraft": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.286,
+        "ret": -7.0
+      }
+    }
+  },
+  {
+    "upd": 20,
+    "phase": "rloo",
+    "train51": {
+      "tier1_fixed": {
+        "win": 0.062,
+        "3s": 0.062,
+        "kr": 0.394,
+        "ret": -4.82
+      },
+      "tier2_self_draft": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.395,
+        "ret": -6.29
+      },
+      "tier25_same_sq_try2": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.381,
+        "ret": -5.94
+      },
+      "tier3_try2_redraft": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.379,
+        "ret": -6.02
+      }
+    },
+    "unseen2x0": {
+      "tier1_fixed": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.249,
+        "ret": -7.3
+      },
+      "tier2_self_draft": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.222,
+        "ret": -7.22
+      },
+      "tier25_same_sq_try2": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.208,
+        "ret": -7.44
+      },
+      "tier3_try2_redraft": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.208,
+        "ret": -7.44
+      }
+    },
+    "low_rarity": {
+      "tier1_fixed": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.329,
+        "ret": -6.85
+      },
+      "tier2_self_draft": {
+        "win": 0.125,
+        "3s": 0.0,
+        "kr": 0.341,
+        "ret": -5.36
+      },
+      "tier25_same_sq_try2": {
+        "win": 0.062,
+        "3s": 0.0,
+        "kr": 0.273,
+        "ret": -6.61
+      },
+      "tier3_try2_redraft": {
+        "win": 0.062,
+        "3s": 0.0,
+        "kr": 0.285,
+        "ret": -6.57
+      }
+    }
+  },
+  {
+    "upd": 40,
+    "phase": "rloo",
+    "train51": {
+      "tier1_fixed": {
+        "win": 0.062,
+        "3s": 0.062,
+        "kr": 0.394,
+        "ret": -4.82
+      },
+      "tier2_self_draft": {
+        "win": 0.125,
+        "3s": 0.0,
+        "kr": 0.489,
+        "ret": -3.99
+      },
+      "tier25_same_sq_try2": {
+        "win": 0.25,
+        "3s": 0.062,
+        "kr": 0.574,
+        "ret": -1.16
+      },
+      "tier3_try2_redraft": {
+        "win": 0.25,
+        "3s": 0.125,
+        "kr": 0.533,
+        "ret": -1.25
+      }
+    },
+    "unseen2x0": {
+      "tier1_fixed": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.249,
+        "ret": -7.3
+      },
+      "tier2_self_draft": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.228,
+        "ret": -7.26
+      },
+      "tier25_same_sq_try2": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.257,
+        "ret": -7.36
+      },
+      "tier3_try2_redraft": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.257,
+        "ret": -7.36
+      }
+    },
+    "low_rarity": {
+      "tier1_fixed": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.329,
+        "ret": -6.85
+      },
+      "tier2_self_draft": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.325,
+        "ret": -6.51
+      },
+      "tier25_same_sq_try2": {
+        "win": 0.0,
+        "3s": 0.0,
+        "kr": 0.314,
+        "ret": -6.7
+      },
+      "tier3_try2_redraft": {
+        "win": 0.062,
+        "3s": 0.0,
+        "kr": 0.345,
+        "ret": -5.75
+      }
+    }
+  }
+]

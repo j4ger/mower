@@ -1,0 +1,63 @@
+V7.1 DRAFT INIT: loaded combat backbone from /content/v7/out_v70a_clean/best_policy.pt | Trainable DraftHead=7.72M
+
+=== STAGE 2A: ORDER-INVARIANT SET-BC (369 clean 3..8-op copilots, 174 unique ops x 25 epochs) ===
+  [Set-BC ep  1/25] loss=1.814 | set_top1_acc= 42.1%
+  [Set-BC ep  5/25] loss=1.556 | set_top1_acc= 55.3%
+  [Set-BC ep 10/25] loss=1.277 | set_top1_acc= 62.4%
+  [Set-BC ep 15/25] loss=1.224 | set_top1_acc= 60.8%
+  [Set-BC ep 20/25] loss=1.063 | set_top1_acc= 67.9%
+  [Set-BC ep 25/25] loss=1.078 | set_top1_acc= 66.7%
+=== STAGE 2A SET-BC COMPLETE ===
+  >>> [3-TIER Train-51 (16 blind)] T1-Fixed: win=6% 3*=6% ret=-4.82 | T2-Draft: win=6% 3*=0% ret=-5.03 | T2.5-SameSqT2: win=6% ret=-4.91 | T3-ReDraft+Ev: win=0% 3*=0% ret=-5.99
+  >>> [3-TIER 2x0-16 (16 blind)] T1-Fixed: win=0% 3*=0% ret=-7.30 | T2-Draft: win=0% 3*=0% ret=-8.01 | T2.5-SameSqT2: win=0% ret=-7.70 | T3-ReDraft+Ev: win=0% 3*=0% ret=-7.70
+  >>> [3-TIER LOW3-4* (16 blind)] T1-Fixed: win=0% 3*=0% ret=-6.85 | T2-Draft: win=0% 3*=0% ret=-7.09 | T2.5-SameSqT2: win=0% ret=-7.07 | T3-ReDraft+Ev: win=0% 3*=0% ret=-7.00
+
+=== STAGE 2B: SYNC-SLOT-REFILL PAIRED G=4 RLOO (40 upd x 36 groups, N=48 envs) ===
+[V7.1-RLOO] upd  1/40 (sim=71.9s opt=3.0s t2=7/37) | win= 41.2% 3*= 31.8% score= +4.50 | pg=+0.0709 kl=0.199 ent=2.122
+[V7.1-RLOO] upd  2/40 (sim=69.8s opt=3.1s t2=8/36) | win= 52.8% 3*= 39.6% score= +8.40 | pg=+0.0511 kl=0.144 ent=2.246
+[V7.1-RLOO] upd  3/40 (sim=72.6s opt=2.9s t2=8/36) | win= 45.8% 3*= 37.5% score= +6.84 | pg=+0.0395 kl=0.287 ent=2.325
+[V7.1-RLOO] upd  4/40 (sim=73.7s opt=3.2s t2=12/36) | win= 38.2% 3*= 27.8% score= +3.53 | pg=+0.0214 kl=0.285 ent=2.404
+[V7.1-RLOO] upd  5/40 (sim=67.8s opt=2.8s t2=17/36) | win= 57.6% 3*= 38.9% score= +8.77 | pg=-0.0202 kl=0.389 ent=2.337
+[V7.1-RLOO] upd  6/40 (sim=70.1s opt=3.1s t2=10/36) | win= 57.6% 3*= 43.8% score= +9.43 | pg=+0.0051 kl=0.275 ent=2.425
+[V7.1-RLOO] upd  7/40 (sim=66.1s opt=2.9s t2=8/36) | win= 46.5% 3*= 33.3% score= +6.09 | pg=+0.0491 kl=0.254 ent=2.198
+[V7.1-RLOO] upd  8/40 (sim=66.7s opt=3.1s t2=14/36) | win= 47.2% 3*= 29.2% score= +5.94 | pg=+0.0348 kl=0.224 ent=2.212
+[V7.1-RLOO] upd  9/40 (sim=72.9s opt=2.9s t2=13/36) | win= 51.4% 3*= 38.9% score= +7.80 | pg=-0.0151 kl=0.275 ent=2.202
+[V7.1-RLOO] upd 10/40 (sim=73.5s opt=3.1s t2=15/36) | win= 40.3% 3*= 25.7% score= +3.97 | pg=+0.0298 kl=0.277 ent=2.378
+[V7.1-RLOO] upd 11/40 (sim=66.9s opt=2.8s t2=17/36) | win= 45.8% 3*= 34.0% score= +5.71 | pg=+0.0226 kl=0.524 ent=2.207
+[V7.1-RLOO] upd 12/40 (sim=65.9s opt=3.3s t2=12/36) | win= 43.1% 3*= 33.3% score= +5.55 | pg=+0.0078 kl=0.357 ent=2.321
+[V7.1-RLOO] upd 13/40 (sim=77.5s opt=2.5s t2=14/36) | win= 52.1% 3*= 34.7% score= +7.57 | pg=-0.0033 kl=0.346 ent=2.360
+[V7.1-RLOO] upd 14/40 (sim=67.1s opt=3.2s t2=15/37) | win= 56.8% 3*= 44.6% score= +9.14 | pg=+0.0139 kl=0.281 ent=2.270
+[V7.1-RLOO] upd 15/40 (sim=65.2s opt=2.6s t2=8/36) | win= 48.6% 3*= 43.8% score= +7.67 | pg=-0.0315 kl=0.348 ent=2.191
+[V7.1-RLOO] upd 16/40 (sim=64.2s opt=3.0s t2=11/36) | win= 52.8% 3*= 40.3% score= +8.06 | pg=-0.0137 kl=0.348 ent=2.423
+[V7.1-RLOO] upd 17/40 (sim=64.4s opt=2.9s t2=12/36) | win= 56.2% 3*= 48.6% score= +9.43 | pg=-0.0152 kl=0.453 ent=2.376
+[V7.1-RLOO] upd 18/40 (sim=75.7s opt=3.1s t2=13/36) | win= 50.7% 3*= 38.9% score= +7.67 | pg=+0.0191 kl=0.350 ent=2.379
+[V7.1-RLOO] upd 19/40 (sim=62.4s opt=3.1s t2=11/36) | win= 40.3% 3*= 25.0% score= +3.63 | pg=+0.0165 kl=0.267 ent=2.352
+[V7.1-RLOO] upd 20/40 (sim=62.5s opt=2.6s t2=19/36) | win= 34.7% 3*= 18.1% score= +1.87 | pg=-0.0051 kl=0.403 ent=2.211
+  >>> [3-TIER Train-51 (16 blind)] T1-Fixed: win=6% 3*=6% ret=-4.82 | T2-Draft: win=0% 3*=0% ret=-6.29 | T2.5-SameSqT2: win=0% ret=-5.94 | T3-ReDraft+Ev: win=0% 3*=0% ret=-6.02
+  >>> [3-TIER 2x0-16 (16 blind)] T1-Fixed: win=0% 3*=0% ret=-7.30 | T2-Draft: win=0% 3*=0% ret=-7.22 | T2.5-SameSqT2: win=0% ret=-7.44 | T3-ReDraft+Ev: win=0% 3*=0% ret=-7.44
+  >>> [3-TIER LOW3-4* (16 blind)] T1-Fixed: win=0% 3*=0% ret=-6.85 | T2-Draft: win=12% 3*=0% ret=-5.36 | T2.5-SameSqT2: win=6% ret=-6.61 | T3-ReDraft+Ev: win=6% 3*=0% ret=-6.57
+[V7.1-RLOO] upd 21/40 (sim=63.2s opt=3.1s t2=14/36) | win= 50.7% 3*= 36.8% score= +7.07 | pg=+0.0266 kl=0.332 ent=2.465
+[V7.1-RLOO] upd 22/40 (sim=72.1s opt=2.8s t2=12/36) | win= 50.0% 3*= 34.7% score= +6.46 | pg=+0.0221 kl=0.383 ent=2.381
+[V7.1-RLOO] upd 23/40 (sim=61.3s opt=3.1s t2=15/36) | win= 41.7% 3*= 30.6% score= +4.51 | pg=+0.0278 kl=0.407 ent=2.465
+[V7.1-RLOO] upd 24/40 (sim=72.7s opt=2.7s t2=8/36) | win= 46.5% 3*= 34.0% score= +5.94 | pg=-0.0101 kl=0.370 ent=2.272
+[V7.1-RLOO] upd 25/40 (sim=66.6s opt=3.1s t2=10/36) | win= 43.8% 3*= 32.6% score= +5.29 | pg=-0.0215 kl=0.374 ent=2.302
+[V7.1-RLOO] upd 26/40 (sim=65.6s opt=2.7s t2=10/36) | win= 41.0% 3*= 30.6% score= +3.99 | pg=-0.0198 kl=0.485 ent=2.315
+[V7.1-RLOO] upd 27/40 (sim=69.2s opt=3.1s t2=14/36) | win= 42.4% 3*= 23.6% score= +3.93 | pg=+0.0166 kl=0.520 ent=2.486
+[V7.1-RLOO] upd 28/40 (sim=61.6s opt=3.2s t2=10/36) | win= 54.2% 3*= 38.9% score= +8.47 | pg=-0.0179 kl=0.500 ent=2.524
+[V7.1-RLOO] upd 29/40 (sim=67.9s opt=2.8s t2=11/36) | win= 41.7% 3*= 32.6% score= +4.92 | pg=-0.0273 kl=0.429 ent=2.565
+[V7.1-RLOO] upd 30/40 (sim=66.9s opt=3.0s t2=12/36) | win= 43.1% 3*= 34.0% score= +5.47 | pg=-0.0038 kl=0.390 ent=2.303
+[V7.1-RLOO] upd 31/40 (sim=60.4s opt=2.9s t2=15/36) | win= 43.8% 3*= 24.3% score= +4.09 | pg=-0.0004 kl=0.435 ent=2.315
+[V7.1-RLOO] upd 32/40 (sim=64.7s opt=3.2s t2=10/36) | win= 43.8% 3*= 34.7% score= +5.43 | pg=-0.0323 kl=0.382 ent=2.386
+[V7.1-RLOO] upd 33/40 (sim=62.1s opt=3.1s t2=14/36) | win= 36.1% 3*= 22.2% score= +2.30 | pg=-0.0250 kl=0.347 ent=2.294
+[V7.1-RLOO] upd 34/40 (sim=59.7s opt=3.1s t2=8/36) | win= 41.0% 3*= 31.9% score= +5.22 | pg=-0.0142 kl=0.328 ent=2.263
+[V7.1-RLOO] upd 35/40 (sim=65.5s opt=3.1s t2=15/36) | win= 34.7% 3*= 25.0% score= +2.36 | pg=-0.0056 kl=0.275 ent=2.265
+[V7.1-RLOO] upd 36/40 (sim=59.0s opt=2.9s t2=14/36) | win= 41.0% 3*= 26.4% score= +4.69 | pg=+0.0149 kl=0.344 ent=2.349
+[V7.1-RLOO] upd 37/40 (sim=60.5s opt=2.7s t2=16/36) | win= 50.7% 3*= 39.6% score= +7.03 | pg=-0.0041 kl=0.348 ent=2.105
+[V7.1-RLOO] upd 38/40 (sim=63.3s opt=3.1s t2=10/36) | win= 56.2% 3*= 42.4% score= +8.48 | pg=+0.0012 kl=0.297 ent=2.285
+[V7.1-RLOO] upd 39/40 (sim=64.1s opt=2.8s t2=12/36) | win= 51.4% 3*= 43.8% score= +8.67 | pg=-0.0245 kl=0.375 ent=2.258
+[V7.1-RLOO] upd 40/40 (sim=69.1s opt=3.1s t2=18/36) | win= 68.1% 3*= 44.4% score=+11.34 | pg=-0.0101 kl=0.421 ent=2.156
+  >>> [3-TIER Train-51 (16 blind)] T1-Fixed: win=6% 3*=6% ret=-4.82 | T2-Draft: win=12% 3*=0% ret=-3.99 | T2.5-SameSqT2: win=25% ret=-1.16 | T3-ReDraft+Ev: win=25% 3*=12% ret=-1.25
+  >>> [3-TIER 2x0-16 (16 blind)] T1-Fixed: win=0% 3*=0% ret=-7.30 | T2-Draft: win=0% 3*=0% ret=-7.26 | T2.5-SameSqT2: win=0% ret=-7.36 | T3-ReDraft+Ev: win=0% 3*=0% ret=-7.36
+  >>> [3-TIER LOW3-4* (16 blind)] T1-Fixed: win=0% 3*=0% ret=-6.85 | T2-Draft: win=0% 3*=0% ret=-6.51 | T2.5-SameSqT2: win=0% ret=-6.70 | T3-ReDraft+Ev: win=6% 3*=0% ret=-5.75
+  >>> [V7.1] New best_v71_policy.pt saved (score=-3.74)
+STAGE 3 (V7.1 DRAFTER) COMPLETE!
