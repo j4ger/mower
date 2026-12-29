@@ -123,13 +123,15 @@ pub struct DockSpec {
 
 impl Default for DockSpec {
     fn default() -> Self {
+        // 实机（2400×1080 扣黑边 act_h=988 等横屏）标定：明日方舟底部手牌贴右边缘紧密排列，
+        // 每卡宽约 0.1635*s、高约 0.172*s，槽位中心距底边约 0.088*s。
         Self {
             slot_count: 8,
-            right_margin_s: 0.025,
-            bottom_center_s: 0.105,
-            slot_width_s: 0.145,
-            slot_height_s: 0.175,
-            slot_gap_s: 0.012,
+            right_margin_s: 0.002,
+            bottom_center_s: 0.088,
+            slot_width_s: 0.162,
+            slot_height_s: 0.172,
+            slot_gap_s: 0.002,
         }
     }
 }
@@ -223,11 +225,16 @@ impl RadialSpec {
     }
 }
 
-/// 当前物理帧的 Unity 16:9 展开布局投影上下文。
+/// 当前物理帧的 Unity 16:9 展开布局投影上下文（自动兼容顶部/侧边纯黑信箱黑边）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScreenLayout {
     pub frame_w: u32,
     pub frame_h: u32,
+    /// 帧内实际游戏画面有效区（无黑边时等于 `0, 0, frame_w, frame_h`）。
+    pub act_x0: u32,
+    pub act_y0: u32,
+    pub act_w: u32,
+    pub act_h: u32,
     pub scale: f32,
     pub vp_x0: f32,
     pub vp_y0: f32,
@@ -236,21 +243,46 @@ pub struct ScreenLayout {
 }
 
 impl ScreenLayout {
-    /// 根据帧宽高 `(fw, fh)` 构建跨宽高比投影上下文。
+    /// 根据帧宽高 `(fw, fh)` 构建跨宽高比投影上下文（默认整帧均为有效游戏区）。
     pub fn new(fw: u32, fh: u32) -> Result<Self, CombatError> {
+        Self::with_active_rect(fw, fh, 0, 0, fw, fh)
+    }
+
+    /// 根据帧宽高与检测到的非黑边有效区 `(act_x0, act_y0, act_w, act_h)` 构建投影上下文。
+    pub fn with_active_rect(
+        fw: u32,
+        fh: u32,
+        act_x0: u32,
+        act_y0: u32,
+        act_w: u32,
+        act_h: u32,
+    ) -> Result<Self, CombatError> {
         if fw == 0 || fh == 0 {
             return Err(CombatError::InvalidFrame(format!(
                 "帧尺寸必须大于 0，实际: {fw}x{fh}"
             )));
         }
-        let scale = unity_scale(fw, fh);
+        let (ax, ay, aw, ah) = if act_w > 0
+            && act_h > 0
+            && act_x0.saturating_add(act_w) <= fw
+            && act_y0.saturating_add(act_h) <= fh
+        {
+            (act_x0, act_y0, act_w, act_h)
+        } else {
+            (0, 0, fw, fh)
+        };
+        let scale = unity_scale(aw, ah);
         let vp_h = scale;
         let vp_w = scale * (16.0 / 9.0);
-        let vp_x0 = (fw as f32 - vp_w) * 0.5;
-        let vp_y0 = (fh as f32 - vp_h) * 0.5;
+        let vp_x0 = ax as f32 + (aw as f32 - vp_w) * 0.5;
+        let vp_y0 = ay as f32 + (ah as f32 - vp_h) * 0.5;
         Ok(Self {
             frame_w: fw,
             frame_h: fh,
+            act_x0: ax,
+            act_y0: ay,
+            act_w: aw,
+            act_h: ah,
             scale,
             vp_x0,
             vp_y0,
@@ -288,6 +320,82 @@ pub fn unity_scale(fw: u32, fh: u32) -> f32 {
     h.min(w * (9.0 / 16.0))
 }
 
+/// 零堆分配探测原始 RGBA 帧四周的纯黑信箱/刘海黑边，返回有效游戏视口 `(x0, y0, w, h)`。
+///
+/// 为什么必须自动扣除黑边：
+/// Waydroid 或带挖孔/比例裁剪的真机常在顶部/两侧附加纯黑状态栏黑边（如 2400×1080 顶部 92px），
+/// 若按整帧尺寸做 3D 透视投影会导致全图地块整体偏高半格而无法落地部署；
+/// 若画面本身全黑或裁剪后不足原尺寸 60%（如切场黑屏），安全回退整帧 `(0, 0, w, h)`。
+pub fn detect_active_viewport(rgba: &[u8], w: u32, h: u32, stride: usize) -> (u32, u32, u32, u32) {
+    let sw = w as usize;
+    let sh = h as usize;
+    if sw < 64 || sh < 64 || stride < sw * 4 {
+        return (0, 0, w, h);
+    }
+    let min_len = (sh - 1).saturating_mul(stride).saturating_add(sw * 4);
+    if rgba.len() < min_len {
+        return (0, 0, w, h);
+    }
+
+    let is_black_row = |y: usize| -> bool {
+        let row_off = y * stride;
+        let margin = sw / 16;
+        let span = sw.saturating_sub(2 * margin).max(1);
+        for i in 0..16usize {
+            let x = (margin + (i * span) / 16).min(sw - 1);
+            let off = row_off + x * 4;
+            if rgba[off] > 4 || rgba[off + 1] > 4 || rgba[off + 2] > 4 {
+                return false;
+            }
+        }
+        true
+    };
+
+    let is_black_col = |x: usize, y_lo: usize, y_hi: usize| -> bool {
+        let span = y_hi.saturating_sub(y_lo).max(1);
+        for i in 0..12usize {
+            let y = (y_lo + (i * span) / 12).min(sh - 1);
+            let off = y * stride + x * 4;
+            if rgba[off] > 4 || rgba[off + 1] > 4 || rgba[off + 2] > 4 {
+                return false;
+            }
+        }
+        true
+    };
+
+    let max_crop_y = (sh * 35) / 100;
+    let mut top = 0usize;
+    while top < max_crop_y && is_black_row(top) {
+        top += 1;
+    }
+    let mut bot = sh;
+    let min_bot = sh.saturating_sub(max_crop_y);
+    while bot > min_bot && bot > top + 1 && is_black_row(bot - 1) {
+        bot -= 1;
+    }
+
+    let max_crop_x = (sw * 35) / 100;
+    let mut left = 0usize;
+    while left < max_crop_x && is_black_col(left, top, bot) {
+        left += 1;
+    }
+    let mut right = sw;
+    let min_right = sw.saturating_sub(max_crop_x);
+    while right > min_right && right > left + 1 && is_black_col(right - 1, top, bot) {
+        right -= 1;
+    }
+
+    let aw = right.saturating_sub(left);
+    let ah = bot.saturating_sub(top);
+    let cropped = left + (sw - right) + top + (sh - bot);
+    // 至少存在 4px 黑边且有效画面仍占原图 >=60% 才生效（过滤全黑过渡帧与单像素噪声）
+    if cropped >= 4 && aw * 100 >= sw * 60 && ah * 100 >= sh * 60 {
+        (left as u32, top as u32, aw as u32, ah as u32)
+    } else {
+        (0, 0, w, h)
+    }
+}
+
 /// 严格校验归一化坐标：仅当 `(x, y)` 均为有限浮点数且位于 `[0.0, 1.0]` 时返回 `Some((x, y))`。
 ///
 /// 为什么严禁在此静默 clamp：任何 NaN/Inf/越界坐标必须上浮触发 `FailSafe`，
@@ -322,15 +430,19 @@ pub struct TileProjectionTable {
 }
 
 impl TileProjectionTable {
+    /// 校验缓存表是否与当前物理帧尺寸匹配且内部缓冲区完整。
+    #[inline]
+    pub fn matches_frame(&self, frame_w: u32, frame_h: u32) -> bool {
+        self.frame_w == frame_w
+            && self.frame_h == frame_h
+            && self.centers.len() == (self.rows as usize) * (self.cols as usize)
+            && self.boxes.len() == (self.rows as usize) * (self.cols as usize)
+    }
+
     /// 校验缓存表是否与当前物理帧尺寸和网格维度完全匹配。
     #[inline]
     pub fn matches(&self, frame_w: u32, frame_h: u32, rows: u8, cols: u8) -> bool {
-        self.frame_w == frame_w
-            && self.frame_h == frame_h
-            && self.rows == rows
-            && self.cols == cols
-            && self.centers.len() == (rows as usize) * (cols as usize)
-            && self.boxes.len() == (rows as usize) * (cols as usize)
+        self.matches_frame(frame_w, frame_h) && self.rows == rows && self.cols == cols
     }
 
     /// O(1) 查询 `(row, col)` 的精确归一化中心点。
@@ -362,7 +474,11 @@ impl TileProjectionTable {
     }
 }
 
-/// 优先从精确 3D 投影表解析 `(row, col)` 中心点；未挂载或维度不匹配时回退至 `GridSpec` 梯形插值。
+/// 优先从精确 3D 投影表解析 `(row, col)` 中心点；仅当未挂载或帧尺寸不匹配时回退至 `GridSpec` 梯形插值。
+///
+/// 为什么不以 `grid.rows/cols` 过滤精确投影表：
+/// 关卡预设加载后，`TileProjectionTable` 持有该关卡权威的 V7 `bottom_up` 3D 透视坐标；
+/// 若外部热更新配置时重新传入默认 10×14 `GridSpec`，绝不能因此静默退化为上下颠倒的梯形兜底。
 pub fn resolve_tile_center(
     layout: &ScreenLayout,
     grid: &GridSpec,
@@ -371,14 +487,14 @@ pub fn resolve_tile_center(
     col: u8,
 ) -> Option<(f32, f32)> {
     if let Some(table) = proj {
-        if table.matches(layout.frame_w, layout.frame_h, grid.rows, grid.cols) {
+        if table.matches_frame(layout.frame_w, layout.frame_h) {
             return table.tile_center(row, col);
         }
     }
     tile_center(layout, grid, row, col)
 }
 
-/// 优先从精确 3D 投影表解析 `(row, col)` 包围盒；未挂载或维度不匹配时回退至 `GridSpec` 梯形插值。
+/// 优先从精确 3D 投影表解析 `(row, col)` 包围盒；仅当未挂载或帧尺寸不匹配时回退至 `GridSpec` 梯形插值。
 pub fn resolve_tile_box(
     layout: &ScreenLayout,
     grid: &GridSpec,
@@ -387,7 +503,7 @@ pub fn resolve_tile_box(
     col: u8,
 ) -> Option<NormRect> {
     if let Some(table) = proj {
-        if table.matches(layout.frame_w, layout.frame_h, grid.rows, grid.cols) {
+        if table.matches_frame(layout.frame_w, layout.frame_h) {
             return table.tile_box(row, col);
         }
     }
@@ -470,12 +586,12 @@ pub fn dock_slot_center(
         return None;
     }
     let s = layout.scale;
-    let fw = layout.frame_w as f32;
-    let fh = layout.frame_h as f32;
+    let act_right = (layout.act_x0 + layout.act_w) as f32;
+    let act_bottom = (layout.act_y0 + layout.act_h) as f32;
     let step_s = dock.slot_width_s + dock.slot_gap_s;
-    let right_px = fw - (dock.right_margin_s + slot as f32 * step_s) * s;
+    let right_px = act_right - (dock.right_margin_s + slot as f32 * step_s) * s;
     let cx = right_px - 0.5 * dock.slot_width_s * s;
-    let cy = fh - dock.bottom_center_s * s;
+    let cy = act_bottom - dock.bottom_center_s * s;
     let (nx, ny) = layout.px_to_norm(cx, cy);
     sanitize_norm(nx, ny)
 }
@@ -491,12 +607,12 @@ pub fn dock_slot_box(
         return None;
     }
     let s = layout.scale;
-    let fw = layout.frame_w as f32;
-    let fh = layout.frame_h as f32;
+    let act_right = (layout.act_x0 + layout.act_w) as f32;
+    let act_bottom = (layout.act_y0 + layout.act_h) as f32;
     let step_s = dock.slot_width_s + dock.slot_gap_s;
-    let right_px = fw - (dock.right_margin_s + slot as f32 * step_s) * s;
+    let right_px = act_right - (dock.right_margin_s + slot as f32 * step_s) * s;
     let left_px = right_px - dock.slot_width_s * s;
-    let cy = fh - dock.bottom_center_s * s;
+    let cy = act_bottom - dock.bottom_center_s * s;
     let half_h = 0.5 * dock.slot_height_s * s;
     let (x0, y0) = layout.px_to_norm(left_px, cy - half_h);
     let (x1, y1) = layout.px_to_norm(right_px, cy + half_h);

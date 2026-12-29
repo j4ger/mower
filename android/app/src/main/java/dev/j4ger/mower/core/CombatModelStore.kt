@@ -166,12 +166,8 @@ object CombatModelStore {
 
         assetRead(code)?.let { return it }
 
-        if (code != DEFAULT_STAGE_CODE) {
-            Log.w(TAG, "未找到内置关卡预设 $code.json，回落至默认关卡 $DEFAULT_STAGE_CODE.json")
-            assetRead(DEFAULT_STAGE_CODE)?.let { return it }
-        }
-
-        Log.w(TAG, "无法加载任何作战关卡预设 JSON（requested=$code）")
+        // 严禁静默回落到 1-7.json，避免在未配置关卡上套用错误 3D 透视相机矩阵乱拖手势
+        Log.w(TAG, "未找到关卡预设 $code.json（拒绝静默回落默认图）")
         return null
     }
 

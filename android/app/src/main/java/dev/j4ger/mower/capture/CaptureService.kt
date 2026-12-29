@@ -86,6 +86,8 @@ class CaptureService : Service() {
     private var screenOff = false
     private var targetBackgrounded = false
     private var combatFailSafeLatched = false
+    /** 战斗态短滞回计数：拖拽子弹时间暗屏/技能特效导致单帧识别为 null 时不误判离战，显式非战斗页或高危仍 1 帧即时中断。 */
+    private var combatBattleGraceFrames = 0
     private var surfaceAttached = false
     private var screenReceiverRegistered = false
     private var targetGamePackage: String? = null
@@ -1183,7 +1185,24 @@ class CaptureService : Service() {
                 } else if (framesProcessed % 20L == 0L) {
                     RuntimeBus.update { it.copy(framesProcessed = framesProcessed) }
                 }
-                val inBattle = detectedScreen == "battle_running"
+                val inBattle = when {
+                    externalDanger -> {
+                        combatBattleGraceFrames = 0
+                        false
+                    }
+                    detectedScreen == "battle_running" -> {
+                        combatBattleGraceFrames = 1
+                        true
+                    }
+                    detectedScreen == null && combatBattleGraceFrames > 0 -> {
+                        // 演习模式红标/1X 按钮/子弹时间暗屏常使 UiEncoder 输出 null，保持战斗态直至识别出明确非战斗页或高危熔断
+                        true
+                    }
+                    else -> {
+                        combatBattleGraceFrames = 0
+                        false
+                    }
+                }
                 combatDriver?.onFrame(
                     rgba = rgba,
                     width = fw,

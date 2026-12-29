@@ -1078,11 +1078,45 @@ impl CameraProjection {
         &self,
         static_fields: &StageStaticFields,
     ) -> TileProjectionTable {
+        self.build_v7_projection_table_in_frame(
+            static_fields,
+            self.screen_width,
+            self.screen_height,
+            0,
+            0,
+            self.screen_width,
+            self.screen_height,
+        )
+    }
+
+    /// 在整帧 `(frame_w, frame_h)` 内的有效非黑边视口 `(act_x0, act_y0, act_w, act_h)` 上预计算 3D 投影表，
+    /// 并自动映射回整帧归一化坐标 `[0.0, 1.0]`，使带黑边/挖孔的画面依然像素级命中地块中心。
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_v7_projection_table_in_frame(
+        &self,
+        static_fields: &StageStaticFields,
+        frame_w: u32,
+        frame_h: u32,
+        act_x0: u32,
+        act_y0: u32,
+        act_w: u32,
+        act_h: u32,
+    ) -> TileProjectionTable {
         let rows = static_fields.rows;
         let cols = static_fields.cols;
         let n = (rows as usize) * (cols as usize);
         let mut centers = Vec::with_capacity(n);
         let mut boxes = Vec::with_capacity(n);
+
+        let fw = frame_w.max(1) as f32;
+        let fh = frame_h.max(1) as f32;
+        let ox = act_x0 as f32;
+        let oy = act_y0 as f32;
+        let aw = act_w.max(1) as f32;
+        let ah = act_h.max(1) as f32;
+        let map_pt = |nx: f32, ny: f32| -> Option<(f32, f32)> {
+            sanitize_norm((ox + nx * aw) / fw, (oy + ny * ah) / fh)
+        };
 
         for r_v7 in 0..rows {
             let screen_row = (rows - 1) - r_v7;
@@ -1090,14 +1124,24 @@ impl CameraProjection {
                 let idx = (r_v7 as usize) * (cols as usize) + (c as usize);
                 let height = static_fields.tiles_v7[idx].height;
                 let (ctr, rect) = self.project_screen_tile(rows, cols, screen_row, c, height);
-                centers.push(ctr);
-                boxes.push(rect);
+                let mapped_ctr = ctr.and_then(|(nx, ny)| map_pt(nx, ny));
+                let mapped_rect = rect.and_then(|r| {
+                    let (x0, y0) = map_pt(r.x0, r.y0)?;
+                    let (x1, y1) = map_pt(r.x1, r.y1)?;
+                    if x0 < x1 && y0 < y1 {
+                        Some(NormRect { x0, y0, x1, y1 })
+                    } else {
+                        None
+                    }
+                });
+                centers.push(mapped_ctr);
+                boxes.push(mapped_rect);
             }
         }
 
         TileProjectionTable {
-            frame_w: self.screen_width,
-            frame_h: self.screen_height,
+            frame_w,
+            frame_h,
             rows,
             cols,
             centers,

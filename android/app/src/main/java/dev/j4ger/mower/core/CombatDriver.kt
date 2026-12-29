@@ -274,7 +274,13 @@ class CombatDriver(
     /** 加载并热切换 MIT 关卡地形预设 JSON，激活/更新 Rust 侧视觉状态估计器与精确 3D 投影。 */
     fun setStage(context: Context, stageCode: String): String? {
         val normalized = normalizeStageCode(stageCode)
-        val json = CombatModelStore.loadStagePresetJson(context, normalized) ?: return null
+        val json = CombatModelStore.loadStagePresetJson(context, normalized)
+        if (json == null) {
+            // 未知关卡必须清空已加载代号，防止 TAKEOVER 复用旧图相机矩阵错位操作
+            loadedStageCode = ""
+            RuntimeBus.log("未找到关卡 $normalized 预设，已锁定为只读观察防错图")
+            return null
+        }
         return rwLock.readLock().withLock {
             if (closed) return null
             val s = session ?: return null
@@ -340,6 +346,12 @@ class CombatDriver(
             wasInBattle = false
             if (leftBattleEdge) {
                 onCancelGesturesOnly("left_battle")
+                val diag = rwLock.readLock().withLock {
+                    runCatching { session?.diagnosticsSummary() }.getOrNull()
+                }
+                if (!diag.isNullOrBlank()) {
+                    Log.i(TAG, "CombatDriver battle-end diag: $diag")
+                }
             }
             val screenTag = detectedScreen ?: "非战斗"
             RuntimeBus.updateCombatHud { cur ->
@@ -386,6 +398,13 @@ class CombatDriver(
                     timestampMs = nowMs.toULong(),
                     externalDanger = false,
                 )
+                val stepNo = decision?.telemetry?.stepCount ?: 0uL
+                if (stepNo > 0uL && stepNo % 16uL == 0uL) {
+                    val diag = runCatching { s.diagnosticsSummary() }.getOrNull()
+                    if (!diag.isNullOrBlank()) {
+                        Log.i(TAG, "CombatDriver diag[step=$stepNo]: $diag")
+                    }
+                }
             } catch (e: CombatException) {
                 Log.e(TAG, "CombatSession.onFrame failed: ${e.message}")
                 fatalReason = e.message ?: "作战推理异常"
@@ -422,8 +441,12 @@ class CombatDriver(
             return
         }
 
-        // 双重预演硬锁 + 战斗界面门控：只有严格 TAKEOVER 且位于 battle_running 时才派发真实手势
+        // 双重预演硬锁 + 战斗界面门控 + 关卡预设校验：使用 ORT 后端时必须匹配当前关卡预设才允许 TAKEOVER
+        val requestedStage = normalizeStageCode(latestState.targetStage)
+        val stageMatched = !usingOrtBackend ||
+            (loadedStageCode.isNotEmpty() && loadedStageCode == requestedStage)
         val allowTakeover = inBattle &&
+            stageMatched &&
             latestState.combatExecMode == CombatExecMode.TAKEOVER &&
             snapshotSessionExec == CombatExecMode.TAKEOVER
         if (d.steps.isNotEmpty()) {
@@ -454,7 +477,12 @@ class CombatDriver(
 
     private fun applyStagePresetLocked(targetSession: CombatSession, ctx: Context, stageCode: String): String? {
         val normalized = normalizeStageCode(stageCode)
-        val json = CombatModelStore.loadStagePresetJson(ctx, normalized) ?: return null
+        val json = CombatModelStore.loadStagePresetJson(ctx, normalized)
+        if (json == null) {
+            loadedStageCode = ""
+            RuntimeBus.log("未找到关卡 $normalized 预设，ORT 主动接管已自动锁定")
+            return null
+        }
         return applyStageJsonLocked(targetSession, normalized, json)
     }
 

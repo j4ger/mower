@@ -64,11 +64,15 @@ class GestureExecutor(
      * 保证 API 26+ 未抬起的连续笔画必定补发 1ms 终结抬起。
      */
     fun cancelAll(reason: String = "cancelled") {
+        val wasBusy: Boolean
         synchronized(stateLock) {
             activeToken.incrementAndGet()
             injectHandler.removeCallbacksAndMessages(ACTION_MSG_TOKEN)
-            busy.set(false)
+            wasBusy = busy.getAndSet(false)
             syntheticTouchUntilMonoMs = 0L
+        }
+        if (wasBusy) {
+            RuntimeBus.update { it.copy(lastGestureStatus = "已取消($reason)") }
         }
         // 严格回到 injectHandler 单线程检查并释放 openStroke，避免跨线程读写竞态且绝不被 removeCallbacks 抹掉
         injectHandler.post {

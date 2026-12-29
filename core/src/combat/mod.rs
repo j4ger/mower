@@ -22,7 +22,7 @@ pub use backend::{
     V7_GRID_W_PAD, V7_MASK_TYPES, V7_MEM_BATCH, V7_MEM_DIM, V7_MEM_LEN, V7_MEM_SLOTS,
     V7_REQUIRED_INPUTS, V7_REQUIRED_OUTPUTS, V7_SQUAD_FEAT, V7_SQUAD_SLOTS, V7_TILES_PAD,
 };
-pub use estimator::{BattleStateEstimator, TileCoord};
+pub use estimator::{BattleStateEstimator, EstimatorStats, TileCoord, TrackedDeploy};
 pub use geometry::{
     direction_drag_end, dock_slot_box, dock_slot_center, radial_retreat_point, radial_skill_point,
     radial_target_box, resolve_tile_box, resolve_tile_center, sanitize_norm, tile_box, tile_center,
