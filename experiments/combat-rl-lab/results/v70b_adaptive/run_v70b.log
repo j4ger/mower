@@ -1,0 +1,59 @@
+V7 INIT: v70b_adaptive | Total=41.46M (Combat=33.74M, Draft=7.72M) | Try2=1 BiasedSq=0.3 VisCoarseMax=0.4 | Device=cuda AMP=torch.bfloat16
+
+=== STAGE 1A: SEQUENTIAL-TBPTT BC V7 (12 rounds x 64 eps | pool=206 clean 3* replays) ===
+  [BC-V7 rnd  1/12] eps=64 (gen=24.1s opt=26.6s) | bc_loss=2.779 vloss=2.732 fw=0.431 | acc= 59.4% dep_rec= 89.5%
+  [BC-V7 rnd  2/12] eps=64 (gen=20.9s opt=24.5s) | bc_loss=2.580 vloss=1.938 fw=0.446 | acc= 64.1% dep_rec= 97.3%
+  [BC-V7 rnd  3/12] eps=64 (gen=17.3s opt=24.4s) | bc_loss=2.396 vloss=1.885 fw=0.456 | acc= 62.9% dep_rec= 95.8%
+  [BC-V7 rnd  4/12] eps=64 (gen=15.3s opt=26.4s) | bc_loss=2.160 vloss=2.087 fw=0.430 | acc= 69.2% dep_rec=100.0%
+  [BC-V7 rnd  5/12] eps=64 (gen=15.8s opt=25.3s) | bc_loss=1.968 vloss=1.930 fw=0.438 | acc= 68.8% dep_rec=100.0%
+  [BC-V7 rnd  6/12] eps=64 (gen=17.3s opt=25.7s) | bc_loss=1.988 vloss=1.835 fw=0.424 | acc= 58.5% dep_rec=100.0%
+  [BC-V7 rnd  7/12] eps=64 (gen=14.5s opt=24.1s) | bc_loss=2.382 vloss=2.058 fw=0.406 | acc= 50.0% dep_rec=100.0%
+  [BC-V7 rnd  8/12] eps=64 (gen=15.9s opt=26.3s) | bc_loss=1.844 vloss=2.019 fw=0.419 | acc= 69.4% dep_rec=100.0%
+  [BC-V7 rnd  9/12] eps=64 (gen=17.2s opt=28.5s) | bc_loss=1.802 vloss=2.097 fw=0.413 | acc= 75.6% dep_rec=100.0%
+  [BC-V7 rnd 10/12] eps=64 (gen=15.7s opt=25.5s) | bc_loss=1.958 vloss=2.007 fw=0.419 | acc= 76.6% dep_rec=100.0%
+  [BC-V7 rnd 11/12|CAL] eps=64 (gen=15.3s opt=27.6s) | bc_loss=1.545 vloss=1.970 fw=0.443 | acc= 87.8% dep_rec=100.0%
+  [BC-V7 rnd 12/12|CAL] eps=64 (gen=15.0s opt=28.2s) | bc_loss=1.904 vloss=1.905 fw=0.394 | acc= 84.4% dep_rec=100.0%
+=== STAGE 1A COMPLETE | SIL pre-seeded: {'total': 583, 't1_chunks': 583, 't2_chunks': 0, 'stages': 36} ===
+  >>> [EVAL v70b_adaptive upd 0 (PURE BC)] SEEN16: win=38% 3*=12% ret=-0.49 | U-V4(8): win=12% 3*=0% ret=-5.06 | U-NEW(8): win=12% kill=23.2% ret=-6.09 | 2x0-V4: kill=13.4% | LOW3-4*: win=0% kill=16.1%
+[v70b_adaptive|WARM] upd   1/280 diff=0.85 vc=0.00 | sps= 274 (sim=25.6s opt=8.1s) | win= 25.0% 3*= 21.9% kill= 32.8% ret= -2.63 t2w=50% | act(D/S/R)=7.3/3.8/1.1% | vloss=3.004 ev=+0.00 kl=0.0000 fw=0.685 sil=661
+[v70b_adaptive|WARM] upd   2/280 diff=0.85 vc=0.00 | sps= 286 (sim=23.8s opt=8.4s) | win= 39.1% 3*= 34.4% kill= 55.2% ret= +0.88 t2w=29% | act(D/S/R)=5.9/4.9/1.3% | vloss=3.468 ev=+0.08 kl=0.0000 fw=0.721 sil=770
+[v70b_adaptive|WARM] upd   3/280 diff=0.85 vc=0.00 | sps= 291 (sim=23.4s opt=8.3s) | win= 29.7% 3*= 14.1% kill= 46.6% ret= -2.47 t2w=34% | act(D/S/R)=5.8/4.4/1.3% | vloss=3.462 ev=+0.07 kl=0.0000 fw=0.835 sil=814
+[v70b_adaptive|WARM] upd   4/280 diff=0.85 vc=0.00 | sps= 316 (sim=20.8s opt=8.3s) | win= 40.6% 3*= 21.9% kill= 55.4% ret= +0.73 t2w=34% | act(D/S/R)=5.8/4.5/1.4% | vloss=3.574 ev=+0.04 kl=0.0000 fw=0.834 sil=892
+[v70b_adaptive|WARM] upd   5/280 diff=0.85 vc=0.00 | sps= 319 (sim=20.8s opt=8.2s) | win= 28.1% 3*= 14.1% kill= 51.9% ret= -1.95 t2w=28% | act(D/S/R)=6.0/4.4/1.6% | vloss=3.769 ev=+0.02 kl=0.0000 fw=0.793 sil=939
+[v70b_adaptive|WARM] upd  10/280 diff=0.85 vc=0.00 | sps= 311 (sim=21.4s opt=8.2s) | win= 42.2% 3*= 25.0% kill= 56.4% ret= +0.48 t2w=50% | act(D/S/R)=6.0/4.9/1.5% | vloss=3.725 ev=+0.21 kl=0.0000 fw=0.718 sil=1337
+  >>> STAGE 1B CRITIC WARMUP DONE at upd 15 (ev=+0.28)! Entering Stage 1C PPO.
+[v70b_adaptive|PPO ] upd  20/280 diff=0.85 vc=0.00 | sps= 182 (sim=25.9s opt=24.8s) | win= 45.3% 3*= 28.1% kill= 60.1% ret= +1.34 t2w=50% | act(D/S/R)=5.4/5.4/0.6% | vloss=3.372 ev=+0.50 kl=0.0054 fw=0.540 sil=1952
+[v70b_adaptive|PPO ] upd  30/280 diff=0.85 vc=0.00 | sps= 161 (sim=28.5s opt=28.6s) | win= 57.8% 3*= 32.8% kill= 66.5% ret= +4.12 t2w=38% | act(D/S/R)=5.0/6.0/0.2% | vloss=2.693 ev=+0.78 kl=0.0031 fw=0.456 sil=2400
+[v70b_adaptive|PPO ] upd  40/280 diff=0.86 vc=0.00 | sps= 280 (sim=23.9s opt=9.0s) | win= 48.4% 3*= 21.9% kill= 64.5% ret= +2.03 t2w=53% | act(D/S/R)=4.9/6.5/0.3% | vloss=2.867 ev=+0.80 kl=0.0084 fw=0.412 sil=2400
+  >>> [EVAL v70b_adaptive upd 40] SEEN16: win=38% 3*=31% ret=+1.15 | U-V4(8): win=12% 3*=12% kill=47.3% ret=-3.66 | U-NEW(8): win=12% kill=34.6% ret=-4.02 | 2x0(16): win=0% kill=22.5% | LOW3-4*: win=0% kill=21.4% | TRY2-ABL(16): t1=-3.84 t2_ev=-3.86(12%) t2_zero=-3.79 | VC-UV4: win=12% ret=-3.67
+[v70b_adaptive|PPO ] upd  50/280 diff=0.88 vc=0.00 | sps= 161 (sim=27.5s opt=29.7s) | win= 48.4% 3*= 21.9% kill= 65.1% ret= +1.56 t2w=31% | act(D/S/R)=5.3/6.1/0.5% | vloss=2.620 ev=+0.84 kl=0.0039 fw=0.409 sil=2400
+[v70b_adaptive|PPO ] upd  60/280 diff=0.89 vc=0.00 | sps= 238 (sim=25.0s opt=13.7s) | win= 48.4% 3*= 29.7% kill= 71.1% ret= +2.63 t2w=44% | act(D/S/R)=5.3/5.9/0.7% | vloss=2.810 ev=+0.86 kl=0.0054 fw=0.342 sil=2400
+[v70b_adaptive|PPO ] upd  70/280 diff=0.90 vc=0.00 | sps= 171 (sim=25.9s opt=28.0s) | win= 45.3% 3*= 18.8% kill= 67.1% ret= +1.37 t2w=44% | act(D/S/R)=5.1/5.9/1.1% | vloss=2.519 ev=+0.81 kl=0.0045 fw=0.351 sil=2400
+[v70b_adaptive|PPO ] upd  80/280 diff=0.91 vc=0.00 | sps= 209 (sim=22.5s opt=21.5s) | win= 57.8% 3*= 43.8% kill= 71.6% ret= +4.72 t2w=41% | act(D/S/R)=5.0/5.9/0.3% | vloss=2.541 ev=+0.85 kl=0.0030 fw=0.336 sil=2400
+  >>> [EVAL v70b_adaptive upd 80] SEEN16: win=38% 3*=19% ret=-0.55 | U-V4(8): win=0% 3*=0% kill=38.6% ret=-5.90 | U-NEW(8): win=12% kill=27.3% ret=-4.70 | 2x0(16): win=0% kill=18.7% | LOW3-4*: win=0% kill=19.8% | TRY2-ABL(16): t1=-5.30 t2_ev=-5.81(6%) t2_zero=-4.85 | VC-UV4: win=12% ret=-3.02
+[v70b_adaptive|PPO ] upd  90/280 diff=0.92 vc=0.00 | sps= 176 (sim=26.7s opt=25.7s) | win= 57.8% 3*= 29.7% kill= 71.6% ret= +4.05 t2w=44% | act(D/S/R)=4.8/6.7/0.5% | vloss=2.304 ev=+0.89 kl=0.0024 fw=0.354 sil=2400
+[v70b_adaptive|PPO ] upd 100/280 diff=0.94 vc=0.00 | sps= 172 (sim=26.9s opt=26.6s) | win= 46.9% 3*= 31.2% kill= 68.8% ret= +2.36 t2w=34% | act(D/S/R)=4.6/7.0/0.8% | vloss=2.679 ev=+0.82 kl=0.0048 fw=0.386 sil=2400
+[v70b_adaptive|PPO ] upd 110/280 diff=0.95 vc=0.05 | sps= 201 (sim=24.3s opt=21.6s) | win= 45.3% 3*= 29.7% kill= 72.6% ret= +2.22 t2w=41% | act(D/S/R)=5.4/5.8/0.6% | vloss=2.199 ev=+0.91 kl=0.0027 fw=0.377 sil=2400
+[v70b_adaptive|PPO ] upd 120/280 diff=0.96 vc=0.10 | sps= 173 (sim=26.5s opt=26.9s) | win= 50.0% 3*= 20.3% kill= 70.8% ret= +2.39 t2w=59% | act(D/S/R)=5.1/6.7/1.1% | vloss=2.413 ev=+0.89 kl=0.0098 fw=0.386 sil=2400
+  >>> [EVAL v70b_adaptive upd 120] SEEN16: win=44% 3*=25% ret=+1.59 | U-V4(8): win=0% 3*=0% kill=31.9% ret=-6.83 | U-NEW(8): win=12% kill=40.2% ret=-3.79 | 2x0(16): win=0% kill=19.2% | LOW3-4*: win=0% kill=19.8% | TRY2-ABL(16): t1=-5.31 t2_ev=-6.03(6%) t2_zero=-5.40 | VC-UV4: win=12% ret=-3.61
+[v70b_adaptive|PPO ] upd 130/280 diff=0.97 vc=0.15 | sps= 295 (sim=26.0s opt=5.3s) | win= 50.0% 3*= 20.3% kill= 66.9% ret= +2.08 t2w=47% | act(D/S/R)=5.1/6.3/0.7% | vloss=2.969 ev=+0.87 kl=0.0075 fw=0.445 sil=2400
+[v70b_adaptive|PPO ] upd 140/280 diff=0.98 vc=0.20 | sps= 171 (sim=27.3s opt=26.6s) | win= 35.9% 3*= 20.3% kill= 62.0% ret= +0.15 t2w=28% | act(D/S/R)=5.1/6.4/1.0% | vloss=2.296 ev=+0.89 kl=0.0059 fw=0.380 sil=2400
+[v70b_adaptive|PPO ] upd 150/280 diff=0.99 vc=0.25 | sps= 210 (sim=22.6s opt=21.2s) | win= 48.4% 3*= 34.4% kill= 69.1% ret= +2.88 t2w=47% | act(D/S/R)=5.3/6.1/0.4% | vloss=2.190 ev=+0.93 kl=0.0023 fw=0.349 sil=2400
+[v70b_adaptive|PPO ] upd 160/280 diff=1.00 vc=0.30 | sps= 236 (sim=20.5s opt=18.5s) | win= 43.8% 3*= 25.0% kill= 60.6% ret= +1.17 t2w=47% | act(D/S/R)=4.7/6.0/0.2% | vloss=2.026 ev=+0.92 kl=0.0023 fw=0.366 sil=2400
+  >>> [EVAL v70b_adaptive upd 160] SEEN16: win=31% 3*=25% ret=-0.22 | U-V4(8): win=12% 3*=0% kill=53.9% ret=-3.44 | U-NEW(8): win=0% kill=35.9% ret=-6.48 | 2x0(16): win=0% kill=19.4% | LOW3-4*: win=0% kill=22.8% | TRY2-ABL(16): t1=-4.96 t2_ev=-5.71(6%) t2_zero=-5.80 | VC-UV4: win=12% ret=-3.58
+[v70b_adaptive|PPO ] upd 170/280 diff=1.00 vc=0.35 | sps= 203 (sim=23.8s opt=21.6s) | win= 40.6% 3*= 18.8% kill= 62.3% ret= +0.31 t2w=41% | act(D/S/R)=5.0/6.5/0.7% | vloss=2.230 ev=+0.93 kl=0.0040 fw=0.404 sil=2400
+[v70b_adaptive|PPO ] upd 180/280 diff=1.00 vc=0.40 | sps= 189 (sim=26.9s opt=21.8s) | win= 50.0% 3*= 25.0% kill= 65.8% ret= +2.34 t2w=50% | act(D/S/R)=5.4/6.4/0.3% | vloss=2.244 ev=+0.93 kl=0.0022 fw=0.359 sil=2400
+[v70b_adaptive|PPO ] upd 190/280 diff=1.00 vc=0.40 | sps= 189 (sim=26.6s opt=22.0s) | win= 53.1% 3*= 29.7% kill= 72.4% ret= +3.02 t2w=38% | act(D/S/R)=4.8/7.2/0.9% | vloss=2.257 ev=+0.90 kl=0.0033 fw=0.357 sil=2400
+[v70b_adaptive|PPO ] upd 200/280 diff=1.00 vc=0.40 | sps= 192 (sim=26.0s opt=21.9s) | win= 48.4% 3*= 17.2% kill= 69.2% ret= +1.81 t2w=41% | act(D/S/R)=5.3/6.5/0.5% | vloss=2.324 ev=+0.91 kl=0.0029 fw=0.340 sil=2400
+  >>> [EVAL v70b_adaptive upd 200] SEEN16: win=44% 3*=31% ret=+1.79 | U-V4(8): win=12% 3*=12% kill=34.6% ret=-4.56 | U-NEW(8): win=0% kill=25.0% ret=-7.42 | 2x0(16): win=0% kill=24.3% | LOW3-4*: win=0% kill=21.9% | TRY2-ABL(16): t1=-5.99 t2_ev=-5.88(6%) t2_zero=-4.99 | VC-UV4: win=12% ret=-5.23
+[v70b_adaptive|PPO ] upd 210/280 diff=1.00 vc=0.40 | sps= 190 (sim=26.5s opt=22.0s) | win= 57.8% 3*= 25.0% kill= 68.5% ret= +3.68 t2w=50% | act(D/S/R)=5.2/6.1/0.4% | vloss=1.963 ev=+0.94 kl=0.0016 fw=0.357 sil=2400
+[v70b_adaptive|PPO ] upd 220/280 diff=1.00 vc=0.40 | sps= 193 (sim=26.0s opt=21.8s) | win= 32.8% 3*= 18.8% kill= 58.8% ret= -0.92 t2w=25% | act(D/S/R)=5.1/6.5/0.4% | vloss=2.145 ev=+0.94 kl=0.0020 fw=0.399 sil=2400
+[v70b_adaptive|PPO ] upd 230/280 diff=1.00 vc=0.40 | sps= 259 (sim=26.3s opt=9.2s) | win= 45.3% 3*= 14.1% kill= 66.2% ret= +1.44 t2w=41% | act(D/S/R)=5.0/6.4/0.4% | vloss=2.303 ev=+0.94 kl=0.0049 fw=0.357 sil=2400
+[v70b_adaptive|PPO ] upd 240/280 diff=1.00 vc=0.40 | sps= 199 (sim=24.7s opt=21.6s) | win= 43.8% 3*= 23.4% kill= 66.7% ret= +1.18 t2w=44% | act(D/S/R)=4.9/7.6/0.7% | vloss=2.061 ev=+0.94 kl=0.0016 fw=0.351 sil=2400
+  >>> [EVAL v70b_adaptive upd 240] SEEN16: win=50% 3*=31% ret=+3.24 | U-V4(8): win=12% 3*=0% kill=45.2% ret=-4.14 | U-NEW(8): win=12% kill=48.2% ret=-4.49 | 2x0(16): win=0% kill=25.6% | LOW3-4*: win=0% kill=25.3% | TRY2-ABL(16): t1=-4.32 t2_ev=-1.14(31%) t2_zero=-3.15 | VC-UV4: win=12% ret=-4.18
+[v70b_adaptive|PPO ] upd 250/280 diff=1.00 vc=0.40 | sps= 233 (sim=20.8s opt=18.8s) | win= 39.1% 3*= 20.3% kill= 58.1% ret= +0.00 t2w=28% | act(D/S/R)=4.8/7.4/0.3% | vloss=2.190 ev=+0.94 kl=0.0013 fw=0.379 sil=2400
+[v70b_adaptive|PPO ] upd 260/280 diff=1.00 vc=0.40 | sps= 237 (sim=20.0s opt=18.8s) | win= 46.9% 3*= 21.9% kill= 67.2% ret= +1.63 t2w=47% | act(D/S/R)=5.1/6.9/0.8% | vloss=2.209 ev=+0.94 kl=0.0015 fw=0.339 sil=2400
+[v70b_adaptive|PPO ] upd 270/280 diff=1.00 vc=0.40 | sps= 227 (sim=21.7s opt=18.9s) | win= 45.3% 3*= 23.4% kill= 63.1% ret= +1.35 t2w=56% | act(D/S/R)=4.9/7.2/0.3% | vloss=2.086 ev=+0.95 kl=0.0007 fw=0.373 sil=2400
+[v70b_adaptive|PPO ] upd 280/280 diff=1.00 vc=0.40 | sps= 240 (sim=19.7s opt=18.6s) | win= 35.9% 3*= 14.1% kill= 60.6% ret= -0.36 t2w=41% | act(D/S/R)=5.2/6.4/0.6% | vloss=2.070 ev=+0.94 kl=0.0016 fw=0.334 sil=2400
+  >>> [EVAL v70b_adaptive upd 280] SEEN16: win=50% 3*=25% ret=+3.11 | U-V4(8): win=12% 3*=0% kill=51.7% ret=-3.67 | U-NEW(8): win=25% kill=45.5% ret=-3.02 | 2x0(16): win=6% kill=21.1% | LOW3-4*: win=0% kill=26.6% | TRY2-ABL(16): t1=-3.34 t2_ev=-4.31(12%) t2_zero=-4.35 | VC-UV4: win=12% ret=-3.73
+[v70b_adaptive] COMPLETE in 16776.6s!
