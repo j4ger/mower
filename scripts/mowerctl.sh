@@ -175,7 +175,7 @@ case "$cmd" in
     "${A[@]}" shell am start -n "$PKG/.MainActivity" >/dev/null
     sleep 3
     echo "[2/4] 点开始（日常/作战预演/作战接管主按钮）"
-    tap_node text "开始除草" || tap_node text "开始预演（不点屏）" || tap_node text "接管作战" || tap_node text "开始捕获"
+    tap_node text "开始除草" || tap_node text "启动预演" || tap_node text "启动接管" || tap_node text "开始预演（不点屏）" || tap_node text "接管作战" || tap_node text "开始捕获"
     sleep 3
     echo "[3/4] 授权弹窗：选「共享一个应用」→ 下一步"
     "${A[@]}" shell input tap 784 1844
