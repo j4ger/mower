@@ -182,12 +182,13 @@ pub struct RadialSpec {
 
 impl Default for RadialSpec {
     fn default() -> Self {
+        // 实机 2400×1080 选人菱形实测标定：技能按钮 (+0.196s, +0.160s) 与撤退按钮 (-0.196s, -0.160s) 严格中心对称
         Self {
-            retreat_dx_s: -0.145,
-            retreat_dy_s: -0.115,
-            skill_dx_s: 0.145,
-            skill_dy_s: 0.095,
-            button_radius_s: 0.048,
+            retreat_dx_s: -0.196,
+            retreat_dy_s: -0.160,
+            skill_dx_s: 0.196,
+            skill_dy_s: 0.160,
+            button_radius_s: 0.052,
             dir_drag_s: 0.180,
         }
     }
@@ -510,6 +511,10 @@ pub fn resolve_tile_center(
 }
 
 /// 优先从精确 3D 投影表解析选中干员侧视角 (`view_side`) 下的 `(row, col)` 中心点，供技能/撤退轮盘锚定。
+///
+/// 为什么对左侧干员施加 `x >= act_x0 + 0.56 * act_w` 相机平移下限：
+/// 明日方舟点选已部署干员时左侧会滑出半屏干员信息卡（占左 0..42%），游戏相机会自动右移使被选干员的
+/// 技能/撤退菱形中心保持在画面 `>= 56%` 处不被遮挡（实机 `0-1 (3,1)` 实测 `1347.9 / 2400 = 0.5616`）。
 pub fn resolve_tile_side_center(
     layout: &ScreenLayout,
     grid: &GridSpec,
@@ -517,15 +522,20 @@ pub fn resolve_tile_side_center(
     row: u8,
     col: u8,
 ) -> Option<(f32, f32)> {
-    if let Some(table) = proj {
+    let base = if let Some(table) = proj {
         if table.matches_frame(layout.frame_w, layout.frame_h) {
-            if let Some(pt) = table.tile_side_center(row, col) {
-                return Some(pt);
-            }
-            return table.tile_center(row, col);
+            table
+                .tile_side_center(row, col)
+                .or_else(|| table.tile_center(row, col))
+        } else {
+            tile_center(layout, grid, row, col)
         }
-    }
-    tile_center(layout, grid, row, col)
+    } else {
+        tile_center(layout, grid, row, col)
+    }?;
+    let fw = layout.frame_w.max(1) as f32;
+    let min_x = ((layout.act_x0 as f32) + 0.56 * (layout.act_w as f32)) / fw;
+    sanitize_norm(base.0.max(min_x).min(SAFE_TOUCH_MAX), base.1)
 }
 
 /// 优先从精确 3D 投影表解析 `(row, col)` 包围盒；仅当未挂载或帧尺寸不匹配时回退至 `GridSpec` 梯形插值。
