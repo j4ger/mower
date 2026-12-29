@@ -4,7 +4,11 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import dev.j4ger.mower.CombatExecMode
+import dev.j4ger.mower.CombatModelStatus
+import dev.j4ger.mower.MowerPrefs
 import dev.j4ger.mower.RuntimeBus
+import dev.j4ger.mower.WorkMode
 import dev.j4ger.mower.accessibility.MowerAccessibilityService
 import dev.j4ger.mower.capture.CaptureService
 
@@ -49,6 +53,47 @@ class ControlReceiver : BroadcastReceiver() {
                 RuntimeBus.update { it.copy(uiShadowMode = false, message = "影子模式已关闭（恢复自动执行）") }
                 CaptureService.reloadFarm()
             }
+            "combat_on" -> {
+                RuntimeBus.update { it.copy(workMode = WorkMode.COMBAT_AI, message = "已切换至实时作战 AI 模式") }
+                MowerPrefs.saveConfig(context, RuntimeBus.state.value)
+                CaptureService.syncCombatMode()
+                RuntimeBus.log("CLI：切换工作模式 → COMBAT_AI")
+            }
+            "combat_off" -> {
+                MowerAccessibilityService.instance?.cancelPendingGestures()
+                RuntimeBus.update { it.copy(workMode = WorkMode.DAILY, message = "已切回常规日常模式") }
+                MowerPrefs.saveConfig(context, RuntimeBus.state.value)
+                CaptureService.syncCombatMode()
+                RuntimeBus.log("CLI：切换工作模式 → DAILY")
+            }
+            "combat_dry_run" -> {
+                MowerAccessibilityService.instance?.cancelPendingGestures()
+                RuntimeBus.update { it.copy(combatExecMode = CombatExecMode.DRY_RUN, message = "作战已切至只读预演") }
+                MowerPrefs.saveConfig(context, RuntimeBus.state.value)
+                CaptureService.syncCombatMode()
+                RuntimeBus.log("CLI：作战执行档位 → DRY_RUN")
+            }
+            "combat_takeover" -> {
+                if (s.combatModelStatus == CombatModelStatus.NOT_IMPORTED) {
+                    Log.w(TAG, "combat_takeover rejected: model status is NOT_IMPORTED")
+                    RuntimeBus.log("CLI：拒绝切入接管（尚未导入模型或启用演示后端）")
+                } else {
+                    RuntimeBus.update { it.copy(combatExecMode = CombatExecMode.TAKEOVER, message = "作战已切至主动接管") }
+                    MowerPrefs.saveConfig(context, RuntimeBus.state.value)
+                    CaptureService.syncCombatMode()
+                    RuntimeBus.log("CLI：作战执行档位 → TAKEOVER")
+                }
+            }
+            "combat_ghost_on" -> {
+                RuntimeBus.update { it.copy(combatGhostOverlay = true) }
+                MowerPrefs.saveConfig(context, RuntimeBus.state.value)
+                RuntimeBus.log("CLI：开启战术幽灵覆层")
+            }
+            "combat_ghost_off" -> {
+                RuntimeBus.update { it.copy(combatGhostOverlay = false) }
+                MowerPrefs.saveConfig(context, RuntimeBus.state.value)
+                RuntimeBus.log("CLI：关闭战术幽灵覆层")
+            }
             "sanity" -> {
                 val v = intent.getIntExtra("value", 30)
                 RuntimeBus.update { it.copy(sanityInput = v.coerceIn(0, 999)) }
@@ -78,12 +123,14 @@ class ControlReceiver : BroadcastReceiver() {
             }
             "status" -> Log.i(
                 TAG,
-                "status: capturing=${s.capturing} farm=${s.farmMode} available=${s.farmAvailable} " +
+                "status: capturing=${s.capturing} mode=${s.workMode} combatExec=${s.combatExecMode} " +
+                    "combatModel=${s.combatModelStatus} ghost=${s.combatGhostOverlay} " +
+                    "farm=${s.farmMode} available=${s.farmAvailable} " +
                     "backend=${s.assetSummary.ifEmpty { "-" }} task=${s.activeTaskLabel.ifEmpty { "-" }}(${s.taskIndex + 1}/${s.taskTotal}) " +
                     "phase=${s.farmPhase} round=${s.farmRound}/${s.maxRounds} sanity=${s.farmSanity} " +
                     "screen=${s.lastScreen ?: "UNKNOWN"} attentions=${s.attentions.size} interactive=${s.interactive} " +
                     "hidden=${s.targetHidden} frames=${s.framesProcessed} taps=${s.tapsDispatched} " +
-                    "stop=${s.stopReason ?: "-"} msg=${s.message}",
+                    "gesture=${s.lastGestureStatus} stop=${s.stopReason ?: "-"} msg=${s.message}",
             )
             "screen" -> Log.i(
                 TAG,

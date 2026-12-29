@@ -109,6 +109,18 @@ class PipelineDriver(
         return tick.screen?.takeIf { it.isNotEmpty() }
     }
 
+    /**
+     * 仅复用 `MowerUIEncoder` 高危红线探查（供作战 AI 模式借用 1 帧零延迟付费/账户页熔断，不触发日常任务）。
+     * 调用方需配合 [buildDangerWatchPlanJson] 构造的影子引擎使用。
+     */
+    fun probeDangerShadow(frame: ByteArray, width: Int, height: Int): Pair<Boolean, String?> {
+        val eng = engine ?: return false to null
+        val tick = eng.onFrame(frame, width.toUInt(), height.toUInt(), System.currentTimeMillis().toULong())
+        val screen = tick.screen?.takeIf { it.isNotEmpty() }
+        val isDanger = tick.cancelPending || screen?.startsWith("danger_") == true
+        return isDanger to screen
+    }
+
     private fun handle(tick: EngineTick) {
         val prev = lastTick
         lastTick = tick
@@ -162,6 +174,12 @@ class PipelineDriver(
 
         /** Rust 核心版本号（由 UniFFI 顶层函数导出，供面板顶栏展示）。 */
         val coreVersion: String by lazy { uniffi.mower_core.coreVersion() }
+
+        /** 构造仅做高危页红线检测的零任务影子计划（供作战 AI 模式安全门控复用）。 */
+        fun buildDangerWatchPlanJson(): String = JSONObject()
+            .put("tasks", JSONArray())
+            .put("shadow_mode", true)
+            .toString()
 
         /** 根据当前 [RuntimeState] 组装供 Rust `DailyPlan` 反序列化的 JSON。 */
         fun buildPlanJson(s: RuntimeState): String {

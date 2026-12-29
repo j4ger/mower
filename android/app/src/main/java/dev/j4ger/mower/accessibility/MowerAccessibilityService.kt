@@ -9,6 +9,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
@@ -18,10 +19,18 @@ import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import dev.j4ger.mower.BorderMode
+import dev.j4ger.mower.CombatExecMode
+import dev.j4ger.mower.CombatHudState
+import dev.j4ger.mower.CombatModelStatus
 import dev.j4ger.mower.MainActivity
+import dev.j4ger.mower.MowerPrefs
 import dev.j4ger.mower.RuntimeBus
 import dev.j4ger.mower.RuntimeState
+import dev.j4ger.mower.WorkMode
 import dev.j4ger.mower.capture.CaptureService
+import dev.j4ger.mower.capture.DisplayViewportMeta
+import dev.j4ger.mower.overlay.TacticalGhostView
+import uniffi.mower_core.GestureStep
 import kotlin.random.Random
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -49,6 +58,13 @@ class MowerAccessibilityService : AccessibilityService() {
     /** 主线程 Handler：overlay View 操作统一回到主线程执行。 */
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    @Volatile
+    private var destroyed = false
+
+    /** 多步作战手势执行器（带 token 取消、API 26+ 防卡死抬指与预演硬件锁）。 */
+    private lateinit var gestureExecutor: GestureExecutor
+
+    private var ghostView: TacticalGhostView? = null
     private var controlsView: View? = null
     private var controlsParams: WindowManager.LayoutParams? = null
     private var snappedRight = true
@@ -57,6 +73,7 @@ class MowerAccessibilityService : AccessibilityService() {
     private var pillLabelView: TextView? = null
     private var miniBar: LinearLayout? = null
     private var pauseButton: TextView? = null
+    private var combatModeButton: TextView? = null
     private var miniBarHide: Runnable? = null
     private val touchSlop by lazy { android.view.ViewConfiguration.get(this).scaledTouchSlop }
     private var breathAnimator: ValueAnimator? = null
@@ -66,21 +83,43 @@ class MowerAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        gestureExecutor = GestureExecutor(
+            service = this,
+            injectHandler = injectHandler,
+            onHumanInterrupt = { reason ->
+                Log.w(TAG, "human interrupt from GestureExecutor: $reason")
+                CaptureService.onHumanTouchInterrupt()
+            },
+        )
         addOverlay()
         setBorder(RuntimeBus.state.value.border)
-        // 球的颜色/文字随运行状态走（阶段、暂停、停机），订阅一次即可
+        // 球的颜色/文字与覆层开关随主运行态走，订阅一次即可
         uiScope.launch {
-            RuntimeBus.state.collect { refreshBall(it) }
+            RuntimeBus.state.collect { state ->
+                ghostView?.setDisplayOptions(state.combatGhostOverlay, state.combatShowGrid)
+                refreshBall(state, RuntimeBus.combatHud.value)
+            }
+        }
+        // 高频作战 HUD 独立订阅，实时驱动全屏幽灵覆层与胶囊意图短标
+        uiScope.launch {
+            RuntimeBus.combatHud.collect { hud ->
+                ghostView?.render(hud)
+                val state = RuntimeBus.state.value
+                if (state.workMode == WorkMode.COMBAT_AI) {
+                    refreshBall(state, hud)
+                }
+            }
         }
         RuntimeBus.update { it.copy(accessibilityReady = true, message = "无障碍通道就绪") }
         Log.i(TAG, "accessibility service connected")
     }
 
-    /** 跟踪前台包名（游戏拉起后等待前台可见；plan §3.1）。 */
+    /** 跟踪前台包名（事件驱动实时推送给 CaptureService，消除轮询延迟）。 */
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val pkg = event?.packageName?.toString() ?: return
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             currentPackage = pkg
+            onForegroundPackageChanged?.invoke(pkg)
         }
     }
 
@@ -95,6 +134,7 @@ class MowerAccessibilityService : AccessibilityService() {
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
         mainHandler.post {
+            if (destroyed) return@post
             removeOverlay()
             addOverlay()
             setBorder(RuntimeBus.state.value.border)
@@ -116,7 +156,12 @@ class MowerAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        destroyed = true
+        mainHandler.removeCallbacksAndMessages(null)
         uiScope.cancel()
+        if (::gestureExecutor.isInitialized) {
+            gestureExecutor.cancelAll("service_destroy")
+        }
         removeOverlay()
         // MIUI 重绑服务时会先连新实例再销毁旧实例，此时旧实例的 onDestroy
         // 若无条件清状态，会把新实例刚置上的 readiness 抹掉（真机表现：
@@ -131,20 +176,46 @@ class MowerAccessibilityService : AccessibilityService() {
 
     // ---------- 输入注入 ----------
 
+    /** 统一为普通注入动作打上 [GestureExecutor.ACTION_MSG_TOKEN]，确保取消时不误删 1ms 抬指保护消息。 */
+    private fun postInjectAction(delayMs: Long, action: () -> Unit) {
+        val uptimeMs = SystemClock.uptimeMillis() + delayMs.coerceAtLeast(0L)
+        injectHandler.postAtTime(Runnable { action() }, GestureExecutor.ACTION_MSG_TOKEN, uptimeMs)
+    }
+
     /** 点击（屏幕坐标）。动作前 80–300ms 随机延迟。 */
     fun tap(x: Int, y: Int) {
         val delay = Random.nextLong(80L, 300L)
-        injectHandler.postDelayed({ dispatchTap(x, y) }, delay)
+        postInjectAction(delay) { dispatchTap(x, y) }
     }
 
     /** 调试通道用：立即注入，无随机延迟。 */
     fun tapNow(x: Int, y: Int) {
-        injectHandler.post { dispatchTap(x, y) }
+        postInjectAction(0L) { dispatchTap(x, y) }
     }
 
-    /** INTERACTIVE 态（plan §4.2）：取消所有已排队未执行的手势。 */
-    fun cancelPendingGestures() {
-        injectHandler.removeCallbacksAndMessages(null)
+    /** 执行作战 AI 下发的多步手势序列（内含双重预演硬锁、冷却底线与防卡死抬指）。 */
+    fun dispatchCombatSteps(
+        steps: List<GestureStep>,
+        meta: DisplayViewportMeta,
+        dryRun: Boolean,
+        logDryRun: Boolean = true,
+    ): Boolean {
+        if (destroyed || !::gestureExecutor.isInitialized) return false
+        return gestureExecutor.execute(steps, meta, dryRun, logDryRun)
+    }
+
+    /**
+     * 安全铁律取消路径：仅清除带 [GestureExecutor.ACTION_MSG_TOKEN] 的普通手势消息，
+     * 随后通知 [GestureExecutor] 作废令牌并在注入线程补发 1ms 悬空抬指，同时抹除幽灵覆层。
+     */
+    fun cancelPendingGestures(reason: String = "cancel_pending_gestures") {
+        injectHandler.removeCallbacksAndMessages(GestureExecutor.ACTION_MSG_TOKEN)
+        if (::gestureExecutor.isInitialized) {
+            gestureExecutor.cancelAll(reason)
+        }
+        if (!destroyed) {
+            mainHandler.post { if (!destroyed) ghostView?.clearIntent() }
+        }
     }
 
     /** 系统返回键（脱轨恢复/弹窗关闭，plan §7.4 通用守则）。 */
@@ -161,7 +232,7 @@ class MowerAccessibilityService : AccessibilityService() {
     }
 
     fun globalBack() {
-        injectHandler.post {
+        postInjectAction(0L) {
             val ok = performGlobalAction(GLOBAL_ACTION_BACK)
             Log.i(TAG, "global back dispatched=$ok")
         }
@@ -170,7 +241,7 @@ class MowerAccessibilityService : AccessibilityService() {
     /** 滑动（屏幕坐标）。动作前 80–300ms 随机延迟。 */
     fun swipe(x0: Int, y0: Int, x1: Int, y1: Int, durationMs: UInt) {
         val delay = Random.nextLong(80L, 300L)
-        injectHandler.postDelayed({
+        postInjectAction(delay) {
             val path = android.graphics.Path().apply { moveTo(x0.toFloat(), y0.toFloat()); lineTo(x1.toFloat(), y1.toFloat()) }
             val gesture = android.accessibilityservice.GestureDescription.Builder()
                 .addStroke(
@@ -181,7 +252,7 @@ class MowerAccessibilityService : AccessibilityService() {
                 .build()
             val ok = dispatchGesture(gesture, null, null)
             Log.i(TAG, "swipe($x0,$y0→$x1,$y1) dispatched=$ok")
-        }, delay)
+        }
     }
 
     private fun dispatchTap(x: Int, y: Int) {
@@ -217,9 +288,13 @@ class MowerAccessibilityService : AccessibilityService() {
     }
 
     private fun applyCutout(params: WindowManager.LayoutParams) {
-        if (android.os.Build.VERSION.SDK_INT >= 28) {
+        // LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS 仅在 API 30+ 存在，API 28–29 必须用 SHORT_EDGES
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
             params.layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        } else if (android.os.Build.VERSION.SDK_INT >= 28) {
+            params.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
     }
 
@@ -243,19 +318,40 @@ class MowerAccessibilityService : AccessibilityService() {
     }
 
     private fun addOverlay() {
+        if (destroyed) return
         val wm = getSystemService(WindowManager::class.java) ?: return
 
-        // 单窗口：状态胶囊（球 + 操作条，初始收起）
+        // 1. 底层全屏只读幽灵覆层（必须先于悬浮胶囊添加，保证胶囊与快捷条始终位于最顶层；不加 FLAG_SECURE 以便调试排查）
+        val ghost = TacticalGhostView(this)
+        val curState = RuntimeBus.state.value
+        ghost.setDisplayOptions(curState.combatGhostOverlay, curState.combatShowGrid)
+        ghost.render(RuntimeBus.combatHud.value)
+        val ghostParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            overlayFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE),
+            PixelFormat.TRANSLUCENT,
+        ).also { applyCutout(it) }
+        runCatching {
+            wm.addView(ghost, ghostParams)
+            ghostView = ghost
+        }.onFailure { Log.e(TAG, "ghost overlay failed: ${it.message}") }
+
+        // 2. 顶层状态胶囊（球 + 操作条，初始收起；附带 FLAG_WATCH_OUTSIDE_TOUCH 监听人工触屏介入）
         val root = buildControls()
         controlsView = root
-        val (sw, sh) = screenSize()
+        val (_, sh) = screenSize()
         val (rightSide, by) = savedBallPosition(sh)
         snappedRight = rightSide
         controlsParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            overlayFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL),
+            overlayFlags(
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+            ),
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or if (snappedRight) Gravity.END else Gravity.START
@@ -264,7 +360,7 @@ class MowerAccessibilityService : AccessibilityService() {
         }.also { applyCutout(it) }
         runCatching { wm.addView(root, controlsParams) }
             .onFailure { Log.e(TAG, "controls overlay failed: ${it.message}") }
-        refreshBall(RuntimeBus.state.value)
+        refreshBall(curState, RuntimeBus.combatHud.value)
     }
 
     private fun removeOverlay() {
@@ -274,11 +370,15 @@ class MowerAccessibilityService : AccessibilityService() {
         miniBarHide = null
         val wm = getSystemService(WindowManager::class.java) ?: return
         controlsView?.let { runCatching { wm.removeView(it) } }
+        ghostView?.let { runCatching { wm.removeView(it) } }
+        ghostView = null
         controlsView = null
         pillContainer = null
         statusDotView = null
         pillLabelView = null
         miniBar = null
+        pauseButton = null
+        combatModeButton = null
     }
 
     /**
@@ -295,6 +395,13 @@ class MowerAccessibilityService : AccessibilityService() {
             // 为圆角胶囊的阴影留出透明边距，避免 WindowManager WRAP_CONTENT 切出方形硬边
             val pad = (6 * dp).toInt()
             setPadding(pad, pad, pad, pad)
+            // 监听窗口外触屏（ACTION_OUTSIDE）：仅在作战接管态且非本服务合成手势窗口内触发人工接管打断
+            setOnTouchListener { _, event ->
+                if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                    handleOutsideHumanTouch()
+                }
+                false
+            }
         }
 
         val bar = LinearLayout(this).apply {
@@ -307,6 +414,13 @@ class MowerAccessibilityService : AccessibilityService() {
             setPadding(padH, padV, padH, padV)
             visibility = View.GONE
         }
+        // 作战 AI 专属快捷切换键（预演/接管），日常模式自动隐藏保持界面极简
+        combatModeButton = circleActionButton("预", BTN_BG_DRY_RUN, BTN_FG_DRY_RUN, "切换预演或接管") {
+            toggleCombatExecMode()
+        }.apply {
+            visibility = if (RuntimeBus.state.value.workMode == WorkMode.COMBAT_AI) View.VISIBLE else View.GONE
+        }
+        bar.addView(combatModeButton)
         pauseButton = circleActionButton("❚❚", BTN_BG_NEUTRAL, BTN_FG_DARK, "暂停或继续") { togglePause() }
         bar.addView(pauseButton)
         bar.addView(circleActionButton("↗", BTN_BG_NEUTRAL, BTN_FG_DARK, "打开除草机") { openPanel() })
@@ -572,6 +686,45 @@ class MowerAccessibilityService : AccessibilityService() {
         }.onFailure { Log.w(TAG, "open panel failed: ${it.message}") }
     }
 
+    /** 人工触屏接管检测：在主动接管期间一旦用户手指点中屏幕任意位置，立即让权暂停并取消在途手势。 */
+    private fun handleOutsideHumanTouch() {
+        val s = RuntimeBus.state.value
+        if (!s.capturing || s.interactive) return
+        if (s.workMode != WorkMode.COMBAT_AI || s.combatExecMode != CombatExecMode.TAKEOVER) return
+        if (!s.combatInterruptOnTouch) return
+        if (::gestureExecutor.isInitialized && gestureExecutor.isWithinSyntheticTouchWindow()) return
+        Log.i(TAG, "ACTION_OUTSIDE detected during TAKEOVER → human interrupt")
+        CaptureService.onHumanTouchInterrupt()
+    }
+
+    /** 悬浮快捷条切换作战「预演 / 接管」档位（无模型时禁止切入接管）。 */
+    private fun toggleCombatExecMode() {
+        val cur = RuntimeBus.state.value
+        val next = if (cur.combatExecMode == CombatExecMode.DRY_RUN) {
+            if (cur.combatModelStatus == CombatModelStatus.NOT_IMPORTED) {
+                RuntimeBus.log("尚未导入作战模型或开启演示后端，保持预演模式")
+                hideMiniBar()
+                return
+            }
+            CombatExecMode.TAKEOVER
+        } else {
+            CombatExecMode.DRY_RUN
+        }
+        if (next == CombatExecMode.DRY_RUN) {
+            cancelPendingGestures()
+        }
+        RuntimeBus.update {
+            it.copy(
+                combatExecMode = next,
+                message = if (next == CombatExecMode.DRY_RUN) "作战已切回只读预演" else "作战已切换至主动接管",
+            )
+        }
+        MowerPrefs.saveConfig(this, RuntimeBus.state.value)
+        CaptureService.syncCombatMode()
+        RuntimeBus.log("悬浮条切换作战执行档位 → ${if (next == CombatExecMode.DRY_RUN) "预演" else "接管"}")
+        hideMiniBar()
+    }
+
     private fun stopBot() {
         hideMiniBar()
         RuntimeBus.log("悬浮球：停止捕获")
@@ -579,7 +732,8 @@ class MowerAccessibilityService : AccessibilityService() {
     }
 
     /** 胶囊色彩与文案随运行态实时同步：待机态自动隐藏，不打扰手机日常使用与设置页。 */
-    private fun refreshBall(state: RuntimeState) {
+    private fun refreshBall(state: RuntimeState, hud: CombatHudState = RuntimeBus.combatHud.value) {
+        if (destroyed) return
         val root = controlsView ?: return
         val pill = pillContainer ?: return
         val dot = statusDotView ?: return
@@ -592,6 +746,20 @@ class MowerAccessibilityService : AccessibilityService() {
             return
         }
         root.visibility = View.VISIBLE
+
+        val isCombat = state.workMode == WorkMode.COMBAT_AI
+        combatModeButton?.apply {
+            visibility = if (isCombat) View.VISIBLE else View.GONE
+            if (isCombat) {
+                val isDry = state.combatExecMode == CombatExecMode.DRY_RUN
+                text = if (isDry) "预" else "控"
+                setTextColor(if (isDry) BTN_FG_DRY_RUN else BTN_FG_TAKEOVER)
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(if (isDry) BTN_BG_DRY_RUN else BTN_BG_TAKEOVER)
+                }
+            }
+        }
 
         when {
             state.border == BorderMode.FAIL_SAFE -> {
@@ -607,6 +775,23 @@ class MowerAccessibilityService : AccessibilityService() {
                 pill.background = surfacePillDrawable(PILL_BG_WARN)
                 label.setTextColor(PILL_TEXT_WARN)
                 label.text = "暂停"
+            }
+            isCombat -> {
+                val isDry = state.combatExecMode == CombatExecMode.DRY_RUN
+                dot.visibility = View.VISIBLE
+                dot.background = dotDrawable(if (isDry) BORDER_CYAN else BORDER_GREEN)
+                pill.background = surfacePillDrawable(
+                    PILL_BG_RUN,
+                    if (isDry) Color.argb(80, 14, 165, 233) else Color.argb(80, 16, 185, 129),
+                )
+                label.setTextColor(PILL_TEXT_RUN)
+                val modeTag = if (isDry) "预演" else "接管"
+                val intentShort = hud.badgeText.trim().take(8)
+                label.text = if (intentShort.isNotEmpty() && intentShort != "待机") {
+                    "$modeTag · $intentShort"
+                } else {
+                    modeTag
+                }
             }
             else -> {
                 dot.visibility = View.VISIBLE
@@ -652,8 +837,9 @@ class MowerAccessibilityService : AccessibilityService() {
     }
 
     fun setBorder(mode: BorderMode) {
+        if (destroyed) return
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post { setBorder(mode) }
+            mainHandler.post { if (!destroyed) setBorder(mode) }
             return
         }
         val pill = pillContainer
@@ -665,7 +851,7 @@ class MowerAccessibilityService : AccessibilityService() {
             addOverlay()
         }
         startStateAnimation(mode)
-        refreshBall(RuntimeBus.state.value)
+        refreshBall(RuntimeBus.state.value, RuntimeBus.combatHud.value)
     }
 
     companion object {
@@ -679,6 +865,7 @@ class MowerAccessibilityService : AccessibilityService() {
         private const val KEY_BALL_Y = "ball_y"
         private const val LONG_PRESS_MS = 480L
         private val BORDER_GREEN = Color.rgb(16, 185, 129)
+        private val BORDER_CYAN = Color.rgb(14, 165, 233)
         private val BORDER_AMBER = Color.rgb(245, 158, 11)
         private val BORDER_RED = Color.rgb(239, 68, 68)
 
@@ -694,6 +881,10 @@ class MowerAccessibilityService : AccessibilityService() {
         private val BAR_BG_WHITE = Color.argb(248, 255, 255, 255)
         private val BTN_BG_NEUTRAL = Color.rgb(241, 245, 249)
         private val BTN_FG_DARK = Color.rgb(15, 23, 42)
+        private val BTN_BG_DRY_RUN = Color.rgb(224, 242, 254)
+        private val BTN_FG_DRY_RUN = Color.rgb(3, 105, 161)
+        private val BTN_BG_TAKEOVER = Color.rgb(209, 250, 229)
+        private val BTN_FG_TAKEOVER = Color.rgb(4, 120, 87)
         private val BTN_BG_DANGER = Color.rgb(254, 226, 226)
         private val BTN_FG_DANGER = Color.rgb(220, 38, 38)
 
@@ -705,5 +896,9 @@ class MowerAccessibilityService : AccessibilityService() {
         @Volatile
         var currentPackage: String? = null
             private set
+
+        /** 事件驱动前台包名变更回调（供 CaptureService 实现 <10ms 切后台挂起与重同步）。 */
+        @Volatile
+        var onForegroundPackageChanged: ((String) -> Unit)? = null
     }
 }

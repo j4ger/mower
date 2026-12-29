@@ -7,6 +7,41 @@ import kotlinx.coroutines.flow.update
 /** 状态边框四态（plan §4.1）。DETOUR/FAIL_SAFE 为 M5 降级链预留位。 */
 enum class BorderMode { IDLE, MOWING, DETOUR, FAIL_SAFE }
 
+/** 主工作模式：常规全日常流水线 / 实时作战 AI。 */
+enum class WorkMode { DAILY, COMBAT_AI }
+
+/** 作战策略模型资产就绪度。 */
+enum class CombatModelStatus { NOT_IMPORTED, DEMO_MOCK, V7_INT8_READY }
+
+/** 作战执行模式：只读幽灵预演（零触控硬锁） / 主动接管控制。 */
+enum class CombatExecMode { DRY_RUN, TAKEOVER }
+
+/** 归一化屏幕矩形 [0, 1]（供幽灵覆层与校准预览共用，UI 层不直接依赖 UniFFI 类型）。 */
+data class NormRectUi(val x0: Float, val y0: Float, val x1: Float, val y1: Float)
+
+/** 归一化有向箭头 (x1, y1) -> (x2, y2)。 */
+data class NormArrowUi(val x1: Float, val y1: Float, val x2: Float, val y2: Float)
+
+/** 实时作战幽灵覆层与遥测投影（高频 4fps 更新，独立于主 RuntimeState 避免触发整屏 Compose 重组）。 */
+data class CombatHudState(
+    val active: Boolean = false,
+    val dryRun: Boolean = true,
+    val backendTag: String = "演示模式",
+    val fps: Float = 0f,
+    val latencyMs: Float = 0f,
+    val trialIdx: Int = 1,
+    val badgeText: String = "待机",
+    val confidence: Float = 0f,
+    val tileBox: NormRectUi? = null,
+    val dockBox: NormRectUi? = null,
+    val dragArrow: NormArrowUi? = null,
+    val dirVector: NormArrowUi? = null,
+    val radialTarget: NormRectUi? = null,
+    val failSafeReason: String? = null,
+    val calibrationPreviewActive: Boolean = false,
+    val timestampMs: Long = 0L,
+)
+
 /** 事件流水行（调试页 / CLI events 用）。 */
 data class LogLine(val at: Long, val text: String)
 
@@ -107,6 +142,26 @@ data class RuntimeState(
     val lastDumpPath: String = "",
     /** 事件流水（环形，保留最近 RuntimeBus.MAX_EVENTS 条）。 */
     val events: List<LogLine> = emptyList(),
+    /** 主工作模式（日常 / 实时作战 AI）。 */
+    val workMode: WorkMode = WorkMode.DAILY,
+    /** 作战策略 ONNX 模型探测状态。 */
+    val combatModelStatus: CombatModelStatus = CombatModelStatus.NOT_IMPORTED,
+    /** 作战策略后端摘要（如模型大小 / Demo 说明）。 */
+    val combatModelInfo: String = "",
+    /** 作战执行档位：默认仅预演（DRY_RUN），防冷启动误接管。 */
+    val combatExecMode: CombatExecMode = CombatExecMode.DRY_RUN,
+    /** 跨试次保留递归记忆 h_mem（重启关卡不清空战术记忆）。 */
+    val combatRetryMemory: Boolean = false,
+    /** 是否绘制全屏战术幽灵覆层。 */
+    val combatGhostOverlay: Boolean = true,
+    /** 是否叠加 16:9 参考校准网格。 */
+    val combatShowGrid: Boolean = false,
+    /** 预演模式下是否记录虚拟手势校验日志（绝不触发真实触控）。 */
+    val combatLogDryRunGestures: Boolean = true,
+    /** 检测到人工触屏时是否立即暂停并取消在途手势。 */
+    val combatInterruptOnTouch: Boolean = true,
+    /** 最近一次手势执行/预演状态摘要。 */
+    val lastGestureStatus: String = "—",
 )
 
 object RuntimeBus {
@@ -116,9 +171,22 @@ object RuntimeBus {
     private val _state = MutableStateFlow(RuntimeState())
     val state: StateFlow<RuntimeState> = _state
 
+    private val _combatHud = MutableStateFlow(CombatHudState())
+    val combatHud: StateFlow<CombatHudState> = _combatHud
+
     /** 原子读改写：捕获线程 / 注入线程 / 主线程并发更新时不丢字段。 */
     fun update(transform: (RuntimeState) -> RuntimeState) {
         _state.update(transform)
+    }
+
+    /** 原子更新作战 HUD 覆层与遥测态（独立 StateFlow，隔离高频帧刷新）。 */
+    fun updateCombatHud(transform: (CombatHudState) -> CombatHudState) {
+        _combatHud.update(transform)
+    }
+
+    /** 瞬间清空作战 HUD（切后台、人工打断、熔断或停机时调用）。 */
+    fun clearCombatHud() {
+        _combatHud.value = CombatHudState()
     }
 
     /** 追加事件流水（调试页与 CLI events 命令共用）。 */
@@ -154,6 +222,7 @@ fun statusGlyph(s: RuntimeState): String = when {
     s.border == BorderMode.FAIL_SAFE -> "停"
     s.interactive -> "缓"
     !s.capturing -> "待"
+    s.workMode == WorkMode.COMBAT_AI -> if (s.combatExecMode == CombatExecMode.DRY_RUN) "演" else "战"
     s.statusGlyphCore.isNotEmpty() -> s.statusGlyphCore
     s.farmPhase == "wait" -> "战"
     s.farmPhase == "dismiss" -> "结"

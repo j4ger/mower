@@ -3,11 +3,16 @@ package dev.j4ger.mower.ui
 import android.content.Intent
 import android.os.Build
 import android.provider.Settings
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +26,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -37,6 +43,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -52,6 +59,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -67,6 +75,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -74,20 +83,25 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.j4ger.mower.AttentionUi
 import dev.j4ger.mower.BorderMode
+import dev.j4ger.mower.CombatExecMode
+import dev.j4ger.mower.CombatModelStatus
 import dev.j4ger.mower.GameLauncher
 import dev.j4ger.mower.MainActivity
 import dev.j4ger.mower.MowerPrefs
 import dev.j4ger.mower.RuntimeBus
 import dev.j4ger.mower.RuntimeState
 import dev.j4ger.mower.TaskReportUi
+import dev.j4ger.mower.WorkMode
+import dev.j4ger.mower.accessibility.MowerAccessibilityService
 import dev.j4ger.mower.capture.CaptureService
+import dev.j4ger.mower.core.CombatModelStore
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 private val QUICK_STAGES = listOf("" to "上次", "1-7" to "1-7", "CE-6" to "CE-6", "LS-6" to "LS-6", "AP-5" to "AP-5")
 
-private enum class ActiveSheet { NONE, PLAN, RECORDS, SETTINGS }
+private enum class ActiveSheet { NONE, PLAN, RECORDS, SETTINGS, COMBAT_CALIBRATION }
 
 /**
  * 极简单屏 Material You 主控台：
@@ -100,6 +114,7 @@ fun RunScreen(onOpenDebug: () -> Unit) {
     val activity = context as? MainActivity
     val state by RuntimeBus.state.collectAsState()
     var activeSheet by remember { mutableStateOf(ActiveSheet.NONE) }
+    var calibrationHint by remember { mutableStateOf<String?>(null) }
 
     val running = state.capturing && !state.interactive && state.stopHint == null
     val paused = state.interactive
@@ -108,6 +123,19 @@ fun RunScreen(onOpenDebug: () -> Unit) {
     val saveAndUpdate: ((RuntimeState) -> RuntimeState) -> Unit = { transform ->
         RuntimeBus.update(transform)
         MowerPrefs.saveConfig(context)
+    }
+
+    // 作战 AI 配置变更需同步通知捕获服务刷新策略后端与覆盖层状态
+    val saveAndSyncCombat: ((RuntimeState) -> RuntimeState) -> Unit = { transform ->
+        RuntimeBus.update(transform)
+        MowerPrefs.saveConfig(context)
+        CaptureService.syncCombatMode()
+    }
+
+    // 安全铁律：降级预演或退回日常时先零延迟取消无障碍队列全部在途手势，再同步后端状态
+    val cancelAndSyncCombat: ((RuntimeState) -> RuntimeState) -> Unit = { transform ->
+        MowerAccessibilityService.instance?.cancelPendingGestures()
+        saveAndSyncCombat(transform)
     }
 
     Scaffold(
@@ -174,7 +202,7 @@ fun RunScreen(onOpenDebug: () -> Unit) {
                     paused = paused,
                     finished = finished,
                     onStart = {
-                        if (state.farmMode) activity?.startFarming()
+                        if (state.workMode == WorkMode.COMBAT_AI || state.farmMode) activity?.startFarming()
                         else activity?.startProjectionFlow()
                     },
                     onPause = { CaptureService.enterInteractive() },
@@ -221,18 +249,81 @@ fun RunScreen(onOpenDebug: () -> Unit) {
                 }
 
                 when {
+                    running && state.workMode == WorkMode.COMBAT_AI -> CombatRunningHeroCard(
+                        state = state,
+                        onDropToDryRun = {
+                            cancelAndSyncCombat { it.copy(combatExecMode = CombatExecMode.DRY_RUN) }
+                        },
+                    )
                     running -> RunningHeroCard(state)
-                    paused -> PausedHeroCard(state)
+                    paused -> PausedHeroCard(
+                        state = state,
+                        onDropToDryRun = {
+                            cancelAndSyncCombat { it.copy(combatExecMode = CombatExecMode.DRY_RUN) }
+                        },
+                    )
                     finished -> FinishedHeroCard(
                         state = state,
                         onOpenRecords = { activeSheet = ActiveSheet.RECORDS },
                         onOpenDebug = onOpenDebug,
                     )
-                    else -> IdleHeroCard(
-                        state = state,
-                        onSelectStage = { code -> saveAndUpdate { it.copy(targetStage = code) } },
-                        onOpenPlan = { activeSheet = ActiveSheet.PLAN },
-                    )
+                    else -> {
+                        // 渐进披露主卡：日常态保持零干扰，仅展开实验入口卡；切入 AI 作战时平滑切换为策略主卡
+                        AnimatedContent(
+                            targetState = state.workMode,
+                            transitionSpec = {
+                                (fadeIn(tween(200)) + slideInVertically(tween(220)) { it / 16 })
+                                    .togetherWith(fadeOut(tween(150)))
+                            },
+                            label = "workModeHero",
+                        ) { mode ->
+                            when (mode) {
+                                WorkMode.DAILY -> Column(
+                                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                                ) {
+                                    IdleHeroCard(
+                                        state = state,
+                                        onSelectStage = { code -> saveAndUpdate { it.copy(targetStage = code) } },
+                                        onOpenPlan = { activeSheet = ActiveSheet.PLAN },
+                                    )
+                                    CombatAiCompactCard(
+                                        state = state,
+                                        onToggleCombatAi = { enabled ->
+                                            val updater = if (enabled) saveAndSyncCombat else cancelAndSyncCombat
+                                            updater {
+                                                it.copy(
+                                                    workMode = if (enabled) WorkMode.COMBAT_AI else WorkMode.DAILY,
+                                                )
+                                            }
+                                        },
+                                    )
+                                }
+                                WorkMode.COMBAT_AI -> CombatAiHeroCard(
+                                    state = state,
+                                    onBackToDaily = {
+                                        cancelAndSyncCombat { it.copy(workMode = WorkMode.DAILY) }
+                                    },
+                                    onSelectExecMode = { targetMode ->
+                                        if (targetMode == CombatExecMode.TAKEOVER &&
+                                            state.combatModelStatus == CombatModelStatus.NOT_IMPORTED
+                                        ) {
+                                            calibrationHint = "需导入 V7 模型或开启演示"
+                                            activeSheet = ActiveSheet.COMBAT_CALIBRATION
+                                        } else if (targetMode == CombatExecMode.DRY_RUN) {
+                                            cancelAndSyncCombat { it.copy(combatExecMode = targetMode) }
+                                        } else {
+                                            saveAndSyncCombat { it.copy(combatExecMode = targetMode) }
+                                        }
+                                    },
+                                    onUpdateCombatOption = saveAndSyncCombat,
+                                    onOpenCalibration = {
+                                        calibrationHint = null
+                                        activeSheet = ActiveSheet.COMBAT_CALIBRATION
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
 
                 if (state.attentions.isNotEmpty()) {
@@ -248,7 +339,10 @@ fun RunScreen(onOpenDebug: () -> Unit) {
     if (activeSheet != ActiveSheet.NONE) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
-            onDismissRequest = { activeSheet = ActiveSheet.NONE },
+            onDismissRequest = {
+                activeSheet = ActiveSheet.NONE
+                calibrationHint = null
+            },
             sheetState = sheetState,
             containerColor = MaterialTheme.colorScheme.background,
             shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
@@ -273,6 +367,32 @@ fun RunScreen(onOpenDebug: () -> Unit) {
                     },
                     onClose = { activeSheet = ActiveSheet.NONE },
                 )
+                ActiveSheet.COMBAT_CALIBRATION -> CombatCalibrationSheetContent(
+                    state = state,
+                    hint = calibrationHint,
+                    onImportModel = { activity?.launchImportCombatModel() },
+                    onEnableDemo = {
+                        CombatModelStore.enableDemoMode(context)
+                        calibrationHint = null
+                        CaptureService.syncCombatMode()
+                    },
+                    onUpdateOption = saveAndSyncCombat,
+                    onFlashOverlayPreview = { stepIdx ->
+                        activity?.triggerCalibrationOverlayPreview(stepIdx)
+                    },
+                    onStartSafeDryRun = {
+                        activeSheet = ActiveSheet.NONE
+                        calibrationHint = null
+                        activity?.startCombatSafeDryRun()
+                    },
+                    onOpenA11y = {
+                        activity?.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    },
+                    onClose = {
+                        activeSheet = ActiveSheet.NONE
+                        calibrationHint = null
+                    },
+                )
                 ActiveSheet.NONE -> Unit
             }
         }
@@ -289,16 +409,21 @@ private fun StatusDot(state: RuntimeState) {
         running -> MaterialTheme.colorScheme.primary
         else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
     }
-    val pulse = rememberInfiniteTransition(label = "dot").animateFloat(
-        initialValue = 0.35f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(1200), RepeatMode.Reverse),
-        label = "dotAlpha",
-    )
+    // 仅运行态挂载呼吸动画，待机/暂停态零帧回调以省电
+    val dotAlpha = if (running) {
+        rememberInfiniteTransition(label = "dot").animateFloat(
+            initialValue = 0.35f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(1200), RepeatMode.Reverse),
+            label = "dotAlpha",
+        ).value
+    } else {
+        1f
+    }
     Box(
         modifier = Modifier
             .size(9.dp)
-            .alpha(if (running) pulse.value else 1f)
+            .alpha(dotAlpha)
             .clip(CircleShape)
             .background(color),
     )
@@ -489,6 +614,453 @@ private fun IdleHeroCard(
     }
 }
 
+/**
+ * 日常模式下的极简 AI 作战入口卡（~68dp 高），保证常规日常界面零干扰，需要时一键展开实验面板。
+ */
+@Composable
+private fun CombatAiCompactCard(
+    state: RuntimeState,
+    onToggleCombatAi: (Boolean) -> Unit,
+) {
+    val subtitle = when (state.combatModelStatus) {
+        CombatModelStatus.NOT_IMPORTED -> "未导入模型 · 可预演联调"
+        CombatModelStatus.DEMO_MOCK -> "演示模式 · Mock 后端"
+        CombatModelStatus.V7_INT8_READY -> "V7 INT8 就绪"
+    }
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 68.dp)
+            .clip(RoundedCornerShape(24.dp))
+            .clickable { onToggleCombatAi(true) },
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "AI 作战",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    ExperimentalPill()
+                }
+                Text(
+                    subtitle,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Switch(
+                checked = state.workMode == WorkMode.COMBAT_AI,
+                onCheckedChange = onToggleCombatAi,
+            )
+        }
+    }
+}
+
+/** AI 作战渐进披露主卡：收敛模型状态、预演/接管双档切换、核心战术开关与离线校准入口。 */
+@Composable
+private fun CombatAiHeroCard(
+    state: RuntimeState,
+    onBackToDaily: () -> Unit,
+    onSelectExecMode: (CombatExecMode) -> Unit,
+    onUpdateCombatOption: ((RuntimeState) -> RuntimeState) -> Unit,
+    onOpenCalibration: () -> Unit,
+) {
+    val (modelTitle, modelDotColor) = when (state.combatModelStatus) {
+        CombatModelStatus.V7_INT8_READY -> "V7 INT8 就绪" to MaterialTheme.colorScheme.primary
+        CombatModelStatus.DEMO_MOCK -> "演示模式 · Mock 后端" to MaterialTheme.colorScheme.secondary
+        CombatModelStatus.NOT_IMPORTED -> "未导入模型 · 可预演联调" to MaterialTheme.colorScheme.tertiary
+    }
+    val modelSub = state.combatModelInfo.ifBlank { "点此导入 ONNX 模型或预览战术坐标系" }
+    val isTakeover = state.combatExecMode == CombatExecMode.TAKEOVER &&
+        state.combatModelStatus != CombatModelStatus.NOT_IMPORTED
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(28.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            // 顶栏：模式标题 + 实验标签 | 右侧返回日常
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "AI 作战",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    ExperimentalPill()
+                }
+                TextButton(
+                    onClick = onBackToDaily,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Text("返回日常", fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            // 模型包状态行：直达校准与模型管理抽屉
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable(onClick = onOpenCalibration),
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(9.dp)
+                            .clip(CircleShape)
+                            .background(modelDotColor),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            modelTitle,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            modelSub,
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Icon(
+                        Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        contentDescription = "模型管理",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            // 执行档位二选一胶囊分段器：观察预演（零触控）vs 接管作战（自动释放）
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    CombatExecSegment(
+                        title = "观察预演",
+                        subtitle = "仅画意图不点击",
+                        selected = !isTakeover,
+                        selectedContainer = MaterialTheme.colorScheme.secondary,
+                        selectedContent = MaterialTheme.colorScheme.onSecondary,
+                        onClick = { onSelectExecMode(CombatExecMode.DRY_RUN) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    CombatExecSegment(
+                        title = "接管作战",
+                        subtitle = "自动释放",
+                        selected = isTakeover,
+                        selectedContainer = MaterialTheme.colorScheme.primary,
+                        selectedContent = MaterialTheme.colorScheme.onPrimary,
+                        onClick = { onSelectExecMode(CombatExecMode.TAKEOVER) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            // 核心紧凑开关组
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                Column {
+                    GroupSwitchRow(
+                        title = "多轮试打记忆",
+                        checked = state.combatRetryMemory,
+                        onCheckedChange = { v -> onUpdateCombatOption { it.copy(combatRetryMemory = v) } },
+                    )
+                    GroupDivider()
+                    GroupSwitchRow(
+                        title = "战术意图覆盖层",
+                        checked = state.combatGhostOverlay,
+                        onCheckedChange = { v -> onUpdateCombatOption { it.copy(combatGhostOverlay = v) } },
+                    )
+                    GroupDivider()
+                    GroupSwitchRow(
+                        title = "触屏立即暂停",
+                        checked = state.combatInterruptOnTouch,
+                        onCheckedChange = { v -> onUpdateCombatOption { it.copy(combatInterruptOnTouch = v) } },
+                    )
+                }
+            }
+
+            // 底部校准入口
+            FilledTonalButton(
+                onClick = onOpenCalibration,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp),
+            ) {
+                Text(
+                    "预演校准与模型管理",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CombatExecSegment(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    selectedContainer: Color,
+    selectedContent: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val bg = if (selected) selectedContainer else Color.Transparent
+    val fg = if (selected) selectedContent else MaterialTheme.colorScheme.onSurfaceVariant
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(14.dp),
+        color = bg,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                title,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = fg,
+                maxLines = 1,
+            )
+            Text(
+                subtitle,
+                fontSize = 11.sp,
+                color = fg.copy(alpha = if (selected) 0.86f else 0.78f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ExperimentalPill() {
+    Surface(
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.tertiaryContainer,
+    ) {
+        Text(
+            "实验",
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onTertiaryContainer,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+        )
+    }
+}
+
+/**
+ * 作战 AI 运行态主卡：
+ * 为什么仅在本组件内订阅 [RuntimeBus.combatHud]：
+ * 作战 HUD 随推理帧 4fps 高频刷新，将订阅作用域锁死在这张卡内，避免驱动整个 RunScreen 重组。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CombatRunningHeroCard(
+    state: RuntimeState,
+    onDropToDryRun: () -> Unit,
+) {
+    val hud by RuntimeBus.combatHud.collectAsState()
+    val isDryRun = state.combatExecMode == CombatExecMode.DRY_RUN || hud.dryRun
+    val pillBg = if (isDryRun) MaterialTheme.colorScheme.secondaryContainer
+    else MaterialTheme.colorScheme.primaryContainer
+    val pillFg = if (isDryRun) MaterialTheme.colorScheme.onSecondaryContainer
+    else MaterialTheme.colorScheme.onPrimaryContainer
+    val confPct = (hud.confidence * 100f).toInt().coerceIn(0, 100)
+    val telemetry = String.format(Locale.US, "%.1f fps · %d%%", hud.fps, confPct)
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(28.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = pillBg,
+                ) {
+                    Text(
+                        if (isDryRun) "观察预演 · 不点击" else "接管作战",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = pillFg,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                    )
+                }
+                Text(
+                    telemetry,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            Text(
+                hud.badgeText.ifBlank { "观察战场中" },
+                style = MaterialTheme.typography.headlineLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (state.combatRetryMemory) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                    ) {
+                        Text(
+                            "第 ${hud.trialIdx.coerceAtLeast(1)} 轮试打",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        )
+                    }
+                }
+                if (hud.backendTag.isNotBlank()) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    ) {
+                        Text(
+                            hud.backendTag,
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        )
+                    }
+                }
+                // 接管态提供一键降级至观察预演，零延迟切断触控注入
+                if (!isDryRun) {
+                    FilterChip(
+                        selected = false,
+                        onClick = onDropToDryRun,
+                        label = {
+                            Text(
+                                "一键降为观察预演",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        },
+                        shape = CircleShape,
+                        border = null,
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            labelColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        ),
+                    )
+                }
+            }
+
+            if (state.lastGestureStatus.isNotBlank() && state.lastGestureStatus != "—") {
+                Text(
+                    state.lastGestureStatus,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            hud.failSafeReason?.takeIf { it.isNotBlank() }?.let { reason ->
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.Warning,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            reason,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun RunningHeroCard(state: RuntimeState) {
     val totalSteps = state.taskTotal.coerceAtLeast(1)
@@ -558,7 +1130,10 @@ private fun RunningHeroCard(state: RuntimeState) {
 }
 
 @Composable
-private fun PausedHeroCard(state: RuntimeState) {
+private fun PausedHeroCard(
+    state: RuntimeState,
+    onDropToDryRun: () -> Unit,
+) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(28.dp),
@@ -566,14 +1141,62 @@ private fun PausedHeroCard(state: RuntimeState) {
     ) {
         Column(
             modifier = Modifier.padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            if (state.workMode == WorkMode.COMBAT_AI) {
+                val isTakeover = state.combatExecMode == CombatExecMode.TAKEOVER
+                Surface(
+                    shape = CircleShape,
+                    color = if (isTakeover) MaterialTheme.colorScheme.primaryContainer
+                    else MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.72f),
+                ) {
+                    Text(
+                        if (isTakeover) "AI 作战 · 接管作战" else "AI 作战 · 观察预演",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (isTakeover) MaterialTheme.colorScheme.onPrimaryContainer
+                        else MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                }
+            }
             Text(
                 "已暂停",
                 style = MaterialTheme.typography.headlineMedium,
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
             )
-            if (state.activeTaskLabel.isNotEmpty()) {
+            if (state.workMode == WorkMode.COMBAT_AI) {
+                val reason = state.stopHint ?: state.message.takeIf { it.isNotBlank() }
+                if (!reason.isNullOrBlank()) {
+                    Text(
+                        reason,
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.82f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                // 切回主面板会自动进入 INTERACTIVE 暂停；在恢复前直接提供一键降级，避免误续接管
+                if (state.combatExecMode == CombatExecMode.TAKEOVER) {
+                    FilterChip(
+                        selected = false,
+                        onClick = onDropToDryRun,
+                        label = {
+                            Text(
+                                "降为观察预演",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        },
+                        shape = CircleShape,
+                        border = null,
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.85f),
+                            labelColor = MaterialTheme.colorScheme.onSurface,
+                        ),
+                    )
+                }
+            } else if (state.activeTaskLabel.isNotEmpty()) {
                 Text(
                     state.activeTaskLabel,
                     fontSize = 13.sp,
@@ -723,6 +1346,12 @@ private fun BottomPrimaryBar(
                 }
             }
             paused -> {
+                val resumeLabel = when {
+                    state.workMode != WorkMode.COMBAT_AI -> "继续除草"
+                    state.combatExecMode == CombatExecMode.DRY_RUN ||
+                        state.combatModelStatus == CombatModelStatus.NOT_IMPORTED -> "继续预演"
+                    else -> "继续接管"
+                }
                 Button(
                     onClick = onResume,
                     shape = CircleShape,
@@ -730,7 +1359,7 @@ private fun BottomPrimaryBar(
                 ) {
                     Icon(Icons.Rounded.PlayArrow, contentDescription = null)
                     Spacer(Modifier.width(6.dp))
-                    Text("继续除草", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    Text(resumeLabel, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                 }
                 FilledTonalButton(
                     onClick = onStop,
@@ -761,6 +1390,15 @@ private fun BottomPrimaryBar(
                 }
             }
             else -> {
+                val startLabel = when {
+                    state.workMode == WorkMode.COMBAT_AI -> {
+                        if (state.combatExecMode == CombatExecMode.DRY_RUN ||
+                            state.combatModelStatus == CombatModelStatus.NOT_IMPORTED
+                        ) "开始预演（不点屏）" else "接管作战"
+                    }
+                    state.farmMode -> "开始除草"
+                    else -> "开始捕获"
+                }
                 Button(
                     onClick = onStart,
                     shape = CircleShape,
@@ -769,7 +1407,7 @@ private fun BottomPrimaryBar(
                     Icon(Icons.Rounded.PlayArrow, contentDescription = null)
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        if (state.farmMode) "开始除草" else "开始捕获",
+                        startLabel,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,
                     )

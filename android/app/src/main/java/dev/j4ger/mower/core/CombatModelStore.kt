@@ -1,0 +1,145 @@
+package dev.j4ger.mower.core
+
+import android.content.Context
+import android.net.Uri
+import android.util.Log
+import dev.j4ger.mower.CombatModelStatus
+import dev.j4ger.mower.RuntimeBus
+import java.io.File
+import java.io.FileOutputStream
+import java.util.Locale
+
+/**
+ * 作战策略模型（v7 INT8 ONNX）存储与探测管理器。
+ *
+ * 为什么采用「外部覆盖目录优先 → 内部私有目录回落」双路径探测：
+ * - 开发联调期可通过 `adb push` 直接热替换到 `Android/data/.../files/models/combat_v7/combat.onnx`，免去重装或 SAF 选文件；
+ * - 生产真机通过系统文件选择器（SAF）导入时原子写入内部私有目录，确保进程崩溃或磁盘满时不残留半截损坏模型。
+ */
+object CombatModelStore {
+    private const val TAG = "Mower"
+
+    const val SUB_DIR = "models/combat_v7"
+    const val MODEL_FILE = "combat.onnx"
+
+    data class ProbeResult(
+        val status: CombatModelStatus,
+        val modelPath: String?,
+        val summary: String,
+    )
+
+    /** 探测设备上可用的作战模型：外部目录与内部 SAF 导入并存时，以修改时间更新者优先。 */
+    fun probe(context: Context): ProbeResult {
+        val app = context.applicationContext
+        val extFile = app.getExternalFilesDir(null)?.resolve(SUB_DIR)?.resolve(MODEL_FILE)
+            ?.takeIf { it.isFile && it.length() > 0L }
+        val intFile = File(app.filesDir, "$SUB_DIR/$MODEL_FILE")
+            .takeIf { it.isFile && it.length() > 0L }
+
+        // 若外部热替换与内部 SAF 导入同时存在，取 lastModified 更新者，保证新导入的模型立即生效
+        val chosen = when {
+            extFile != null && intFile != null -> {
+                if (intFile.lastModified() >= extFile.lastModified()) intFile to false else extFile to true
+            }
+            intFile != null -> intFile to false
+            extFile != null -> extFile to true
+            else -> null
+        }
+
+        if (chosen != null) {
+            val (file, isExternal) = chosen
+            val suffix = if (isExternal) "（外部热替换）" else ""
+            return ProbeResult(
+                status = CombatModelStatus.V7_INT8_READY,
+                modelPath = file.absolutePath,
+                summary = "v7 INT8 · ${formatSize(file.length())}$suffix",
+            )
+        }
+        return ProbeResult(
+            status = CombatModelStatus.NOT_IMPORTED,
+            modelPath = null,
+            summary = "未导入 ONNX 模型",
+        )
+    }
+
+    /**
+     * 从 SAF [uri] 原子导入 ONNX 模型到内部私有目录并刷新 [RuntimeBus]。
+     *
+     * 为什么先写 `.tmp` 再 `renameTo`：防止导入中途断电、用户取消或空间不足留下损坏的 `combat.onnx`，
+     * 避免下次启动被误判为已就绪却在 ORT Session 初始化时崩溃。
+     */
+    fun importOnnxFromUri(context: Context, uri: Uri): Result<ProbeResult> = runCatching {
+        val app = context.applicationContext
+        val dstDir = File(app.filesDir, SUB_DIR).apply { mkdirs() }
+        val tmpFile = File(dstDir, "$MODEL_FILE.tmp")
+        val dstFile = File(dstDir, MODEL_FILE)
+        var totalBytes = 0L
+        try {
+            val input = app.contentResolver.openInputStream(uri)
+                ?: throw IllegalArgumentException("无法读取所选文件")
+            input.use { stream ->
+                FileOutputStream(tmpFile).use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = stream.read(buf)
+                        if (read <= 0) break
+                        out.write(buf, 0, read)
+                        totalBytes += read
+                    }
+                    out.fd.sync()
+                }
+            }
+            if (totalBytes <= 0L) {
+                throw IllegalArgumentException("所选 ONNX 文件为空（0 字节）")
+            }
+            if (!tmpFile.renameTo(dstFile)) {
+                // 极少数 ROM 上同目录覆盖 rename 需先删除旧目标
+                if (dstFile.exists() && !dstFile.delete()) {
+                    throw IllegalStateException("无法替换既有模型文件")
+                }
+                if (!tmpFile.renameTo(dstFile)) {
+                    throw IllegalStateException("模型文件原子落盘失败")
+                }
+            }
+            // 显式刷新修改时间戳，保证本次 SAF 导入的新模型一定覆盖旧的外部目录热替换文件
+            runCatching { dstFile.setLastModified(System.currentTimeMillis()) }
+        } catch (e: Throwable) {
+            runCatching { tmpFile.delete() }
+            throw e
+        }
+
+        val result = ProbeResult(
+            status = CombatModelStatus.V7_INT8_READY,
+            modelPath = dstFile.absolutePath,
+            summary = "v7 INT8 · ${formatSize(totalBytes)}",
+        )
+        RuntimeBus.update {
+            it.copy(
+                combatModelStatus = result.status,
+                combatModelInfo = result.summary,
+            )
+        }
+        RuntimeBus.log("已导入作战模型：${result.summary}")
+        Log.i(TAG, "CombatModelStore imported ${dstFile.absolutePath} ($totalBytes bytes)")
+        result
+    }
+
+    /** 启用内置 Rust DemoHeuristic 离线联调模式（无需 ONNX 文件即可体验幽灵覆层与控制链路）。 */
+    fun enableDemoMode(context: Context) {
+        val summary = "Rust DemoHeuristic · 离线联调"
+        RuntimeBus.update {
+            it.copy(
+                combatModelStatus = CombatModelStatus.DEMO_MOCK,
+                combatModelInfo = summary,
+            )
+        }
+        RuntimeBus.log("作战策略已切换至演示后端：$summary")
+        Log.i(TAG, "CombatModelStore enabled demo mode (${context.packageName})")
+    }
+
+    private fun formatSize(bytes: Long): String = when {
+        bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+        bytes >= 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+        else -> "$bytes B"
+    }
+}

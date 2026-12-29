@@ -1,6 +1,7 @@
 package dev.j4ger.mower
 
 import android.content.Context
+import dev.j4ger.mower.core.CombatModelStore
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -26,6 +27,13 @@ object MowerPrefs {
     private const val K_THEME = "theme_mode"
     private const val K_DYNAMIC = "dynamic_color"
     private const val K_HISTORY = "run_history_json"
+    private const val K_WORK_MODE = "work_mode"
+    private const val K_COMBAT_EXEC = "combat_exec_mode"
+    private const val K_COMBAT_RETRY_MEM = "combat_retry_memory"
+    private const val K_COMBAT_GHOST = "combat_ghost_overlay"
+    private const val K_COMBAT_GRID = "combat_show_grid"
+    private const val K_COMBAT_LOG_DRY = "combat_log_dry_run_gestures"
+    private const val K_COMBAT_TOUCH_INT = "combat_interrupt_on_touch"
 
     @Volatile
     private var loaded = false
@@ -37,6 +45,19 @@ object MowerPrefs {
             if (loaded) return
             val p = context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
             val history = parseHistory(p.getString(K_HISTORY, null))
+            val probe = CombatModelStore.probe(context)
+            val savedWorkMode = runCatching {
+                WorkMode.valueOf(p.getString(K_WORK_MODE, WorkMode.DAILY.name) ?: WorkMode.DAILY.name)
+            }.getOrDefault(WorkMode.DAILY)
+            val rawExecMode = runCatching {
+                CombatExecMode.valueOf(p.getString(K_COMBAT_EXEC, CombatExecMode.DRY_RUN.name) ?: CombatExecMode.DRY_RUN.name)
+            }.getOrDefault(CombatExecMode.DRY_RUN)
+            // 安全冷启动防线：若本地无已导入的作战模型，强制从 TAKEOVER 自动降级为 DRY_RUN，避免无模型误接管
+            val safeExecMode = if (probe.status == CombatModelStatus.NOT_IMPORTED && rawExecMode == CombatExecMode.TAKEOVER) {
+                CombatExecMode.DRY_RUN
+            } else {
+                rawExecMode
+            }
             RuntimeBus.update { cur ->
                 cur.copy(
                     enableCheckinMissions = p.getBoolean(K_CHECKIN, cur.enableCheckinMissions),
@@ -51,6 +72,15 @@ object MowerPrefs {
                     themeMode = p.getString(K_THEME, cur.themeMode) ?: "system",
                     dynamicColor = p.getBoolean(K_DYNAMIC, cur.dynamicColor),
                     runHistory = history,
+                    workMode = savedWorkMode,
+                    combatModelStatus = probe.status,
+                    combatModelInfo = probe.summary,
+                    combatExecMode = safeExecMode,
+                    combatRetryMemory = p.getBoolean(K_COMBAT_RETRY_MEM, cur.combatRetryMemory),
+                    combatGhostOverlay = p.getBoolean(K_COMBAT_GHOST, cur.combatGhostOverlay),
+                    combatShowGrid = p.getBoolean(K_COMBAT_GRID, cur.combatShowGrid),
+                    combatLogDryRunGestures = p.getBoolean(K_COMBAT_LOG_DRY, cur.combatLogDryRunGestures),
+                    combatInterruptOnTouch = p.getBoolean(K_COMBAT_TOUCH_INT, cur.combatInterruptOnTouch),
                 )
             }
             loaded = true
@@ -72,6 +102,13 @@ object MowerPrefs {
             .putBoolean(K_REFILL, s.allowRefill)
             .putString(K_THEME, s.themeMode)
             .putBoolean(K_DYNAMIC, s.dynamicColor)
+            .putString(K_WORK_MODE, s.workMode.name)
+            .putString(K_COMBAT_EXEC, s.combatExecMode.name)
+            .putBoolean(K_COMBAT_RETRY_MEM, s.combatRetryMemory)
+            .putBoolean(K_COMBAT_GHOST, s.combatGhostOverlay)
+            .putBoolean(K_COMBAT_GRID, s.combatShowGrid)
+            .putBoolean(K_COMBAT_LOG_DRY, s.combatLogDryRunGestures)
+            .putBoolean(K_COMBAT_TOUCH_INT, s.combatInterruptOnTouch)
             .apply()
     }
 
