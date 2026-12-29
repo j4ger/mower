@@ -1,0 +1,29 @@
+==================== START v65b_moe28_28m EXT 241->400 ====================
+V6.5 INIT: v65_moe28 | Params: 28.53M | TrainStages: 119 (no tr_*) | LR: 0.0001 | AMP: torch.bfloat16
+V6.5 COMPILE: torch.compile(dynamic=True) verified & warmed up!
+V6.5 STAGE 1: loaded cached BC checkpoint /content/v65/out_v65b_moe28_28m/bc_pretrained.pt
+V6.5 RESUME: v65_moe28 from upd 241 -> 400
+[v65_moe28|PPO ] upd 241/400 diff=1.00 | sps= 105 (sim=42.3s opt=45.8s) | win= 26.2% 3*= 16.7% kill= 37.7% ret= -2.65 | act(D/S/R)=6.7/6.2/0.4% | vloss=1.509 ev=+0.95 kl=0.0038 sil=47
+[v65_moe28|PPO ] upd 250/400 diff=1.00 | sps= 260 (sim=18.6s opt=16.8s) | win= 48.4% 3*= 10.9% kill= 74.9% ret= +1.21 | act(D/S/R)=4.6/6.4/0.7% | vloss=1.489 ev=+0.94 kl=0.0040 sil=363
+[v65_moe28|PPO ] upd 260/400 diff=1.00 | sps= 217 (sim=18.0s opt=24.4s) | win= 50.0% 3*= 29.7% kill= 67.0% ret= +2.23 | act(D/S/R)=4.9/8.1/0.6% | vloss=1.239 ev=+0.96 kl=0.0027 sil=515
+[v65_moe28|PPO ] upd 270/400 diff=1.00 | sps= 179 (sim=18.0s opt=33.5s) | win= 46.9% 3*= 23.4% kill= 66.5% ret= +1.60 | act(D/S/R)=5.0/6.7/0.5% | vloss=1.361 ev=+0.94 kl=0.0037 sil=592
+[v65_moe28|PPO ] upd 280/400 diff=1.00 | sps= 264 (sim=17.3s opt=17.5s) | win= 43.8% 3*= 23.4% kill= 72.1% ret= +1.23 | act(D/S/R)=5.0/6.7/0.9% | vloss=1.439 ev=+0.94 kl=0.0036 sil=613
+  >>> [EVAL v65_moe28 upd 280 @100%stats] SEEN16: win=50% 3*=25% ret=+2.04 | U-V4(8): win=12% 3*=0% ret=-4.58 | U-NEW(8): win=25% ret=-3.14 | 2x0-V4: kill=21.1% | LOW3-4*: win=0% 3*=0% kill=25.0%
+[v65_moe28|PPO ] upd 290/400 diff=1.00 | sps= 248 (sim=19.0s opt=18.2s) | win= 50.0% 3*= 21.9% kill= 72.4% ret= +1.87 | act(D/S/R)=4.2/8.2/0.9% | vloss=1.420 ev=+0.92 kl=0.0023 sil=627
+[v65_moe28|PPO ] upd 300/400 diff=1.00 | sps= 161 (sim=19.5s opt=37.8s) | win= 50.0% 3*= 10.9% kill= 73.7% ret= +1.09 | act(D/S/R)=4.9/7.2/1.1% | vloss=1.285 ev=+0.94 kl=0.0030 sil=637
+[v65_moe28|PPO ] upd 310/400 diff=1.00 | sps= 286 (sim=19.8s opt=12.5s) | win= 46.9% 3*= 18.8% kill= 71.2% ret= +1.18 | act(D/S/R)=4.6/7.5/1.0% | vloss=1.496 ev=+0.94 kl=0.0023 sil=645
+[v65_moe28|PPO ] upd 320/400 diff=1.00 | sps= 300 (sim=18.1s opt=12.6s) | win= 53.1% 3*= 17.2% kill= 75.9% ret= +1.77 | act(D/S/R)=4.8/6.4/1.2% | vloss=1.674 ev=+0.91 kl=0.0030 sil=648
+  >>> [EVAL v65_moe28 upd 320 @100%stats] SEEN16: win=62% 3*=50% ret=+4.77 | U-V4(8): win=12% 3*=0% ret=-3.84 | U-NEW(8): win=0% ret=-5.83 | 2x0-V4: kill=20.0% | LOW3-4*: win=0% 3*=0% kill=31.1%
+[v65_moe28|PPO ] upd 330/400 diff=1.00 | sps= 171 (sim=18.7s opt=35.4s) | win= 39.1% 3*=  9.4% kill= 67.3% ret= -0.63 | act(D/S/R)=4.5/6.7/1.1% | vloss=1.378 ev=+0.93 kl=0.0029 sil=652
+[v65_moe28|PPO ] upd 340/400 diff=1.00 | sps= 278 (sim=18.2s opt=14.9s) | win= 48.4% 3*= 10.9% kill= 63.3% ret= +0.56 | act(D/S/R)=5.0/6.3/1.4% | vloss=1.377 ev=+0.95 kl=0.0037 sil=668
+[v65_moe28|PPO ] upd 350/400 diff=1.00 | sps= 165 (sim=18.0s opt=37.8s) | win= 43.8% 3*= 10.9% kill= 74.3% ret= +0.49 | act(D/S/R)=4.7/7.0/1.8% | vloss=1.280 ev=+0.93 kl=0.0050 sil=674
+[v65_moe28|PPO ] upd 360/400 diff=1.00 | sps= 286 (sim=18.5s opt=13.7s) | win= 46.9% 3*=  7.8% kill= 67.2% ret= +0.08 | act(D/S/R)=4.5/7.0/1.3% | vloss=1.529 ev=+0.93 kl=0.0028 sil=681
+  >>> [EVAL v65_moe28 upd 360 @100%stats] SEEN16: win=56% 3*=31% ret=+2.77 | U-V4(8): win=12% 3*=0% ret=-4.02 | U-NEW(8): win=0% ret=-5.87 | 2x0-V4: kill=25.6% | LOW3-4*: win=0% 3*=0% kill=32.9%
+[v65_moe28|PPO ] upd 370/400 diff=1.00 | sps= 282 (sim=17.1s opt=15.5s) | win= 48.4% 3*=  7.8% kill= 65.6% ret= +0.64 | act(D/S/R)=4.9/5.8/1.6% | vloss=1.376 ev=+0.94 kl=0.0019 sil=691
+[v65_moe28|PPO ] upd 380/400 diff=1.00 | sps= 293 (sim=18.1s opt=13.3s) | win= 50.0% 3*= 12.5% kill= 66.3% ret= +0.89 | act(D/S/R)=5.4/6.1/1.8% | vloss=1.454 ev=+0.92 kl=0.0029 sil=691
+[v65_moe28|PPO ] upd 390/400 diff=1.00 | sps= 189 (sim=18.1s opt=30.8s) | win= 64.1% 3*= 14.1% kill= 76.5% ret= +3.07 | act(D/S/R)=4.7/7.0/2.1% | vloss=1.257 ev=+0.94 kl=0.0034 sil=691
+[v65_moe28|PPO ] upd 400/400 diff=1.00 | sps= 230 (sim=18.2s opt=21.9s) | win= 54.7% 3*= 12.5% kill= 71.3% ret= +1.63 | act(D/S/R)=4.8/6.8/1.6% | vloss=1.321 ev=+0.92 kl=0.0037 sil=709
+  >>> [EVAL v65_moe28 upd 400 @100%stats] SEEN16: win=56% 3*=38% ret=+3.29 | U-V4(8): win=12% 3*=0% ret=-3.72 | U-NEW(8): win=25% ret=-1.86 | 2x0-V4: kill=25.4% | LOW3-4*: win=0% 3*=0% kill=28.7%
+[v65_moe28] Done in 19840.1s!
+==================== END v65b_moe28_28m EXT400 rc=0 in 126.8m ====================
+ALL V6.5 RUNS COMPLETE

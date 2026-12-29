@@ -199,9 +199,9 @@ def run_stage1_sequential_bc(
         if not episodes:
             continue
 
-        # Final 2 rounds use UNIFORM act5 weights so bc_anchor is 100% calibrated & unbiased!
+        # Balanced action weights (NO [1,1,1,1,1] collapse to 96% NOOP -> cures f=1110 AFK / 0-skill paralysis!)
         is_cal = (rnd > max(1, bc_rounds - 2)) and (bc_rounds >= 3)
-        w_vec = [1.0, 1.0, 1.0, 1.0, 1.0] if is_cal else [0.40, 2.0, 1.4, 1.6, 2.5]
+        w_vec = [0.22, 3.0, 2.4, 2.0, 3.2] if is_cal else [0.15, 4.0, 3.0, 2.5, 4.5]
         act5_w_t = torch.tensor(w_vec, device=device, dtype=torch.float32)
 
         frac = (rnd - 1) / max(1, bc_rounds)
@@ -212,10 +212,11 @@ def run_stage1_sequential_bc(
         policy.train()
         bc_losses, v_losses, act_accs, dep_accs = [], [], [], []
 
-        # Group episodes into parallel streams of size mb_chunks and march SEQUENTIALLY through time!
+        # Group episodes into parallel streams of size bc_mb (2x more grad steps/round!) and march SEQUENTIALLY!
+        bc_mb = max(2, min(mb_chunks, 8))
         obs_keys = list(episodes[0][0].keys())
-        for b_start in range(0, len(episodes), mb_chunks):
-            batch_eps = episodes[b_start : b_start + mb_chunks]
+        for b_start in range(0, len(episodes), bc_mb):
+            batch_eps = episodes[b_start : b_start + bc_mb]
             Bc = len(batch_eps)
             if Bc < 2:
                 continue
@@ -714,7 +715,8 @@ def main():
                             kl_a5 = _safe_kl(cur_a5, chk_anc_a5[:, mb]).mean()
                             kl_sl = (_safe_kl(cur_sl, chk_anc_sl[:, mb]) * is_a).sum() / is_a.sum().clamp(min=1.0)
                             kl_td = (_safe_kl(cur_td, chk_anc_td[:, mb]) * is_d).sum() / is_d.sum().clamp(min=1.0)
-                            loss = loss + kl_bc_coef * (kl_a5 + 0.5 * kl_sl + 0.5 * kl_td)
+                            # Anchor WHO (kl_sl) & WHERE/DIR (kl_td) strongly while keeping tempo (kl_a5) free for PPO!
+                            loss = loss + kl_bc_coef * (0.10 * kl_a5 + 0.8 * kl_sl + 0.8 * kl_td)
 
                 active_opt.zero_grad(set_to_none=True)
                 scaler.scale(loss).backward()
@@ -735,7 +737,9 @@ def main():
                         s_lp, _, s_val, s_vl, _, s_lb, _ = policy.eval_chunk(s_obs, s_act, s_done, s_h)
                         sil_adv = torch.clamp(s_ret - s_val.detach(), min=0.0, max=6.0)
                         pos_mask = (sil_adv > 1e-4)
-                        sil_pg = -(sil_adv * torch.clamp(s_lp, min=-15.0)).mean()
+                        # Weight decisive actions (Deploy/Skill/Retreat) 10x vs NOOP so 95% NOOP frames don't suppress actions!
+                        sil_act_w = torch.where(s_act[:, :, 0] > 0, 4.0, 0.4)
+                        sil_pg = -(sil_adv * sil_act_w * torch.clamp(s_lp, min=-15.0)).sum() / sil_act_w.sum().clamp(min=1.0)
                         # Only update Critic on SIL if s_ret > s_val (strictly upward anchor!)
                         if pos_mask.any():
                             sil_v = policy.value_head.loss(s_vl[pos_mask], s_ret[pos_mask])

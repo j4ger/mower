@@ -1,0 +1,120 @@
+
+==================== START v65b_deep_24m ====================
+V6.5 INIT: v65_deep | Params: 24.39M | TrainStages: 119 (no tr_*) | LR: 0.00015 | AMP: torch.bfloat16
+V6.5 COMPILE: torch.compile(dynamic=True) verified & warmed up!
+
+=== STAGE 1: SEQUENTIAL-TBPTT BC (12 rounds x 64 PBRS-aligned 3* human eps) ===
+W1228 15:45:13.087000 20798 torch/_inductor/utils.py:1806] [0/1_1] Not enough SMs to use max_autotune_gemm mode
+  [BC WGT  1/12] eps=64 (gen=19.4s opt=222.5s) | bc_loss=2.370 sym_vloss=1.490 | acc_all= 69.4% dep_rec= 87.9%
+  [BC WGT  2/12] eps=64 (gen=21.7s opt=50.6s) | bc_loss=2.415 sym_vloss=1.152 | acc_all= 69.4% dep_rec= 83.6%
+  [BC WGT  3/12] eps=64 (gen=16.5s opt=50.1s) | bc_loss=1.939 sym_vloss=1.197 | acc_all= 86.6% dep_rec=100.0%
+  [BC WGT  4/12] eps=64 (gen=14.8s opt=50.0s) | bc_loss=2.287 sym_vloss=1.082 | acc_all= 66.8% dep_rec=100.0%
+  [BC WGT  5/12] eps=64 (gen=15.0s opt=49.3s) | bc_loss=2.137 sym_vloss=1.131 | acc_all= 85.6% dep_rec=100.0%
+  [BC WGT  6/12] eps=64 (gen=16.7s opt=49.9s) | bc_loss=1.895 sym_vloss=1.110 | acc_all= 92.0% dep_rec=100.0%
+  [BC WGT  7/12] eps=64 (gen=13.5s opt=45.5s) | bc_loss=2.006 sym_vloss=0.985 | acc_all= 88.4% dep_rec=100.0%
+  [BC WGT  8/12] eps=64 (gen=14.5s opt=49.6s) | bc_loss=1.694 sym_vloss=1.089 | acc_all= 80.3% dep_rec=100.0%
+  [BC WGT  9/12] eps=64 (gen=15.4s opt=49.0s) | bc_loss=2.019 sym_vloss=1.123 | acc_all= 87.3% dep_rec=100.0%
+  [BC WGT 10/12] eps=64 (gen=15.9s opt=49.5s) | bc_loss=1.725 sym_vloss=1.107 | acc_all= 86.0% dep_rec=100.0%
+  [BC CAL 11/12] eps=64 (gen=17.7s opt=48.8s) | bc_loss=1.776 sym_vloss=0.942 | acc_all= 84.6% dep_rec= 96.0%
+  [BC CAL 12/12] eps=64 (gen=17.0s opt=51.6s) | bc_loss=1.743 sym_vloss=1.079 | acc_all= 92.8% dep_rec= 52.3%
+=== STAGE 1 COMPLETE | SIL pre-seeded (REAL stages + PBRS + real h_mem): {'stages_covered': 44, 'total_chunks': 424} ===
+  >>> [EVAL v65_deep upd 0 (PURE BC) @100%stats] SEEN16: win=6% 3*=0% ret=-7.41 | U-V4(8): win=0% 3*=0% ret=-8.09 | U-NEW(8): win=0% ret=-8.10 | 2x0-V4: kill=2.6% | LOW3-4*: win=0% kill=9.7%
+[v65_deep|WARM] upd   1/240 diff=0.80 | sps= 160 (sim=26.5s opt=31.0s) | win= 21.4% 3*= 19.0% kill= 29.9% ret= -3.53 | act(D/S/R)=6.7/5.2/0.3% | vloss=1.540 ev=+0.00 kl=0.0000 sil=424
+[v65_deep|WARM] upd   2/240 diff=0.80 | sps= 301 (sim=22.7s opt=7.9s) | win= 34.4% 3*= 15.6% kill= 51.6% ret= -1.10 | act(D/S/R)=5.3/5.5/0.5% | vloss=2.037 ev=-0.00 kl=0.0000 sil=424
+[v65_deep|WARM] upd   3/240 diff=0.80 | sps= 367 (sim=17.5s opt=7.6s) | win= 43.8% 3*= 32.8% kill= 60.3% ret= +1.14 | act(D/S/R)=5.0/6.1/0.4% | vloss=1.840 ev=+0.02 kl=0.0000 sil=424
+[v65_deep|WARM] upd   4/240 diff=0.80 | sps= 386 (sim=16.2s opt=7.7s) | win= 31.2% 3*= 15.6% kill= 45.2% ret= -1.70 | act(D/S/R)=5.5/5.1/0.4% | vloss=2.257 ev=+0.02 kl=0.0000 sil=424
+[v65_deep|WARM] upd   5/240 diff=0.80 | sps= 385 (sim=16.2s opt=7.8s) | win= 53.1% 3*= 34.4% kill= 64.6% ret= +2.66 | act(D/S/R)=5.4/5.4/0.5% | vloss=2.410 ev=+0.03 kl=0.0000 sil=424
+  >>> STAGE 2 CRITIC WARMUP DONE at upd 8 (ev=+0.23)! Entering Stage 3 PPO.
+[v65_deep|PPO ] upd  10/240 diff=0.80 | sps= 402 (sim=17.5s opt=5.4s) | win= 42.2% 3*= 20.3% kill= 57.8% ret= +0.10 | act(D/S/R)=4.9/6.7/0.4% | vloss=2.348 ev=+0.43 kl=0.0059 sil=424
+[v65_deep|PPO ] upd  20/240 diff=0.80 | sps= 195 (sim=16.7s opt=30.5s) | win= 43.8% 3*= 26.6% kill= 61.5% ret= +1.18 | act(D/S/R)=4.9/5.6/0.1% | vloss=2.204 ev=+0.79 kl=0.0073 sil=424
+[v65_deep|PPO ] upd  30/240 diff=0.80 | sps= 194 (sim=17.4s opt=30.2s) | win= 64.1% 3*= 45.3% kill= 74.4% ret= +5.00 | act(D/S/R)=4.6/6.7/0.1% | vloss=1.877 ev=+0.86 kl=0.0040 sil=424
+[v65_deep|PPO ] upd  40/240 diff=0.82 | sps= 353 (sim=16.9s opt=9.2s) | win= 51.6% 3*= 29.7% kill= 62.6% ret= +2.19 | act(D/S/R)=5.0/5.8/0.0% | vloss=1.993 ev=+0.86 kl=0.0039 sil=424
+  >>> [EVAL v65_deep upd 40 @100%stats] SEEN16: win=38% 3*=19% ret=-0.22 | U-V4(8): win=0% 3*=0% ret=-6.48 | U-NEW(8): win=0% ret=-6.71 | 2x0-V4: kill=13.4% | LOW3-4*: win=0% 3*=0% kill=21.6%
+[v65_deep|PPO ] upd  50/240 diff=0.83 | sps= 424 (sim=17.3s opt=4.4s) | win= 48.4% 3*= 28.1% kill= 64.6% ret= +1.99 | act(D/S/R)=4.6/5.9/0.1% | vloss=1.707 ev=+0.92 kl=0.0031 sil=424
+[v65_deep|PPO ] upd  60/240 diff=0.85 | sps= 337 (sim=16.9s opt=10.4s) | win= 43.8% 3*= 25.0% kill= 62.5% ret= +1.06 | act(D/S/R)=4.9/5.5/0.0% | vloss=1.865 ev=+0.87 kl=0.0060 sil=452
+[v65_deep|PPO ] upd  70/240 diff=0.87 | sps= 328 (sim=17.4s opt=10.7s) | win= 48.4% 3*= 23.4% kill= 62.6% ret= +1.39 | act(D/S/R)=4.6/6.4/0.6% | vloss=1.886 ev=+0.86 kl=0.0078 sil=690
+[v65_deep|PPO ] upd  80/240 diff=0.88 | sps= 298 (sim=16.7s opt=14.2s) | win= 45.3% 3*= 12.5% kill= 62.9% ret= +0.04 | act(D/S/R)=5.2/6.2/1.0% | vloss=1.885 ev=+0.81 kl=0.0050 sil=737
+  >>> [EVAL v65_deep upd 80 @100%stats] SEEN16: win=38% 3*=38% ret=+1.43 | U-V4(8): win=25% 3*=0% ret=-3.38 | U-NEW(8): win=12% ret=-3.91 | 2x0-V4: kill=14.2% | LOW3-4*: win=0% 3*=0% kill=28.5%
+[v65_deep|PPO ] upd  90/240 diff=0.90 | sps= 316 (sim=17.3s opt=11.9s) | win= 51.6% 3*= 31.2% kill= 67.6% ret= +2.56 | act(D/S/R)=4.7/7.4/0.6% | vloss=1.853 ev=+0.85 kl=0.0036 sil=766
+[v65_deep|PPO ] upd 100/240 diff=0.91 | sps= 328 (sim=16.6s opt=11.5s) | win= 39.1% 3*=  4.7% kill= 63.9% ret= -1.55 | act(D/S/R)=5.1/6.0/2.5% | vloss=2.006 ev=+0.80 kl=0.0072 sil=794
+[v65_deep|PPO ] upd 110/240 diff=0.93 | sps= 332 (sim=16.8s opt=11.0s) | win= 35.9% 3*=  3.1% kill= 58.1% ret= -1.94 | act(D/S/R)=5.4/7.2/1.8% | vloss=1.825 ev=+0.81 kl=0.0063 sil=799
+[v65_deep|PPO ] upd 120/240 diff=0.94 | sps= 341 (sim=17.0s opt=10.0s) | win= 59.4% 3*= 17.2% kill= 70.4% ret= +2.56 | act(D/S/R)=4.7/6.5/1.1% | vloss=1.617 ev=+0.91 kl=0.0033 sil=799
+  >>> [EVAL v65_deep upd 120 @100%stats] SEEN16: win=50% 3*=25% ret=+1.89 | U-V4(8): win=12% 3*=0% ret=-5.01 | U-NEW(8): win=0% ret=-6.64 | 2x0-V4: kill=24.6% | LOW3-4*: win=0% 3*=0% kill=30.3%
+[v65_deep|PPO ] upd 130/240 diff=0.96 | sps= 191 (sim=17.6s opt=30.7s) | win= 46.9% 3*=  1.6% kill= 71.1% ret= -0.35 | act(D/S/R)=4.8/5.5/2.3% | vloss=1.417 ev=+0.87 kl=0.0063 sil=801
+[v65_deep|PPO ] upd 140/240 diff=0.97 | sps= 190 (sim=17.8s opt=30.7s) | win= 57.8% 3*= 35.9% kill= 66.5% ret= +3.39 | act(D/S/R)=5.0/7.0/0.7% | vloss=1.517 ev=+0.86 kl=0.0046 sil=803
+[v65_deep|PPO ] upd 150/240 diff=0.99 | sps= 340 (sim=16.9s opt=10.3s) | win= 53.1% 3*=  6.2% kill= 68.3% ret= +1.45 | act(D/S/R)=4.9/6.6/1.3% | vloss=1.577 ev=+0.91 kl=0.0031 sil=807
+[v65_deep|PPO ] upd 160/240 diff=1.00 | sps= 296 (sim=17.2s opt=13.9s) | win= 48.4% 3*= 17.2% kill= 67.8% ret= +1.21 | act(D/S/R)=4.8/6.7/0.6% | vloss=1.479 ev=+0.93 kl=0.0021 sil=812
+  >>> [EVAL v65_deep upd 160 @100%stats] SEEN16: win=44% 3*=31% ret=+1.07 | U-V4(8): win=12% 3*=0% ret=-4.69 | U-NEW(8): win=12% ret=-4.65 | 2x0-V4: kill=16.3% | LOW3-4*: win=0% 3*=0% kill=27.5%
+[v65_deep|PPO ] upd 170/240 diff=1.00 | sps= 261 (sim=17.3s opt=18.0s) | win= 56.2% 3*= 31.2% kill= 67.6% ret= +3.01 | act(D/S/R)=5.1/7.1/0.7% | vloss=1.365 ev=+0.93 kl=0.0032 sil=823
+[v65_deep|PPO ] upd 180/240 diff=1.00 | sps= 190 (sim=17.5s opt=31.1s) | win= 45.3% 3*= 23.4% kill= 66.2% ret= +0.96 | act(D/S/R)=4.9/7.6/0.4% | vloss=1.344 ev=+0.92 kl=0.0018 sil=837
+[v65_deep|PPO ] upd 190/240 diff=1.00 | sps= 190 (sim=17.8s opt=30.8s) | win= 39.1% 3*= 18.8% kill= 56.8% ret= -0.37 | act(D/S/R)=5.1/6.9/0.4% | vloss=1.332 ev=+0.94 kl=0.0024 sil=847
+[v65_deep|PPO ] upd 200/240 diff=1.00 | sps= 191 (sim=17.9s opt=30.4s) | win= 45.3% 3*= 20.3% kill= 65.8% ret= +0.94 | act(D/S/R)=4.8/7.5/0.9% | vloss=1.329 ev=+0.94 kl=0.0038 sil=850
+  >>> [EVAL v65_deep upd 200 @100%stats] SEEN16: win=38% 3*=38% ret=+1.71 | U-V4(8): win=12% 3*=0% ret=-4.57 | U-NEW(8): win=12% ret=-4.01 | 2x0-V4: kill=15.0% | LOW3-4*: win=0% 3*=0% kill=31.6%
+[v65_deep|PPO ] upd 210/240 diff=1.00 | sps= 190 (sim=17.6s opt=31.0s) | win= 50.0% 3*= 17.2% kill= 69.8% ret= +1.25 | act(D/S/R)=4.8/6.8/0.6% | vloss=1.379 ev=+0.93 kl=0.0024 sil=850
+[v65_deep|PPO ] upd 220/240 diff=1.00 | sps= 193 (sim=17.1s opt=30.5s) | win= 53.1% 3*= 17.2% kill= 69.5% ret= +1.77 | act(D/S/R)=4.9/6.2/0.6% | vloss=1.302 ev=+0.94 kl=0.0032 sil=852
+[v65_deep|PPO ] upd 230/240 diff=1.00 | sps= 188 (sim=18.0s opt=30.9s) | win= 56.2% 3*= 26.6% kill= 74.3% ret= +2.96 | act(D/S/R)=4.6/7.1/0.8% | vloss=1.271 ev=+0.93 kl=0.0026 sil=852
+[v65_deep|PPO ] upd 240/240 diff=1.00 | sps= 438 (sim=17.2s opt=3.8s) | win= 45.3% 3*= 29.7% kill= 69.6% ret= +1.54 | act(D/S/R)=4.9/7.0/0.5% | vloss=1.404 ev=+0.95 kl=0.0031 sil=855
+  >>> [EVAL v65_deep upd 240 @100%stats] SEEN16: win=62% 3*=31% ret=+4.32 | U-V4(8): win=12% 3*=12% ret=-3.19 | U-NEW(8): win=12% ret=-5.06 | 2x0-V4: kill=23.4% | LOW3-4*: win=0% 3*=0% kill=29.4%
+[v65_deep] Done in 10046.7s!
+==================== END v65b_deep_24m rc=0 in 185.5m ====================
+
+==================== START v65b_moe28_28m ====================
+V6.5 INIT: v65_moe28 | Params: 28.53M | TrainStages: 119 (no tr_*) | LR: 0.00015 | AMP: torch.bfloat16
+W1228 18:49:50.883000 66350 torch/_inductor/utils.py:1806] [0/0_1] Not enough SMs to use max_autotune_gemm mode
+V6.5 COMPILE: torch.compile(dynamic=True) verified & warmed up!
+
+=== STAGE 1: SEQUENTIAL-TBPTT BC (12 rounds x 64 PBRS-aligned 3* human eps) ===
+  [BC WGT  1/12] eps=64 (gen=19.5s opt=224.8s) | bc_loss=2.373 sym_vloss=1.490 | acc_all= 69.6% dep_rec= 94.1%
+  [BC WGT  2/12] eps=64 (gen=21.3s opt=52.3s) | bc_loss=2.406 sym_vloss=1.157 | acc_all= 68.6% dep_rec= 96.2%
+  [BC WGT  3/12] eps=64 (gen=16.7s opt=51.5s) | bc_loss=1.941 sym_vloss=1.198 | acc_all= 86.5% dep_rec=100.0%
+  [BC WGT  4/12] eps=64 (gen=15.2s opt=52.1s) | bc_loss=2.271 sym_vloss=1.083 | acc_all= 66.9% dep_rec=100.0%
+  [BC WGT  5/12] eps=64 (gen=14.9s opt=50.1s) | bc_loss=2.133 sym_vloss=1.136 | acc_all= 86.2% dep_rec=100.0%
+  [BC WGT  6/12] eps=64 (gen=16.7s opt=51.0s) | bc_loss=1.907 sym_vloss=1.112 | acc_all= 92.0% dep_rec=100.0%
+  [BC WGT  7/12] eps=64 (gen=14.4s opt=46.8s) | bc_loss=2.010 sym_vloss=0.986 | acc_all= 88.4% dep_rec=100.0%
+  [BC WGT  8/12] eps=64 (gen=14.0s opt=50.4s) | bc_loss=1.681 sym_vloss=1.090 | acc_all= 80.3% dep_rec=100.0%
+  [BC WGT  9/12] eps=64 (gen=15.7s opt=49.5s) | bc_loss=2.021 sym_vloss=1.125 | acc_all= 87.3% dep_rec=100.0%
+  [BC WGT 10/12] eps=64 (gen=16.7s opt=50.9s) | bc_loss=1.720 sym_vloss=1.102 | acc_all= 86.0% dep_rec=100.0%
+  [BC CAL 11/12] eps=64 (gen=18.0s opt=47.7s) | bc_loss=1.799 sym_vloss=0.939 | acc_all= 87.7% dep_rec= 90.7%
+  [BC CAL 12/12] eps=64 (gen=17.4s opt=51.3s) | bc_loss=1.750 sym_vloss=1.064 | acc_all= 94.5% dep_rec= 42.0%
+=== STAGE 1 COMPLETE | SIL pre-seeded (REAL stages + PBRS + real h_mem): {'stages_covered': 44, 'total_chunks': 424} ===
+  >>> [EVAL v65_moe28 upd 0 (PURE BC) @100%stats] SEEN16: win=0% 3*=0% ret=-8.46 | U-V4(8): win=0% 3*=0% ret=-8.43 | U-NEW(8): win=0% ret=-8.45 | 2x0-V4: kill=0.5% | LOW3-4*: win=0% kill=3.8%
+[v65_moe28|WARM] upd   1/240 diff=0.80 | sps=  71 (sim=61.4s opt=68.3s) | win= 19.0% 3*= 14.3% kill= 29.1% ret= -4.05 | act(D/S/R)=6.6/5.2/0.3% | vloss=1.557 ev=-0.00 kl=0.0000 sil=424
+[v65_moe28|WARM] upd   2/240 diff=0.80 | sps= 209 (sim=36.0s opt=8.1s) | win= 40.6% 3*= 23.4% kill= 55.7% ret= +0.36 | act(D/S/R)=5.2/5.8/0.5% | vloss=1.940 ev=+0.02 kl=0.0000 sil=424
+[v65_moe28|WARM] upd   3/240 diff=0.80 | sps= 344 (sim=18.8s opt=8.1s) | win= 32.8% 3*= 18.8% kill= 57.4% ret= -0.74 | act(D/S/R)=5.1/6.3/0.4% | vloss=1.922 ev=+0.03 kl=0.0000 sil=424
+[v65_moe28|WARM] upd   4/240 diff=0.80 | sps= 368 (sim=17.1s opt=8.0s) | win= 42.2% 3*= 26.6% kill= 56.5% ret= +0.71 | act(D/S/R)=5.3/5.6/0.5% | vloss=2.217 ev=+0.01 kl=0.0000 sil=424
+[v65_moe28|WARM] upd   5/240 diff=0.80 | sps= 367 (sim=17.1s opt=8.0s) | win= 39.1% 3*= 29.7% kill= 60.8% ret= +0.73 | act(D/S/R)=5.3/5.4/0.6% | vloss=2.203 ev=+0.05 kl=0.0000 sil=424
+  >>> STAGE 2 CRITIC WARMUP DONE at upd 8 (ev=+0.21)! Entering Stage 3 PPO.
+[v65_moe28|PPO ] upd  10/240 diff=0.80 | sps= 287 (sim=18.1s opt=14.0s) | win= 48.4% 3*= 35.9% kill= 66.1% ret= +2.30 | act(D/S/R)=5.3/5.7/0.4% | vloss=2.303 ev=+0.25 kl=0.0066 sil=424
+[v65_moe28|PPO ] upd  20/240 diff=0.80 | sps= 301 (sim=17.2s opt=13.4s) | win= 64.1% 3*= 43.8% kill= 75.3% ret= +5.11 | act(D/S/R)=5.0/5.6/0.1% | vloss=2.024 ev=+0.84 kl=0.0064 sil=424
+[v65_moe28|PPO ] upd  30/240 diff=0.80 | sps= 169 (sim=18.3s opt=36.2s) | win= 60.9% 3*= 35.9% kill= 72.1% ret= +3.99 | act(D/S/R)=4.9/6.2/0.0% | vloss=1.902 ev=+0.84 kl=0.0046 sil=424
+[v65_moe28|PPO ] upd  40/240 diff=0.82 | sps= 172 (sim=17.6s opt=36.1s) | win= 45.3% 3*= 31.2% kill= 66.6% ret= +1.65 | act(D/S/R)=4.3/7.0/0.0% | vloss=1.858 ev=+0.88 kl=0.0031 sil=424
+  >>> [EVAL v65_moe28 upd 40 @100%stats] SEEN16: win=38% 3*=25% ret=+0.32 | U-V4(8): win=0% 3*=0% ret=-6.85 | U-NEW(8): win=0% ret=-6.93 | 2x0-V4: kill=14.0% | LOW3-4*: win=0% 3*=0% kill=21.4%
+[v65_moe28|PPO ] upd  50/240 diff=0.83 | sps= 170 (sim=18.7s opt=35.5s) | win= 45.3% 3*= 29.7% kill= 65.7% ret= +1.42 | act(D/S/R)=4.8/6.7/0.1% | vloss=1.717 ev=+0.90 kl=0.0049 sil=424
+[v65_moe28|PPO ] upd  60/240 diff=0.85 | sps= 215 (sim=17.8s opt=25.1s) | win= 42.2% 3*= 29.7% kill= 62.3% ret= +1.22 | act(D/S/R)=4.8/6.8/0.1% | vloss=1.833 ev=+0.89 kl=0.0050 sil=468
+[v65_moe28|PPO ] upd  70/240 diff=0.87 | sps= 241 (sim=18.1s opt=20.1s) | win= 37.5% 3*=  6.2% kill= 66.3% ret= -0.93 | act(D/S/R)=5.1/6.5/1.2% | vloss=2.067 ev=+0.80 kl=0.0083 sil=713
+[v65_moe28|PPO ] upd  80/240 diff=0.88 | sps= 171 (sim=18.1s opt=35.6s) | win= 53.1% 3*= 34.4% kill= 69.6% ret= +2.94 | act(D/S/R)=5.0/6.5/0.4% | vloss=1.499 ev=+0.89 kl=0.0042 sil=776
+  >>> [EVAL v65_moe28 upd 80 @100%stats] SEEN16: win=38% 3*=38% ret=+0.65 | U-V4(8): win=12% 3*=0% ret=-4.50 | U-NEW(8): win=0% ret=-6.28 | 2x0-V4: kill=26.0% | LOW3-4*: win=0% 3*=0% kill=35.0%
+[v65_moe28|PPO ] upd  90/240 diff=0.90 | sps= 221 (sim=17.6s opt=24.1s) | win= 39.1% 3*= 21.9% kill= 62.0% ret= +0.30 | act(D/S/R)=4.9/7.3/0.4% | vloss=1.531 ev=+0.91 kl=0.0046 sil=821
+[v65_moe28|PPO ] upd 100/240 diff=0.91 | sps= 285 (sim=18.9s opt=13.4s) | win= 39.1% 3*= 18.8% kill= 61.0% ret= -0.19 | act(D/S/R)=4.6/6.9/0.9% | vloss=1.692 ev=+0.92 kl=0.0048 sil=826
+[v65_moe28|PPO ] upd 110/240 diff=0.93 | sps= 298 (sim=17.7s opt=13.2s) | win= 46.9% 3*=  6.2% kill= 67.6% ret= -0.15 | act(D/S/R)=5.0/6.5/1.8% | vloss=1.901 ev=+0.87 kl=0.0050 sil=830
+[v65_moe28|PPO ] upd 120/240 diff=0.94 | sps= 233 (sim=17.8s opt=21.8s) | win= 31.2% 3*= 12.5% kill= 62.5% ret= -1.29 | act(D/S/R)=4.9/6.9/1.1% | vloss=1.564 ev=+0.89 kl=0.0040 sil=841
+  >>> [EVAL v65_moe28 upd 120 @100%stats] SEEN16: win=44% 3*=44% ret=+2.50 | U-V4(8): win=12% 3*=12% ret=-3.58 | U-NEW(8): win=12% ret=-3.69 | 2x0-V4: kill=18.1% | LOW3-4*: win=0% 3*=0% kill=24.3%
+[v65_moe28|PPO ] upd 130/240 diff=0.96 | sps= 167 (sim=18.5s opt=36.9s) | win= 26.6% 3*= 18.8% kill= 51.7% ret= -1.61 | act(D/S/R)=5.0/7.1/0.3% | vloss=1.373 ev=+0.93 kl=0.0033 sil=847
+[v65_moe28|PPO ] upd 140/240 diff=0.97 | sps= 188 (sim=17.8s opt=31.3s) | win= 35.9% 3*= 14.1% kill= 57.3% ret= -1.14 | act(D/S/R)=5.2/6.5/0.9% | vloss=1.484 ev=+0.92 kl=0.0043 sil=859
+[v65_moe28|PPO ] upd 150/240 diff=0.99 | sps= 170 (sim=18.3s opt=35.7s) | win= 48.4% 3*= 21.9% kill= 67.2% ret= +1.54 | act(D/S/R)=4.7/6.1/1.2% | vloss=1.498 ev=+0.89 kl=0.0036 sil=859
+[v65_moe28|PPO ] upd 160/240 diff=1.00 | sps= 261 (sim=18.4s opt=17.0s) | win= 53.1% 3*=  7.8% kill= 65.6% ret= +0.68 | act(D/S/R)=5.2/6.4/1.6% | vloss=1.578 ev=+0.92 kl=0.0060 sil=859
+  >>> [EVAL v65_moe28 upd 160 @100%stats] SEEN16: win=56% 3*=38% ret=+3.25 | U-V4(8): win=12% 3*=12% ret=-3.72 | U-NEW(8): win=0% ret=-6.59 | 2x0-V4: kill=19.5% | LOW3-4*: win=12% 3*=0% kill=40.1%
+[v65_moe28|PPO ] upd 170/240 diff=1.00 | sps= 188 (sim=18.5s opt=30.4s) | win= 46.9% 3*=  7.8% kill= 70.9% ret= +0.51 | act(D/S/R)=5.2/6.3/1.6% | vloss=1.397 ev=+0.90 kl=0.0041 sil=859
+[v65_moe28|PPO ] upd 180/240 diff=1.00 | sps= 281 (sim=18.3s opt=14.5s) | win= 48.4% 3*= 14.1% kill= 68.1% ret= +1.02 | act(D/S/R)=5.3/6.0/1.8% | vloss=1.559 ev=+0.93 kl=0.0028 sil=865
+[v65_moe28|PPO ] upd 190/240 diff=1.00 | sps= 225 (sim=17.5s opt=23.4s) | win= 54.7% 3*= 23.4% kill= 70.6% ret= +2.36 | act(D/S/R)=5.0/6.7/1.4% | vloss=1.261 ev=+0.94 kl=0.0035 sil=865
+[v65_moe28|PPO ] upd 200/240 diff=1.00 | sps= 168 (sim=19.0s opt=35.9s) | win= 48.4% 3*= 17.2% kill= 67.2% ret= +1.15 | act(D/S/R)=4.6/7.4/1.1% | vloss=1.384 ev=+0.90 kl=0.0027 sil=865
+  >>> [EVAL v65_moe28 upd 200 @100%stats] SEEN16: win=44% 3*=38% ret=+2.21 | U-V4(8): win=12% 3*=12% ret=-3.52 | U-NEW(8): win=12% ret=-4.45 | 2x0-V4: kill=27.7% | LOW3-4*: win=0% 3*=0% kill=30.6%
+[v65_moe28|PPO ] upd 210/240 diff=1.00 | sps= 195 (sim=18.1s opt=29.1s) | win= 56.2% 3*=  4.7% kill= 72.6% ret= +1.19 | act(D/S/R)=5.2/6.3/1.7% | vloss=1.353 ev=+0.93 kl=0.0035 sil=865
+[v65_moe28|PPO ] upd 220/240 diff=1.00 | sps= 176 (sim=16.9s opt=35.6s) | win= 50.0% 3*= 26.6% kill= 68.9% ret= +2.31 | act(D/S/R)=5.0/6.0/0.9% | vloss=1.390 ev=+0.92 kl=0.0028 sil=874
+[v65_moe28|PPO ] upd 230/240 diff=1.00 | sps= 187 (sim=17.2s opt=32.0s) | win= 51.6% 3*= 20.3% kill= 68.4% ret= +1.86 | act(D/S/R)=5.1/6.4/0.9% | vloss=1.378 ev=+0.91 kl=0.0030 sil=879
+[v65_moe28|PPO ] upd 240/240 diff=1.00 | sps= 168 (sim=18.7s opt=36.0s) | win= 42.2% 3*= 15.6% kill= 63.7% ret= +0.23 | act(D/S/R)=4.8/6.7/1.0% | vloss=1.359 ev=+0.93 kl=0.0029 sil=879
+  >>> [EVAL v65_moe28 upd 240 @100%stats] SEEN16: win=50% 3*=44% ret=+3.31 | U-V4(8): win=12% 3*=0% ret=-4.34 | U-NEW(8): win=12% ret=-4.75 | 2x0-V4: kill=34.8% | LOW3-4*: win=0% 3*=0% kill=39.2%
+[v65_moe28] Done in 12283.4s!
+==================== END v65b_moe28_28m rc=0 in 224.7m ====================
+
+ALL V6.5 RUNS COMPLETE in 410.2m

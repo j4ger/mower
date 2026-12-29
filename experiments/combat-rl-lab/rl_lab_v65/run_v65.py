@@ -29,8 +29,8 @@ COMMON = [
 ]
 
 RUNS = [
-    ("v65_deep_24m",  ["--preset", "deep",  "--lr", "1.5e-4", "--seed", "42"]),
-    ("v65_moe28_28m", ["--preset", "moe28", "--lr", "1.5e-4", "--seed", "42"]),
+    ("v65b_deep_24m",  ["--preset", "deep",  "--lr", "1.5e-4", "--seed", "42"]),
+    ("v65b_moe28_28m", ["--preset", "moe28", "--lr", "1.5e-4", "--seed", "42"]),
 ]
 
 t_all = time.time()
