@@ -1,0 +1,37 @@
+V10 ROUTE-DAG: precomputed pair_bias_table (174, 140, 140, 4) (torch.float16, 27.28MB) in 0.92s
+V10 INIT: v10_mini_4060 (preset=mini) | Profile=l4 (mb=6x4=24, Envs=6x8=48, C=32, total_chunks=192) | Total=20.68M (Combat+APC+Aux=17.85M, Draft=2.83M) | Stages=157 train / 16 unseen | Ops=200 train / 16 unseen | GAE_lam=0.97 OpStatDR=1 kl_bc_zero=20 ExIt=10 CoTrainDraft=True | Device=cuda AMP=torch.bfloat16
+
+=== STAGE 1A: SEQUENTIAL-TBPTT BC V10 (6 rounds x 32 eps | pool=496 clean 3* replays) ===
+  [BC-V10 rnd  1/6] eps=32 (gen=4.8s opt=8.0s) | bc=2.797 fw=0.557 tile=1.128 op=0.736 | acc= 65.5% dep_rec=100.0%
+  [BC-V10 rnd  2/6] eps=32 (gen=4.0s opt=7.3s) | bc=2.438 fw=0.421 tile=1.237 op=0.627 | acc= 81.4% dep_rec=100.0%
+  [BC-V10 rnd  3/6] eps=32 (gen=3.4s opt=7.3s) | bc=2.646 fw=0.341 tile=1.178 op=0.489 | acc= 83.2% dep_rec=100.0%
+  [BC-V10 rnd  4/6] eps=32 (gen=3.7s opt=6.9s) | bc=2.459 fw=0.302 tile=1.192 op=0.497 | acc= 81.0% dep_rec=100.0%
+  [BC-V10 rnd  5/6|CAL] eps=32 (gen=3.1s opt=6.5s) | bc=2.097 fw=0.406 tile=1.115 op=0.489 | acc= 72.1% dep_rec=100.0%
+  [BC-V10 rnd  6/6|CAL] eps=32 (gen=4.3s opt=7.3s) | bc=2.198 fw=0.315 tile=1.177 op=0.516 | acc= 60.2% dep_rec=100.0%
+=== STAGE 1A COMPLETE | GPU SIL pre-seeded: {'total': 200, 't1_chunks': 200, 't2_chunks': 0, 'bc_chunks': 200, 'bc_frac': 1.0, 'hindsight_chunks': 0, 'stages': 28} ===
+  >>> [EVAL v10_mini_4060 upd 0 (PURE BC)] SEEN16: win=44% 3*=25% ret=+2.20 | U-V4: win=0% 3*=0% ret=-7.33 | U-NEW: win=0% kill=25.2% | 2x0-16: win=0% kill=15.3%
+[v10_mini_4060|WARM] upd   1/60 diff=0.85 | sps= 396 (sim=9.5s opt=6.0s) | win= 10.6% 3*=  6.4% kill= 19.4% ret= -6.23 | R[p01/50/99]=-6.6/+2.0/+8.5 out=0.0% | Vp(EV=+0.00,R=3.40) Vo(EV=-0.00,std=0.03,gap=+1.94) | vl=3.26 kl=0.0000 ta=1.22 oa=0.54 kbc=0.040 kema=0.000 sil=210(bc=95%)
+[v10_mini_4060|WARM] upd   2/60 diff=0.85 | sps= 395 (sim=9.5s opt=6.1s) | win= 31.2% 3*=  7.8% kill= 47.9% ret= -2.11 | R[p01/50/99]=-7.2/+0.8/+8.6 out=0.0% | Vp(EV=+0.01,R=2.92) Vo(EV=+0.00,std=0.00,gap=-0.12) | vl=3.11 kl=0.0000 ta=1.19 oa=0.54 kbc=0.040 kema=0.000 sil=223(bc=90%)
+[v10_mini_4060|WARM] upd   3/60 diff=0.85 | sps= 394 (sim=9.5s opt=6.1s) | win= 40.6% 3*= 20.3% kill= 68.0% ret= +1.31 | R[p01/50/99]=-6.8/+0.6/+10.9 out=0.0% | Vp(EV=+0.06,R=3.01) Vo(EV=+0.00,std=0.00,gap=+0.08) | vl=2.92 kl=0.0000 ta=1.18 oa=0.51 kbc=0.040 kema=0.000 sil=265(bc=75%)
+[v10_mini_4060|WARM] upd   4/60 diff=0.85 | sps= 382 (sim=9.9s opt=6.2s) | win= 39.1% 3*= 23.4% kill= 57.8% ret= +1.00 | R[p01/50/99]=-7.2/-0.1/+11.2 out=0.0% | Vp(EV=+0.46,R=2.79) Vo(EV=+0.00,std=0.02,gap=-0.33) | vl=3.00 kl=0.0000 ta=1.16 oa=0.53 kbc=0.040 kema=0.000 sil=310(bc=65%)
+[v10_mini_4060|WARM] upd   5/60 diff=0.85 | sps= 384 (sim=10.0s opt=6.0s) | win= 23.4% 3*= 15.6% kill= 42.4% ret= -2.13 | R[p01/50/99]=-7.8/-0.6/+11.4 out=0.0% | Vp(EV=+0.58,R=2.97) Vo(EV=+0.00,std=0.01,gap=+0.39) | vl=3.23 kl=0.0000 ta=1.17 oa=0.54 kbc=0.040 kema=0.000 sil=334(bc=60%)
+  >>> STAGE 1B CRITIC WARMUP DONE at upd 10 (V_priv EV=+0.760 RMSE=2.76 | V_obs EV=+0.005) -> Entering Stage 1C PPO!
+[v10_mini_4060|WARM] upd  10/60 diff=0.85 | sps= 389 (sim=9.7s opt=6.2s) | win= 45.3% 3*= 29.7% kill= 59.5% ret= +2.61 | R[p01/50/99]=-7.8/+2.7/+12.5 out=0.0% | Vp(EV=+0.76,R=2.76) Vo(EV=+0.00,std=0.02,gap=+1.13) | vl=2.99 kl=0.0000 ta=1.14 oa=0.53 kbc=0.040 kema=0.000 sil=530(bc=38%)
+[v10_mini_4060|PPO ] upd  20/60 diff=0.94 | sps= 205 (sim=10.4s opt=19.6s) | win= 34.4% 3*= 15.6% kill= 52.8% ret= +0.31 | R[p01/50/99]=-8.0/+4.2/+12.2 out=0.0% | Vp(EV=+0.70,R=3.00) Vo(EV=+0.19,std=0.04,gap=+1.34) | vl=3.06 kl=0.0022 ta=0.96 oa=0.44 kbc=0.000 kema=0.004 sil=715(bc=16%) ExIt(+4w/+13c)
+  >>> [EVAL v10_mini_4060 upd 20 in 136.0s] SEEN16: win=31% 3*=19% ret=+0.60 | U-V4: win=12% 3*=12% | U-NEW: win=12% kr=48.3% | 2x0-16: T1=0%(-7.67) -> LCB-K4=0%(-7.60,gain=+0.014,std=0.050) | TRY2(16): t1=-3.60 t2=-2.56(19%) | VC-UV4: win=12%
+[v10_mini_4060|PPO ] upd  30/60 diff=1.00 | sps= 200 (sim=10.1s opt=20.5s) | win= 43.8% 3*= 32.8% kill= 68.4% ret= +3.31 | R[p01/50/99]=-8.4/+3.1/+13.1 out=0.0% | Vp(EV=+0.81,R=2.58) Vo(EV=+0.41,std=0.04,gap=-0.35) | vl=2.90 kl=0.0033 ta=0.93 oa=0.38 kbc=0.000 kema=0.004 sil=1059(bc=11%) ExIt(+5w/+16c)
+[v10_mini_4060|PPO ] upd  40/60 diff=1.00 | sps= 194 (sim=10.3s opt=21.3s) | win= 48.4% 3*= 26.6% kill= 70.5% ret= +3.27 | R[p01/50/99]=-7.7/+1.7/+12.5 out=0.0% | Vp(EV=+0.76,R=2.84) Vo(EV=+0.51,std=0.05,gap=-0.48) | vl=2.93 kl=0.0049 ta=0.93 oa=0.41 kbc=0.000 kema=0.004 sil=1376(bc=8%) ExIt(+4w/+8c)
+  >>> [EVAL v10_mini_4060 upd 40 in 138.5s] SEEN16: win=38% 3*=25% ret=+1.10 | U-V4: win=12% 3*=12% | U-NEW: win=12% kr=42.4% | 2x0-16: T1=0%(-7.85) -> LCB-K4=0%(-7.80,gain=+0.187,std=0.017) | TRY2(16): t1=-4.30 t2=-4.36(12%) | VC-UV4: win=12%
+[v10_mini_4060|PPO ] upd  50/60 diff=1.00 | sps= 193 (sim=10.5s opt=21.3s) | win= 54.7% 3*= 42.2% kill= 84.9% ret= +5.73 | R[p01/50/99]=-8.2/+2.2/+12.5 out=0.0% | Vp(EV=+0.81,R=2.63) Vo(EV=+0.68,std=0.04,gap=+0.51) | vl=2.85 kl=0.0012 ta=0.92 oa=0.41 kbc=0.000 kema=0.004 sil=1672(bc=7%) ExIt(+2w/+19c)
+[v10_mini_4060|PPO ] upd  60/60 diff=1.00 | sps= 188 (sim=10.8s opt=21.8s) | win= 45.3% 3*= 29.7% kill= 74.7% ret= +2.80 | R[p01/50/99]=-8.5/+3.8/+12.6 out=0.0% | Vp(EV=+0.86,R=2.29) Vo(EV=+0.68,std=0.04,gap=+0.15) | vl=2.73 kl=0.0006 ta=0.94 oa=0.41 kbc=0.000 kema=0.004 sil=1935(bc=6%) ExIt(+3w/+17c)
+  >>> [EVAL v10_mini_4060 upd 60 in 148.3s] SEEN16: win=38% 3*=25% ret=+1.46 | U-V4: win=12% 3*=12% | U-NEW: win=12% kr=43.7% | 2x0-16: T1=0%(-7.88) -> LCB-K4=0%(-7.88,gain=+0.506,std=0.025) | TRY2(16): t1=-3.30 t2=-1.65(19%) | VC-UV4: win=12%
+
+=== STAGE 2: DRAFTSKILL GRPO/RLOO CO-TRAINING (10 updates | B=48, K=4) ===
+  [DRAFT-BC WARMSTART] 3 epochs on 720 verified copilot squads (0.85/0.15 skill smoothing)...
+  [DRAFT-BC ep 1/3] n=720 op_ce=4.744 sk_ce=0.467 | op_acc= 7.6% sk_acc=82.1%
+  [DRAFT-BC ep 2/3] n=720 op_ce=4.396 sk_ce=0.432 | op_acc= 9.9% sk_acc=86.4%
+  [DRAFT-BC ep 3/3] n=720 op_ce=4.249 sk_ce=0.421 | op_acc=11.6% sk_acc=86.9%
+  [DRAFT-GRPO  1/10] ret=+4.62 win=45.8% 3*=31.2% | ent_op=35.05 ent_sk=3.88 kl=0.0511 (17.9s)
+  [DRAFT-GRPO  5/10] ret=+13.00 win=77.1% 3*=68.8% | ent_op=36.90 ent_sk=3.96 kl=0.0523 (17.9s)
+  [DRAFT-GRPO 10/10] ret=+1.97 win=41.7% 3*=25.0% | ent_op=37.66 ent_sk=3.98 kl=0.0281 (16.7s)
+[v10_mini_4060] COMPLETE in 2403.6s | Peak VRAM: alloc=4.07GB reserved=4.16GB!

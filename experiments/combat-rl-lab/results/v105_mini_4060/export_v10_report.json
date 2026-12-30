@@ -1,0 +1,168 @@
+{
+  "pt_vs_fp32_max_abs_diff": 3.8e-06,
+  "rewrite": {
+    "rewritten_gather_matmuls": 16,
+    "quantized_3d_tables": 8,
+    "shared_dql_nodes": 12,
+    "excluded_fp32_nodes": [
+      "/action_head/action_head.0/Gemm",
+      "/action_head/action_head.0/Gemm_MatMul",
+      "/action_head/action_head.2/Gemm",
+      "/action_head/action_head.2/Gemm_MatMul",
+      "/blocks.2/ffn/router/Gemm",
+      "/blocks.2/ffn/router/Gemm_MatMul",
+      "/blocks.3/ffn/router/Gemm",
+      "/blocks.3/ffn/router/Gemm_MatMul",
+      "/blocks.4/ffn/router/Gemm",
+      "/blocks.4/ffn/router/Gemm_MatMul",
+      "/blocks.5/ffn/router/Gemm",
+      "/blocks.5/ffn/router/Gemm_MatMul",
+      "/risk_head/risk_head.0/Gemm",
+      "/risk_head/risk_head.0/Gemm_MatMul",
+      "/risk_head/risk_head.2/Gemm",
+      "/risk_head/risk_head.2/Gemm_MatMul",
+      "/slot_k/MatMul",
+      "/slot_q/Gemm",
+      "/slot_q/Gemm_MatMul",
+      "/td_geom_skip/MatMul",
+      "/td_out/MatMul"
+    ]
+  },
+  "combat_fp32": {
+    "file_mb": 47.25,
+    "MatMul_fp32": 142,
+    "Gemm_fp32": 15,
+    "MatMulInteger": 0,
+    "ConvInteger": 0,
+    "DequantizeLinear": 0,
+    "DynamicQuantizeLinear": 0,
+    "Gather": 68,
+    "dtype_mb": {
+      "FLOAT": 47.04
+    },
+    "big_u8_count": 0,
+    "big_s8_count": 0,
+    "big_fp32_count": 107,
+    "fp32_router_weights": 4,
+    "quantized_router_weights": 0,
+    "quantized_head_weights": 0,
+    "quantized_draft_ptr_weights": 0,
+    "leaked_training_items": 0
+  },
+  "combat_int8_u8u8": {
+    "file_mb": 12.97,
+    "MatMul_fp32": 42,
+    "Gemm_fp32": 0,
+    "MatMulInteger": 115,
+    "ConvInteger": 10,
+    "DequantizeLinear": 0,
+    "DynamicQuantizeLinear": 93,
+    "Gather": 100,
+    "dtype_mb": {
+      "FLOAT": 0.99,
+      "UINT8": 11.55,
+      "INT64": 0.0
+    },
+    "big_u8_count": 105,
+    "big_s8_count": 0,
+    "big_fp32_count": 2,
+    "fp32_router_weights": 4,
+    "quantized_router_weights": 0,
+    "quantized_head_weights": 0,
+    "quantized_draft_ptr_weights": 0,
+    "leaked_training_items": 0
+  },
+  "parity_gate": {
+    "n_frames": 16,
+    "act5_top1": 1.0,
+    "td_top1": 1.0,
+    "max_kl_a5": 1e-06,
+    "max_kl_td": 0.001446,
+    "max_kl": 0.001446,
+    "mean_h_out_rel_l2": 0.0113,
+    "passed": true
+  },
+  "draft_encode_int8": {
+    "file_mb": 3.68,
+    "MatMul_fp32": 14,
+    "Gemm_fp32": 0,
+    "MatMulInteger": 50,
+    "ConvInteger": 10,
+    "DequantizeLinear": 0,
+    "DynamicQuantizeLinear": 50,
+    "Gather": 5,
+    "dtype_mb": {
+      "FLOAT": 0.12,
+      "UINT8": 3.35,
+      "INT64": 0.0
+    },
+    "big_u8_count": 51,
+    "big_s8_count": 0,
+    "big_fp32_count": 0,
+    "fp32_router_weights": 0,
+    "quantized_router_weights": 0,
+    "quantized_head_weights": 0,
+    "quantized_draft_ptr_weights": 0,
+    "leaked_training_items": 0,
+    "excluded_fp32_nodes": []
+  },
+  "draft_step_int8": {
+    "file_mb": 1.65,
+    "MatMul_fp32": 11,
+    "Gemm_fp32": 0,
+    "MatMulInteger": 12,
+    "ConvInteger": 0,
+    "DequantizeLinear": 0,
+    "DynamicQuantizeLinear": 10,
+    "Gather": 7,
+    "dtype_mb": {
+      "FLOAT": 0.83,
+      "UINT8": 0.75
+    },
+    "big_u8_count": 12,
+    "big_s8_count": 0,
+    "big_fp32_count": 4,
+    "fp32_router_weights": 0,
+    "quantized_router_weights": 0,
+    "quantized_head_weights": 0,
+    "quantized_draft_ptr_weights": 0,
+    "leaked_training_items": 0,
+    "excluded_fp32_nodes": [
+      "/MatMul",
+      "/MatMul_1",
+      "/ptr_k/MatMul",
+      "/ptr_q/Gemm",
+      "/ptr_q/Gemm_MatMul",
+      "/skill_direct_bias/MatMul",
+      "/skill_ptr_k/MatMul",
+      "/skill_ptr_q/Gemm",
+      "/skill_ptr_q/Gemm_MatMul"
+    ]
+  },
+  "draft_dynamic_m_parity": {
+    "M=64": {
+      "encode_pt_fp32_diff": 2.1e-06,
+      "step_pt_fp32_diff": 1.9e-06,
+      "op_kl_max": 0.000234,
+      "sk_kl_max": 4.8e-05,
+      "op_top1": 1.0,
+      "sk_top1": 1.0
+    },
+    "M=216": {
+      "encode_pt_fp32_diff": 2.9e-06,
+      "step_pt_fp32_diff": 2.4e-06,
+      "op_kl_max": 0.00058,
+      "sk_kl_max": 4.7e-05,
+      "op_top1": 1.0,
+      "sk_top1": 1.0
+    },
+    "M=512": {
+      "encode_pt_fp32_diff": 3.3e-06,
+      "step_pt_fp32_diff": 2.9e-06,
+      "op_kl_max": 0.000354,
+      "sk_kl_max": 2.5e-05,
+      "op_top1": 1.0,
+      "sk_top1": 1.0
+    }
+  }
+}
