@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-use crate::combat::backend::{V7_GRID_H_PAD, V7_GRID_W_PAD};
+use crate::combat::backend::{V11_PAIR_BIAS_CH, V7_GRID_H_PAD, V7_GRID_W_PAD, V7_TILES_PAD};
 use crate::combat::geometry::{sanitize_norm, GridSpec, TileProjectionTable};
 use crate::combat::types::{CombatError, NormRect};
 
@@ -119,11 +119,14 @@ fn default_skill_uptime() -> f32 {
 fn default_skill_cost() -> f32 {
     25.0
 }
+fn default_skill_duration() -> f32 {
+    20.0
+}
 fn default_melee_range() -> Vec<[i8; 2]> {
     vec![[0, 0], [1, 0]]
 }
 
-/// 编队槽位静态先验（严格映射至 V7 `squad[8, 37]` 前 26 维静态特征与 4 向射程表）。
+/// 编队槽位静态先验（严格映射至 V7 `squad[8, 37]` 前 26 维与 V11 `squad[8, 59]` 前 45 维静态特征及 4 向射程表）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SquadSlotPreset {
     pub role: String,
@@ -177,13 +180,56 @@ pub struct SquadSlotPreset {
     /// 面向 RIGHT (`dir = 1`) 时的攻击/治疗相对格点 `[dx, dy]`（`+dx` 向前、`+dy` 向上）。
     #[serde(default = "default_melee_range")]
     pub range_offsets: Vec<[i8; 2]>,
+    // --- 以下为 V11-85M 扩展可选先验字段（全部 `#[serde(default)]`，100% 兼容既有关卡 JSON） ---
+    #[serde(default)]
+    pub init_sp: f32,
+    #[serde(default = "default_skill_duration")]
+    pub skill_duration: f32,
+    #[serde(default)]
+    pub is_forever: bool,
+    #[serde(default)]
+    pub is_auto: bool,
+    #[serde(default = "default_true")]
+    pub sp_type_time: bool,
+    #[serde(default)]
+    pub sp_type_attack: bool,
+    #[serde(default)]
+    pub sp_type_hurt: bool,
+    #[serde(default)]
+    pub is_ammo: bool,
+    #[serde(default)]
+    pub adds_def_or_block: bool,
+    #[serde(default)]
+    pub strictly_unhealable: bool,
+    #[serde(default)]
+    pub base_taunt: f32,
+    #[serde(default)]
+    pub has_self_shield_or_invuln: bool,
+    /// 开启技能时的相对射程格点（面向 RIGHT）；缺省时按基础 `range_offsets` 回退。
+    #[serde(default)]
+    pub skill_range_offsets: Option<Vec<[i8; 2]>>,
+    /// 技能是否覆盖全图（如全图支援/医疗/狙击）。
+    #[serde(default)]
+    pub skill_range_all: bool,
 }
 
 impl SquadSlotPreset {
+    /// 归一化基础每秒输出/治疗量（与 `obs_encoder_v7/v11.mjs` 一致：`bat.max(0.4)` 且夹紧 `[0.0, 2.5]`）。
+    #[inline]
+    pub fn base_dps_norm(&self) -> f32 {
+        let bat = self.base_attack_time.max(0.4);
+        ((self.atk / bat) / 1000.0).clamp(0.0, 2.5)
+    }
+
+    /// 归一化基础嘲讽等级（`[-1, +2]` 线性映射至 `[0.0, 1.0]`，默认 `0.0 -> 0.33333334`）。
+    #[inline]
+    pub fn base_taunt_norm(&self) -> f32 {
+        ((self.base_taunt + 1.0) / 3.0).clamp(0.0, 1.0)
+    }
+
     /// 按 V7 训练契约编码 26 维静态干员特征（`obs_encoder_v7.mjs` `OP_STATIC_DIM = 26`）。
     pub fn to_v7_static_feats(&self) -> [f32; 26] {
-        let bat = self.base_attack_time.max(0.4);
-        let dps_norm = ((self.atk / bat) / 1000.0).clamp(0.0, 2.5);
+        let dps_norm = self.base_dps_norm();
         let max_dx = self
             .range_offsets
             .iter()
@@ -221,6 +267,81 @@ impl SquadSlotPreset {
         ]
     }
 
+    /// 按 V11-85M 契约编码 45 维静态干员特征（前 26 维与 V7 逐位一致，`[26..45]` 编码技力/射程几何/嘲讽/自保）。
+    pub fn to_v11_static_feats(&self) -> [f32; 45] {
+        let mut out = [0.0f32; 45];
+        out[..26].copy_from_slice(&self.to_v7_static_feats());
+
+        let (min_dx, max_dx, min_dy, max_dy) = if self.range_offsets.is_empty() {
+            (0i8, 0i8, 0i8, 0i8)
+        } else {
+            let mut min_x = i8::MAX;
+            let mut max_x = i8::MIN;
+            let mut min_y = i8::MAX;
+            let mut max_y = i8::MIN;
+            for &[dx, dy] in &self.range_offsets {
+                min_x = min_x.min(dx);
+                max_x = max_x.max(dx);
+                min_y = min_y.min(dy);
+                max_y = max_y.max(dy);
+            }
+            (min_x, max_x, min_y, max_y)
+        };
+
+        let non_empty_skill_range = self
+            .skill_range_offsets
+            .as_deref()
+            .filter(|sr| !sr.is_empty());
+
+        let range_delta_norm = if self.skill_range_all {
+            2.0
+        } else if let Some(sr) = non_empty_skill_range {
+            ((sr.len() as f32 - self.range_offsets.len() as f32) / 12.0).clamp(-1.0, 2.0)
+        } else if self.skill_expands_range {
+            0.5
+        } else {
+            0.0
+        };
+
+        let range_shrink = if !self.skill_range_all
+            && non_empty_skill_range.is_some_and(|sr| sr.len() < self.range_offsets.len())
+        {
+            1.0
+        } else {
+            0.0
+        };
+
+        out[26] = (self.skill_cost / 50.0).clamp(0.0, 2.0);
+        out[27] = (self.init_sp / self.skill_cost.max(1.0)).clamp(0.0, 1.0);
+        out[28] = if self.is_forever {
+            1.5
+        } else {
+            (self.skill_duration.max(0.0) / 40.0).clamp(0.0, 2.0)
+        };
+        out[29] = if self.is_forever { 1.0 } else { 0.0 };
+        out[30] = if self.is_auto { 1.0 } else { 0.0 };
+        out[31] = if !self.is_manual && !self.is_auto { 1.0 } else { 0.0 };
+        out[32] = if self.sp_type_time { 1.0 } else { 0.0 };
+        out[33] = if self.sp_type_attack { 1.0 } else { 0.0 };
+        out[34] = if self.sp_type_hurt { 1.0 } else { 0.0 };
+        out[35] = if self.is_ammo { 1.0 } else { 0.0 };
+        out[36] = range_delta_norm;
+        out[37] = if self.adds_def_or_block { 1.0 } else { 0.0 };
+        out[38] = (((max_dy as i32 - min_dy as i32).max(0)) as f32 / 5.0).clamp(0.0, 1.5);
+        out[39] = (((-(min_dx as i32)).max(0)) as f32 / 3.0).clamp(0.0, 1.5);
+        out[40] = if max_dx >= 3 && (max_dy as i32 - min_dy as i32) <= 0 {
+            1.0
+        } else {
+            0.0
+        };
+        out[41] = range_shrink;
+        out[42] = if self.strictly_unhealable { 1.0 } else { 0.0 };
+        out[43] = self.base_taunt_norm();
+        out[44] = if self.has_self_shield_or_invuln { 1.0 } else { 0.0 };
+
+        out
+    }
+
     /// 8 槽位通用标准编队先验（先锋/狙击/术师/近卫/重装/医疗/辅助/特种），当预设未显式提供时兜底。
     pub fn standard_8op_defaults() -> Vec<Self> {
         vec![
@@ -252,6 +373,20 @@ impl SquadSlotPreset {
                 skill_expands_range: false,
                 skill_cost: 22.0,
                 range_offsets: vec![[0, 0], [1, 0]],
+                init_sp: 0.0,
+                skill_duration: 20.0,
+                is_forever: false,
+                is_auto: false,
+                sp_type_time: true,
+                sp_type_attack: false,
+                sp_type_hurt: false,
+                is_ammo: false,
+                adds_def_or_block: false,
+                strictly_unhealable: false,
+                base_taunt: 0.0,
+                has_self_shield_or_invuln: false,
+                skill_range_offsets: None,
+                skill_range_all: false,
             },
             Self {
                 role: "sniper".into(),
@@ -286,6 +421,20 @@ impl SquadSlotPreset {
                     [2, -1], [2, 0], [2, 1],
                     [3, -1], [3, 0], [3, 1],
                 ],
+                init_sp: 0.0,
+                skill_duration: 20.0,
+                is_forever: false,
+                is_auto: false,
+                sp_type_time: true,
+                sp_type_attack: false,
+                sp_type_hurt: false,
+                is_ammo: false,
+                adds_def_or_block: false,
+                strictly_unhealable: false,
+                base_taunt: 0.0,
+                has_self_shield_or_invuln: false,
+                skill_range_offsets: None,
+                skill_range_all: false,
             },
             Self {
                 role: "caster".into(),
@@ -320,6 +469,20 @@ impl SquadSlotPreset {
                     [2, -1], [2, 0], [2, 1],
                     [3, 0],
                 ],
+                init_sp: 0.0,
+                skill_duration: 20.0,
+                is_forever: false,
+                is_auto: false,
+                sp_type_time: true,
+                sp_type_attack: false,
+                sp_type_hurt: false,
+                is_ammo: false,
+                adds_def_or_block: false,
+                strictly_unhealable: false,
+                base_taunt: 0.0,
+                has_self_shield_or_invuln: false,
+                skill_range_offsets: None,
+                skill_range_all: false,
             },
             Self {
                 role: "guard".into(),
@@ -349,6 +512,20 @@ impl SquadSlotPreset {
                 skill_expands_range: true,
                 skill_cost: 35.0,
                 range_offsets: vec![[0, 0], [1, 0], [2, 0], [1, -1], [1, 1]],
+                init_sp: 0.0,
+                skill_duration: 20.0,
+                is_forever: false,
+                is_auto: false,
+                sp_type_time: true,
+                sp_type_attack: false,
+                sp_type_hurt: false,
+                is_ammo: false,
+                adds_def_or_block: false,
+                strictly_unhealable: false,
+                base_taunt: 0.0,
+                has_self_shield_or_invuln: false,
+                skill_range_offsets: None,
+                skill_range_all: false,
             },
             Self {
                 role: "defender".into(),
@@ -378,6 +555,20 @@ impl SquadSlotPreset {
                 skill_expands_range: false,
                 skill_cost: 30.0,
                 range_offsets: vec![[0, 0]],
+                init_sp: 0.0,
+                skill_duration: 20.0,
+                is_forever: false,
+                is_auto: false,
+                sp_type_time: true,
+                sp_type_attack: false,
+                sp_type_hurt: false,
+                is_ammo: false,
+                adds_def_or_block: true,
+                strictly_unhealable: false,
+                base_taunt: 0.0,
+                has_self_shield_or_invuln: false,
+                skill_range_offsets: None,
+                skill_range_all: false,
             },
             Self {
                 role: "medic".into(),
@@ -412,6 +603,20 @@ impl SquadSlotPreset {
                     [2, -1], [2, 0], [2, 1],
                     [3, -1], [3, 0], [3, 1],
                 ],
+                init_sp: 0.0,
+                skill_duration: 20.0,
+                is_forever: false,
+                is_auto: false,
+                sp_type_time: true,
+                sp_type_attack: false,
+                sp_type_hurt: false,
+                is_ammo: false,
+                adds_def_or_block: false,
+                strictly_unhealable: false,
+                base_taunt: 0.0,
+                has_self_shield_or_invuln: false,
+                skill_range_offsets: None,
+                skill_range_all: false,
             },
             Self {
                 role: "supporter".into(),
@@ -446,6 +651,20 @@ impl SquadSlotPreset {
                     [2, -1], [2, 0], [2, 1],
                     [3, 0],
                 ],
+                init_sp: 0.0,
+                skill_duration: 20.0,
+                is_forever: false,
+                is_auto: false,
+                sp_type_time: true,
+                sp_type_attack: false,
+                sp_type_hurt: false,
+                is_ammo: false,
+                adds_def_or_block: false,
+                strictly_unhealable: false,
+                base_taunt: 0.0,
+                has_self_shield_or_invuln: false,
+                skill_range_offsets: None,
+                skill_range_all: false,
             },
             Self {
                 role: "specialist".into(),
@@ -475,6 +694,20 @@ impl SquadSlotPreset {
                 skill_expands_range: false,
                 skill_cost: 15.0,
                 range_offsets: vec![[0, 0], [1, 0]],
+                init_sp: 0.0,
+                skill_duration: 20.0,
+                is_forever: false,
+                is_auto: false,
+                sp_type_time: true,
+                sp_type_attack: false,
+                sp_type_hurt: false,
+                is_ammo: false,
+                adds_def_or_block: false,
+                strictly_unhealable: false,
+                base_taunt: 0.0,
+                has_self_shield_or_invuln: false,
+                skill_range_offsets: None,
+                skill_range_all: false,
             },
         ]
     }
@@ -498,6 +731,15 @@ pub struct StagePreset {
     pub tiles: Vec<StageTilePreset>,
     #[serde(default)]
     pub squad_defaults: Vec<SquadSlotPreset>,
+    /// 可选 V11 8 维关卡情报预览（映射到 `glob[19..27]`）；缺省时按关卡拓扑自动派生。
+    #[serde(default)]
+    pub stage_preview: Option<[f32; 8]>,
+    /// 可选 V11 关卡平均敌人物防先验（归一化至 `def/1000`，缺省 `0.25`）。
+    #[serde(default)]
+    pub avg_def_norm: Option<f32>,
+    /// 可选 V11 关卡平均敌人法抗先验（归一化至 `res/100`，缺省 `0.10`）。
+    #[serde(default)]
+    pub avg_res_norm: Option<f32>,
 }
 
 /// 关卡加载成功后的精简摘要（用于遥测与 UniFFI 返回值）。
@@ -529,6 +771,24 @@ impl StagePreset {
             rows: self.rows,
             cols: self.cols,
         }
+    }
+
+    /// 返回归一化敌人平均物防先验（缺省 `0.25`，用于 V11 `visionCoarse` 对齐）。
+    #[inline]
+    pub fn avg_def_norm_or_default(&self) -> f32 {
+        self.avg_def_norm
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.25)
+            .clamp(0.0, 2.0)
+    }
+
+    /// 返回归一化敌人平均法抗先验（缺省 `0.10`，夹紧 `[0.0, 1.0]`，用于 V11 `visionCoarse` 对齐）。
+    #[inline]
+    pub fn avg_res_norm_or_default(&self) -> f32 {
+        self.avg_res_norm
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.10)
+            .clamp(0.0, 1.0)
     }
 
     /// 校验维度、相机参数、费用参数与地块表完整性，防止异常预设污染投影或张量索引。
@@ -598,12 +858,36 @@ impl StagePreset {
                 op.skill_dps_mult,
                 op.skill_cycle_uptime,
                 op.skill_cost,
+                op.init_sp,
+                op.skill_duration,
+                op.base_taunt,
             ];
             if nums.iter().any(|v| !v.is_finite()) {
                 return Err(CombatError::InvalidConfig(format!(
                     "StagePreset 槽位 '{}' 包含非有限浮点参数",
                     op.role
                 )));
+            }
+        }
+        if let Some(prev) = self.stage_preview {
+            if prev.iter().any(|v| !v.is_finite()) {
+                return Err(CombatError::InvalidConfig(
+                    "StagePreset.stage_preview 包含非有限浮点".into(),
+                ));
+            }
+        }
+        if let Some(v) = self.avg_def_norm {
+            if !v.is_finite() {
+                return Err(CombatError::InvalidConfig(
+                    "StagePreset.avg_def_norm 包含非有限浮点".into(),
+                ));
+            }
+        }
+        if let Some(v) = self.avg_res_norm {
+            if !v.is_finite() {
+                return Err(CombatError::InvalidConfig(
+                    "StagePreset.avg_res_norm 包含非有限浮点".into(),
+                ));
             }
         }
         Ok(())
@@ -780,6 +1064,62 @@ impl StagePreset {
             }
         }
 
+        // 4) V11 咽喉要道掩码：地面路径格中 4 邻域可行走邻居 <= 2 的狭窄关口保留其路径权重
+        let mut choke_mask = vec![0.0f32; n];
+        const FOUR_DIRS: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+        for r in 0..rows {
+            for c in 0..cols {
+                let idx = r * cols + c;
+                if ground_path_mask[idx] <= 0.0 {
+                    continue;
+                }
+                let mut walk_nbrs = 0usize;
+                for (dr, dc) in FOUR_DIRS {
+                    let nr = r as isize + dr;
+                    let nc = c as isize + dc;
+                    if nr >= 0
+                        && nr < rows as isize
+                        && nc >= 0
+                        && nc < cols as isize
+                        && walkable[(nr as usize) * cols + (nc as usize)]
+                    {
+                        walk_nbrs += 1;
+                    }
+                }
+                if walk_nbrs <= 2 {
+                    choke_mask[idx] = ground_path_mask[idx];
+                }
+            }
+        }
+
+        // 5) V11 Clean-room BFS 路线 DAG 4 通道成对几何偏置 pair_bias_pad [140, 140, 4]
+        //    （padding 格严格保持 0.0，避免跨图注意力泄漏至无效边界）
+        let pair_bias_pad = build_pair_bias_pad(
+            rows,
+            cols,
+            &tiles_v7,
+            &walkable,
+            &start_cells,
+            &bfs_goal,
+            &dist_to_goal,
+            &ground_path_mask,
+        );
+
+        // 6) V11 8 维关卡情报预览（映射到 glob[19..27]）
+        let stage_preview = match self.stage_preview {
+            Some(p) => std::array::from_fn(|i| p[i].clamp(0.0, 2.0)),
+            None => [
+                0.5,
+                if !fly_starts.is_empty() { 0.25 } else { 0.0 },
+                0.15,
+                0.10,
+                0.10,
+                (self.life_points as f32 / 20.0).clamp(0.0, 2.0),
+                self.dp_rate_per_sec.clamp(0.0, 2.0),
+                ((rows * cols) as f32 / 140.0).clamp(0.0, 2.0),
+            ],
+        };
+
         StageStaticFields {
             rows: self.rows,
             cols: self.cols,
@@ -789,6 +1129,9 @@ impl StagePreset {
             dist_field,
             ground_path_mask,
             air_path_mask,
+            choke_mask,
+            pair_bias_pad,
+            stage_preview,
         }
     }
 
@@ -828,7 +1171,7 @@ impl StagePreset {
     }
 }
 
-/// 关卡预计算的静态 V7 地形与 BFS 场（统一按 V7 `bottom_up` `r_v7 * cols + c` 索引）。
+/// 关卡预计算的静态 V7/V11 地形与 BFS 场（统一按 V7 `bottom_up` `r_v7 * cols + c` 索引）。
 #[derive(Clone, Debug)]
 pub struct StageStaticFields {
     pub rows: u8,
@@ -839,6 +1182,146 @@ pub struct StageStaticFields {
     pub dist_field: Vec<f32>,
     pub ground_path_mask: Vec<f32>,
     pub air_path_mask: Vec<f32>,
+    /// V11 咽喉关口掩码（`rows * cols`）。
+    pub choke_mask: Vec<f32>,
+    /// V11 静态 4 通道成对地形注意偏置（固定 `140 * 140 * 4`，加载关卡时一次性预计算）。
+    pub pair_bias_pad: Vec<f32>,
+    /// V11 8 维关卡情报预览（映射到 `glob[19..27]`）。
+    pub stage_preview: [f32; 8],
+}
+
+/// 基于静态地形 BFS 构建 V11 4 通道成对注意力偏置 `[140, 140, 4]`：
+/// - `ch0`: 同路线上下游有向进度 `tanh((pos[j] - pos[i]) / 6.0)`（上游近红门 -> 下游近蓝门为正，严格反对称）
+/// - `ch1`: 同路线连通指示 `{0.0, 1.0}`（共享至少一条红门->蓝门最短走廊）
+/// - `ch2`: 地面可行走 1 跳 (`1.0`) / 2 跳 (`0.5`) 局部邻接
+/// - `ch3`: 高台远程格覆盖地面路径格 `+1.0` / 反向 `-1.0` / 其余 `0.0`
+/// 所有越出 `0..rows × 0..cols` 的 padding 格对严格保持 `0.0`。
+#[allow(clippy::too_many_arguments)]
+fn build_pair_bias_pad(
+    rows: usize,
+    cols: usize,
+    tiles_v7: &[StageTilePreset],
+    walkable: &[bool],
+    start_cells: &[(usize, usize)],
+    bfs_goal: &[Option<usize>],
+    dist_to_goal: &[f32],
+    ground_path_mask: &[f32],
+) -> Vec<f32> {
+    let n = rows * cols;
+    let mut out = vec![0.0f32; V7_TILES_PAD * V7_TILES_PAD * V11_PAIR_BIAS_CH];
+
+    // 1) 为每个红门计算归属路线位掩码（按最多 63 条红门位图记录哪些格点共享最短走廊；
+    //    若某些可达蓝门的地面走廊与红门隔断，则归入第 63 位蓝门连通回退路线，保证 ch0/ch1 仍具拓扑意义）
+    let mut route_mask = vec![0u64; n];
+    for (s_idx, &(sr, sc)) in start_cells.iter().take(63).enumerate() {
+        let bit = 1u64 << s_idx;
+        let bfs_s = multi_source_bfs(rows, cols, &[(sr, sc)], walkable);
+        let min_len = bfs_goal[sr * cols + sc];
+        for idx in 0..n {
+            if !walkable[idx] {
+                continue;
+            }
+            if let (Some(ds), Some(dg)) = (bfs_s[idx], bfs_goal[idx]) {
+                let on_corridor = match min_len {
+                    Some(ml) => (ds + dg).saturating_sub(ml) <= 3,
+                    None => true,
+                };
+                if on_corridor {
+                    route_mask[idx] |= bit;
+                }
+            }
+        }
+    }
+    const FALLBACK_GOAL_ROUTE_BIT: u64 = 1u64 << 63;
+    for idx in 0..n {
+        if walkable[idx] && route_mask[idx] == 0 && bfs_goal[idx].is_some() {
+            route_mask[idx] = FALLBACK_GOAL_ROUTE_BIT;
+        }
+    }
+
+    // 2) 预计算每个可行走格的 1 跳 / 2 跳步行距离（局部 2 层 BFS，全图仅数百次操作）
+    const FOUR_DIRS: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+    let mut hop_adj = vec![0.0f32; n * n];
+    for r in 0..rows {
+        for c in 0..cols {
+            let src = r * cols + c;
+            if !walkable[src] {
+                continue;
+            }
+            let mut ring1 = Vec::with_capacity(4);
+            for (dr, dc) in FOUR_DIRS {
+                let nr = r as isize + dr;
+                let nc = c as isize + dc;
+                if nr >= 0 && nr < rows as isize && nc >= 0 && nc < cols as isize {
+                    let dst = (nr as usize) * cols + (nc as usize);
+                    if walkable[dst] {
+                        hop_adj[src * n + dst] = 1.0;
+                        ring1.push((nr as usize, nc as usize));
+                    }
+                }
+            }
+            for (r1, c1) in ring1 {
+                for (dr, dc) in FOUR_DIRS {
+                    let nr = r1 as isize + dr;
+                    let nc = c1 as isize + dc;
+                    if nr >= 0 && nr < rows as isize && nc >= 0 && nc < cols as isize {
+                        let dst = (nr as usize) * cols + (nc as usize);
+                        if dst != src && walkable[dst] && hop_adj[src * n + dst] == 0.0 {
+                            hop_adj[src * n + dst] = 0.5;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 对齐 route_dag_v9.py:221-229：所有允许远程部署的格（含 BuildableKind::All 地面兼远程格）
+    // 均可覆盖 3×1 / 1×3 轴向与 2×2 对角范围内的地面路径格；双方互覆时按反对称抵消为 0.0。
+    let is_ranged_tile = |idx: usize| tiles_v7[idx].buildable.allows_ranged();
+    let is_road = |idx: usize| ground_path_mask[idx] > 0.0;
+    let in_ranged_footprint = |r1: usize, c1: usize, r2: usize, c2: usize| -> bool {
+        let dr = r1.abs_diff(r2);
+        let dc = c1.abs_diff(c2);
+        (dr <= 3 && dc <= 1) || (dc <= 3 && dr <= 1) || (dr <= 2 && dc <= 2)
+    };
+
+    // 3) 写入 10×14 画布内有效格对 (ti, tj) 的 4 通道偏置
+    for ri in 0..rows {
+        for ci in 0..cols {
+            let i = ri * cols + ci;
+            let ti = ri * V7_GRID_W_PAD + ci;
+            let i_ranged = is_ranged_tile(i);
+            let i_road = is_road(i);
+            let i_route = route_mask[i];
+
+            for rj in 0..rows {
+                for cj in 0..cols {
+                    let j = rj * cols + cj;
+                    let tj = rj * V7_GRID_W_PAD + cj;
+                    let base = (ti * V7_TILES_PAD + tj) * V11_PAIR_BIAS_CH;
+
+                    let same_route = (i_route & route_mask[j]) != 0;
+                    if same_route {
+                        // 上游格 dist_to_goal 更大、下游格更小，因此 pos[j] - pos[i] = dist[i] - dist[j] > 0
+                        out[base + 0] = ((dist_to_goal[i] - dist_to_goal[j]) / 6.0).tanh();
+                        out[base + 1] = 1.0;
+                    }
+                    out[base + 2] = hop_adj[i * n + j];
+                    if i != j {
+                        let i_covers_j = i_ranged && is_road(j) && in_ranged_footprint(ri, ci, rj, cj);
+                        let j_covers_i = is_ranged_tile(j) && i_road && in_ranged_footprint(rj, cj, ri, ci);
+                        if i_covers_j && !j_covers_i {
+                            out[base + 3] = 1.0;
+                        } else if j_covers_i && !i_covers_j {
+                            out[base + 3] = -1.0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out
 }
 
 fn multi_source_bfs(
@@ -1240,6 +1723,9 @@ mod tests {
             life_points: 3,
             tiles,
             squad_defaults: SquadSlotPreset::standard_8op_defaults(),
+            stage_preview: None,
+            avg_def_norm: None,
+            avg_res_norm: None,
         }
     }
 
@@ -1332,5 +1818,153 @@ mod tests {
         assert_eq!(fallback.rows, 7);
         assert_eq!(fallback.cols, 11);
         assert!(fallback.validate().is_ok());
+    }
+
+    #[test]
+    fn v11_static_feats_preserve_v7_prefix_and_encode_exact_45d_layout() {
+        let mut op = SquadSlotPreset::standard_8op_defaults()[1].clone(); // sniper
+        op.skill_cost = 40.0;
+        op.init_sp = 10.0;
+        op.skill_duration = 30.0;
+        op.is_forever = false;
+        op.is_auto = false;
+        op.is_manual = true;
+        op.sp_type_time = true;
+        op.sp_type_attack = false;
+        op.sp_type_hurt = false;
+        op.is_ammo = true;
+        op.adds_def_or_block = true;
+        op.strictly_unhealable = true;
+        op.base_taunt = 0.0;
+        op.has_self_shield_or_invuln = true;
+        op.range_offsets = vec![[0, 0], [1, 0], [2, 0], [3, 0], [4, 0]]; // corridor beam (5 tiles)
+        op.skill_range_offsets = Some(vec![[0, 0], [1, 0], [2, 0]]); // shrinks to 3 tiles
+        op.skill_range_all = false;
+
+        let v7 = op.to_v7_static_feats();
+        let v11 = op.to_v11_static_feats();
+        assert_eq!(&v11[..26], &v7[..]);
+        assert!((v11[26] - 0.8).abs() < 1e-6); // 40 / 50
+        assert!((v11[27] - 0.25).abs() < 1e-6); // 10 / 40
+        assert!((v11[28] - 0.75).abs() < 1e-6); // 30 / 40
+        assert_eq!(v11[29], 0.0); // is_forever
+        assert_eq!(v11[30], 0.0); // is_auto
+        assert_eq!(v11[31], 0.0); // is_passive
+        assert_eq!(v11[32], 1.0); // sp_type_time
+        assert_eq!(v11[35], 1.0); // is_ammo
+        assert!((v11[36] - (-2.0 / 12.0)).abs() < 1e-6); // range_delta_norm
+        assert_eq!(v11[37], 1.0); // adds_def_or_block
+        assert_eq!(v11[38], 0.0); // range_width_norm (dy all 0)
+        assert_eq!(v11[39], 0.0); // range_back_norm (min_dx = 0)
+        assert_eq!(v11[40], 1.0); // is_corridor_beam (max_dx=4>=3, width=0)
+        assert_eq!(v11[41], 1.0); // range_shrink
+        assert_eq!(v11[42], 1.0); // strictly_unhealable
+        assert!((v11[43] - (1.0 / 3.0)).abs() < 1e-6); // base_taunt_norm (0 -> 1/3)
+        assert_eq!(v11[44], 1.0); // has_self_shield_or_invuln
+
+        // 全局技能与永续技能分支
+        op.is_forever = true;
+        op.skill_range_all = true;
+        op.base_taunt = 2.0;
+        let v11_b = op.to_v11_static_feats();
+        assert_eq!(v11_b[28], 1.5);
+        assert_eq!(v11_b[29], 1.0);
+        assert_eq!(v11_b[36], 2.0);
+        assert_eq!(v11_b[41], 0.0);
+        // 空 skill_range_offsets = Some(vec![]) 不应误触发 range_shrink
+        op.skill_range_all = false;
+        op.skill_range_offsets = Some(Vec::new());
+        let v11_empty = op.to_v11_static_feats();
+        assert_eq!(v11_empty[41], 0.0, "empty skill_range_offsets must not set range_shrink");
+        assert_eq!(v11_empty[36], 0.0);
+    }
+
+    #[test]
+    fn v11_static_fields_compute_choke_pair_bias_and_zero_padding() {
+        let preset = sample_1_7_preset();
+        let fields = preset.precompute_static_fields();
+        let cols = preset.cols as usize;
+
+        assert_eq!(fields.choke_mask.len(), 7 * 11);
+        assert_eq!(fields.pair_bias_pad.len(), V7_TILES_PAD * V7_TILES_PAD * V11_PAIR_BIAS_CH);
+        assert!(fields.pair_bias_pad.iter().all(|v| v.is_finite()));
+
+        // (3, 6) 夹在上下高台 (2,6)/(4,6) 之间，4 邻域仅 (3,5)/(3,7) 可行走（<=2）-> 咽喉掩码为正；
+        // 开阔区 (3, 2) 四周均可行走（4 邻居 > 2）-> 咽喉掩码为 0
+        assert!(fields.choke_mask[3 * cols + 6] > 0.5);
+        assert_eq!(fields.choke_mask[3 * cols + 2], 0.0);
+        assert_eq!(fields.choke_mask[0 * cols + 0], 0.0);
+
+        let pair_at = |ri: usize, ci: usize, rj: usize, cj: usize, ch: usize| -> f32 {
+            let ti = ri * V7_GRID_W_PAD + ci;
+            let tj = rj * V7_GRID_W_PAD + cj;
+            fields.pair_bias_pad[(ti * V7_TILES_PAD + tj) * V11_PAIR_BIAS_CH + ch]
+        };
+
+        // ch0: 上游 (3, 8) -> 下游 (3, 1) 为正且严格反对称；ch1: 同路线为 1.0
+        let up_to_down = pair_at(3, 8, 3, 1, 0);
+        let down_to_up = pair_at(3, 1, 3, 8, 0);
+        assert!(up_to_down > 0.5, "upstream->downstream ch0 must be positive: {up_to_down}");
+        assert!((up_to_down + down_to_up).abs() < 1e-6, "ch0 must be antisymmetric");
+        assert_eq!(pair_at(3, 8, 3, 1, 1), 1.0);
+
+        // ch2: 1 跳邻接 = 1.0，2 跳邻接 = 0.5，自身 = 0.0
+        assert_eq!(pair_at(3, 5, 3, 6, 2), 1.0);
+        assert_eq!(pair_at(3, 5, 3, 7, 2), 0.5);
+        assert_eq!(pair_at(3, 5, 3, 5, 2), 0.0);
+
+        // ch3: 高台 (2, 6) 覆盖道路 (3, 6) 以及对角 (dr=2, dc=2) 道路 (4, 4) 均为 +1.0，反向为 -1.0
+        assert_eq!(pair_at(2, 6, 3, 6, 3), 1.0);
+        assert_eq!(pair_at(3, 6, 2, 6, 3), -1.0);
+        assert_eq!(pair_at(2, 6, 4, 4, 3), 1.0, "diagonal (dr=2, dc=2) must be in ranged footprint");
+        assert_eq!(pair_at(4, 4, 2, 6, 3), -1.0);
+
+        // BuildableKind::All 地面兼远程格也应能覆盖相邻普通道路格
+        let mut preset_all = sample_1_7_preset();
+        for t in &mut preset_all.tiles {
+            if t.row == 3 && t.col == 4 {
+                t.buildable = BuildableKind::All;
+            }
+        }
+        let fields_all = preset_all.precompute_static_fields();
+        let ti_all = 3 * V7_GRID_W_PAD + 4;
+        let tj_road = 3 * V7_GRID_W_PAD + 6;
+        assert_eq!(
+            fields_all.pair_bias_pad[(ti_all * V7_TILES_PAD + tj_road) * V11_PAIR_BIAS_CH + 3],
+            1.0,
+            "BuildableKind::All tile must cover nearby road tile on ch3"
+        );
+        assert_eq!(
+            fields_all.pair_bias_pad[(tj_road * V7_TILES_PAD + ti_all) * V11_PAIR_BIAS_CH + 3],
+            -1.0
+        );
+
+        // Padding 区域 (r >= 7 或 c >= 11) 的全部 4 通道必须严格为 0.0
+        for r in 0..V7_GRID_H_PAD {
+            for c in 0..V7_GRID_W_PAD {
+                if r >= 7 || c >= 11 {
+                    let t_pad = r * V7_GRID_W_PAD + c;
+                    for t_other in 0..V7_TILES_PAD {
+                        for ch in 0..V11_PAIR_BIAS_CH {
+                            assert_eq!(
+                                fields.pair_bias_pad[(t_pad * V7_TILES_PAD + t_other) * V11_PAIR_BIAS_CH + ch],
+                                0.0
+                            );
+                            assert_eq!(
+                                fields.pair_bias_pad[(t_other * V7_TILES_PAD + t_pad) * V11_PAIR_BIAS_CH + ch],
+                                0.0
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // stage_preview 默认派生校验
+        assert_eq!(fields.stage_preview[0], 0.5);
+        assert_eq!(fields.stage_preview[1], 0.0); // 1-7 无空降口
+        assert!((fields.stage_preview[5] - (3.0 / 20.0)).abs() < 1e-6);
+        assert!((fields.stage_preview[6] - 1.0).abs() < 1e-6);
+        assert!((fields.stage_preview[7] - (77.0 / 140.0)).abs() < 1e-6);
     }
 }

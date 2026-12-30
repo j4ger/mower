@@ -1,25 +1,36 @@
-//! 实时作战策略后端抽象、零模型演示后端与 ONNX V7 推理后端。
+//! 实时作战策略后端抽象、零模型演示后端与 ONNX V7 / V11-85M 推理后端。
 //!
-//! 为什么把 `DemoHeuristicBackend` 与 `OrtV7Backend` 统一在 `CombatBackend` trait 下：
+//! 为什么把 `DemoHeuristicBackend` 与 `OrtCombatBackend` 统一在 `CombatBackend` trait 下：
 //! - 遵守帧铁律：所有后端直接读取 `ImageReader` 原始 RGBA 切片并原生支持 `stride_bytes` 行对齐，
 //!   Kotlin 侧无需为了去 padding 额外拷贝或构造 Java `Bitmap`；
-//! - `DemoHeuristicBackend` 零模型、零堆分配采样，使真机在未下发 V7 权重前即可端到端跑通
+//! - `DemoHeuristicBackend` 零模型、零堆分配采样，使真机在未下发模型权重前即可端到端跑通
 //!   `Capture -> Rust -> GhostOverlay -> Accessibility` 全链路；
-//! - `OrtV7Backend` 严格对齐 `CombatONNXWrapper`（12 输入 + 4 输出 + `[1, 16, 384]` 递归记忆 `h_in`/`h_out`），
-//!   复用 `perception::ui_encoder::shared_ort_env` 进程级单例并在构造期校验 I/O 契约、推理期严禁索引 panic。
+//! - `OrtCombatBackend`（兼容别名 `OrtV7Backend`）构造期自动识别 V7（12 输入 + 4 输出 + `[1, 16, 384]`）
+//!   与 V11-85M（14 输入含 5D `u8` `dir_bias` 与 4 通道 `pair_bias` + 4 必需输出 + 可选成对 `v_obs_mean`/`v_obs_std`
+//!   + 动态 `[1, 16, d_model]` 递归记忆），复用 `perception::ui_encoder::shared_ort_env` 进程级单例并在构造期
+//!   严格校验 I/O 形状/类型契约、推理期严禁索引 panic。
 
 use std::path::Path;
 use std::time::Instant;
 
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
-use ort::value::TensorRef;
+use ort::value::{Outlet, TensorElementType, TensorRef, ValueType};
 
 use crate::combat::geometry::{dock_slot_box, tile_box, DockSpec, GridSpec, ScreenLayout};
 use crate::combat::types::{CombatDirection, CombatError, CombatIntent, NormRect};
 use crate::perception::ui_encoder::shared_ort_env;
 
-/// `CombatONNXWrapper` 固定特征维度常量（与训练/导出端严格逐维对齐）。
+/// 作战策略 ONNX 模型代际版本（构造期由输入端口名自动识别，无需修改 FFI 签名）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CombatModelVersion {
+    /// V7 12 输入（`dir_bias_f32`）+ 4 输出 + 固定 `[1, 16, 384]` 递归记忆。
+    V7,
+    /// V11-85M 14 输入（5D `u8` `dir_bias` + `squad_tiles` + `pair_bias`）+ 可选 `v_obs` + 1 Hz GRU 步进。
+    V11,
+}
+
+/// `CombatONNXWrapper` V7 固定特征维度常量（与训练/导出端严格逐维对齐）。
 pub const V7_GRID_H_PAD: usize = 10;
 pub const V7_GRID_W_PAD: usize = 14;
 pub const V7_TILES_PAD: usize = V7_GRID_H_PAD * V7_GRID_W_PAD;
@@ -42,7 +53,7 @@ pub const V7_MEM_SLOTS: usize = 16;
 pub const V7_MEM_DIM: usize = 384;
 pub const V7_MEM_LEN: usize = V7_MEM_BATCH * V7_MEM_SLOTS * V7_MEM_DIM;
 
-/// `CombatONNXWrapper` 必选的 12 个输入名与 4 个输出名。
+/// `CombatONNXWrapper` V7 必选的 12 个输入名与 4 个输出名。
 pub const V7_REQUIRED_INPUTS: [&str; 12] = [
     "grid",
     "squad",
@@ -59,7 +70,52 @@ pub const V7_REQUIRED_INPUTS: [&str; 12] = [
 ];
 pub const V7_REQUIRED_OUTPUTS: [&str; 4] = ["act5_logits", "slot_logits", "td_logits", "h_out"];
 
-/// 单帧输入观测包（零拷贝借用底层 RGBA 缓冲与可选结构化 V7 张量批）。
+/// V11-85M 固定特征维度与 1 Hz GRU 步进节拍常量（严格对齐 `obs_encoder_v11.mjs` 与 `export_v11_int8.py`）。
+pub const V11_GRID_CHANNELS: usize = 38;
+pub const V11_OP_STATIC_DIM: usize = 45;
+pub const V11_SQUAD_DYN_DIM: usize = 14;
+pub const V11_SQUAD_FEAT: usize = 59;
+pub const V11_GLOB_FEAT: usize = 27;
+pub const V11_ENTITY_FEAT: usize = 18;
+pub const V11_DIR_BIAS_FEAT: usize = 12;
+pub const V11_PAIR_BIAS_CH: usize = 4;
+pub const V11_MEM_SLOTS: usize = 16;
+pub const V11_MEM_DIM_FULL: usize = 448;
+pub const V11_MEM_DIM_MINI: usize = 224;
+/// V11 策略网络在训练期按 1 Hz 步进更新 GRU 记忆；运行时用此间隔做门控，同时保持 4 FPS 视觉追踪与安全熔断。
+pub const V11_POLICY_STEP_MS: u64 = 1000;
+
+/// V11-85M 必选的 14 个输入名、4 个必选输出名与 2 个成对可选价值观测输出名。
+pub const V11_REQUIRED_INPUTS: [&str; 14] = [
+    "grid",
+    "squad",
+    "glob",
+    "entities",
+    "entity_tiles",
+    "events",
+    "event_tiles",
+    "squad_tiles",
+    "mask_type",
+    "mask_slot",
+    "mask_tile",
+    "dir_bias",
+    "h_in",
+    "pair_bias",
+];
+pub const V11_REQUIRED_OUTPUTS: [&str; 4] = ["act5_logits", "slot_logits", "td_logits", "h_out"];
+pub const V11_OPTIONAL_VOBS_OUTPUTS: [&str; 2] = ["v_obs_mean", "v_obs_std"];
+
+/// 将 V11 `dir_bias` 浮点值按固定 `scale = 64` 量化为 `u8`（与导出端 `dequant = x / 64.0` 逐位对齐）。
+#[inline]
+pub fn quant_dir_bias_u8(v: f32) -> u8 {
+    if !v.is_finite() || v <= 0.0 {
+        0
+    } else {
+        ((v * 64.0 + 0.5).floor() as i32).clamp(0, 255) as u8
+    }
+}
+
+/// 单帧输入观测包（零拷贝借用底层 RGBA 缓冲与可选结构化 V7 / V11 张量批）。
 pub struct CombatFrameObs<'a> {
     pub rgba: &'a [u8],
     pub width: u32,
@@ -71,8 +127,10 @@ pub struct CombatFrameObs<'a> {
     pub layout: ScreenLayout,
     pub grid: GridSpec,
     pub dock: DockSpec,
-    /// 可选结构化 V7 观测张量批；未挂载视觉到 V7 编码器时为 `None`，`OrtV7Backend` 安全返回 `Wait`。
+    /// 可选结构化 V7 观测张量批；未挂载视觉编码器时为 `None`，V7 后端安全返回 `Wait`。
     pub v7_batch: Option<&'a V7TensorBatch>,
+    /// 可选结构化 V11 观测张量批；V11 模型未就绪或非策略步时为 `None`，V11 后端安全返回 `Wait`。
+    pub v11_batch: Option<&'a V11TensorBatch>,
 }
 
 impl<'a> CombatFrameObs<'a> {
@@ -120,11 +178,13 @@ impl<'a> CombatFrameObs<'a> {
 pub struct RawCombatOutput {
     pub intent: CombatIntent,
     pub confidence: f32,
-    /// 可选目标棋盘格（仅 `Deploy` 或显式视觉追踪后端填充；V7 的非部署意图恒为 `None`，避免未训练 `td_logits` 误导）。
+    /// 可选目标棋盘格（仅 `Deploy` 或显式视觉追踪后端填充；V7/V11 的非部署意图恒为 `None`，避免未训练 `td_logits` 误导）。
     pub target_tile: Option<(u8, u8)>,
     pub latency_ms: f32,
-    /// 可选诊断备注（如未挂载 V7 观测编码器时的 `"waiting_v7_obs"`）。
+    /// 可选诊断备注（如未挂载观测编码器时的 `"waiting_v7_obs"` / `"waiting_v11_obs"`）。
     pub note: Option<String>,
+    /// 可选 V11 价值观测诊断 `(v_obs_mean, v_obs_std)`；V7 与未导出价值头的模型恒为 `None`。
+    pub v_obs: Option<(f32, f32)>,
 }
 
 /// 作战推理后端统一抽象。
@@ -133,6 +193,16 @@ pub trait CombatBackend: Send {
     fn model_ready(&self) -> bool;
     fn infer(&mut self, obs: &CombatFrameObs<'_>) -> Result<RawCombatOutput, CombatError>;
     fn reset_memory(&mut self);
+
+    /// 返回策略模型观测协议版本（默认 V7，确保历史 Mock 与演示后端零改动兼容）。
+    fn model_version(&self) -> CombatModelVersion {
+        CombatModelVersion::V7
+    }
+
+    /// 返回策略推理门控步长（毫秒）；`0` 表示逐帧推理，V11 返回 `1000` 以匹配 1 Hz GRU 训练节拍。
+    fn policy_step_interval_ms(&self) -> u64 {
+        0
+    }
 }
 
 /// 零模型、零 Bitmap 启发式演示后端。
@@ -306,6 +376,7 @@ impl CombatBackend for DemoHeuristicBackend {
                 target_tile: None,
                 latency_ms: t0.elapsed().as_secs_f32() * 1000.0,
                 note: None,
+                v_obs: None,
             });
         }
 
@@ -412,6 +483,7 @@ impl CombatBackend for DemoHeuristicBackend {
             target_tile,
             latency_ms: t0.elapsed().as_secs_f32() * 1000.0,
             note: None,
+            v_obs: None,
         })
     }
 }
@@ -551,26 +623,181 @@ impl V7TensorBatch {
     }
 }
 
-/// `CombatONNXWrapper` 4 输出张量解码与严格形状/有限性校验（纯 Rust，便于离线单测）。
+/// V11-85M 结构化观测输入批（对应 14 输入中的 13 个单帧观测张量，第 14 个 `h_in` 由 `OrtCombatBackend` 持久化维护）。
 ///
-/// 对齐 `model_v7.py` 与 `obs_encoder_v7.mjs` 契约：
+/// 为什么 `dir_bias_u8` 采用 5D `[1, 8, H*W, 4, 12]` `u8` 而非 `f32`：
+/// V11 导出图在内部以 `Cast(u8->f32) * (1/64)` 反量化，既将每帧传输带宽压缩 4×（53.76 KB），
+/// 也让 `OrtCombatBackend::new` 能在构造期硬拒绝误导出的 4D 或浮点张量。
+#[derive(Clone, Debug)]
+pub struct V11TensorBatch {
+    pub rows: u8,
+    pub cols: u8,
+    /// `grid`: `[1, 38, H, W]` (`f32`)
+    pub grid: Vec<f32>,
+    /// `squad`: `[1, 8, 59]` (`f32`)
+    pub squad: Vec<f32>,
+    /// `glob`: `[1, 27]` (`f32`)
+    pub glob: Vec<f32>,
+    /// `entities`: `[1, 8, 18]` (`f32`)
+    pub entities: Vec<f32>,
+    /// `entity_tiles`: `[1, 8]` (`i16`)
+    pub entity_tiles: Vec<i16>,
+    /// `events`: `[1, 64, 15]` (`f32`)
+    pub events: Vec<f32>,
+    /// `event_tiles`: `[1, 64]` (`i16`)
+    pub event_tiles: Vec<i16>,
+    /// `squad_tiles`: `[1, 8]` (`i16`) — 已部署干员格点 `r * W + c`，未部署填 `0`
+    pub squad_tiles: Vec<i16>,
+    /// `mask_type`: `[1, 4]` (`f32`)
+    pub mask_type: Vec<f32>,
+    /// `mask_slot`: `[1, 4, 8]` (`f32`)
+    pub mask_slot: Vec<f32>,
+    /// `mask_tile`: `[1, 8, H * W]` (`f32`)
+    pub mask_tile: Vec<f32>,
+    /// `dir_bias`: `[1, 8, H * W, 4, 12]` (`u8`, scale=64)
+    pub dir_bias_u8: Vec<u8>,
+    /// `pair_bias`: `[1, H * W, H * W, 4]` (`f32`)
+    pub pair_bias: Vec<f32>,
+}
+
+impl V11TensorBatch {
+    /// 构建指定 `(rows, cols)` 的全零合法 V11 观测批（通常为 `10×14` 静态画布）。
+    pub fn zeros(rows: u8, cols: u8) -> Result<Self, CombatError> {
+        if rows == 0 || cols == 0 {
+            return Err(CombatError::InvalidConfig(format!(
+                "V11TensorBatch 行列数必须 >= 1，实际: {rows}x{cols}"
+            )));
+        }
+        let hw = (rows as usize) * (cols as usize);
+        Ok(Self {
+            rows,
+            cols,
+            grid: vec![0.0; V11_GRID_CHANNELS * hw],
+            squad: vec![0.0; V7_SQUAD_SLOTS * V11_SQUAD_FEAT],
+            glob: vec![0.0; V11_GLOB_FEAT],
+            entities: vec![0.0; V7_ENTITIES_MAX * V11_ENTITY_FEAT],
+            entity_tiles: vec![0; V7_ENTITIES_MAX],
+            events: vec![0.0; V7_EVENTS_MAX * V7_EVENT_FEAT],
+            event_tiles: vec![0; V7_EVENTS_MAX],
+            squad_tiles: vec![0; V7_SQUAD_SLOTS],
+            mask_type: vec![0.0; V7_MASK_TYPES],
+            mask_slot: vec![0.0; V7_MASK_TYPES * V7_SQUAD_SLOTS],
+            mask_tile: vec![0.0; V7_SQUAD_SLOTS * hw],
+            dir_bias_u8: vec![0u8; V7_SQUAD_SLOTS * hw * V7_DIRS * V11_DIR_BIAS_FEAT],
+            pair_bias: vec![0.0; hw * hw * V11_PAIR_BIAS_CH],
+        })
+    }
+
+    /// 严格校验全部 13 个单帧观测张量的元素数量、索引合法性与浮点有限性。
+    pub fn validate(&self, expected_rows: u8, expected_cols: u8) -> Result<(), CombatError> {
+        if self.rows == 0 || self.cols == 0 {
+            return Err(CombatError::InferenceFailed(format!(
+                "V11TensorBatch 维度非法: {}x{}",
+                self.rows, self.cols
+            )));
+        }
+        if self.rows != expected_rows || self.cols != expected_cols {
+            return Err(CombatError::InferenceFailed(format!(
+                "V11TensorBatch 网格尺寸({}x{}) 与配置({}x{}) 不一致",
+                self.rows, self.cols, expected_rows, expected_cols
+            )));
+        }
+        let hw = (self.rows as usize) * (self.cols as usize);
+
+        let check_f32 = |name: &str, v: &[f32], expected: usize| -> Result<(), CombatError> {
+            if v.len() != expected {
+                return Err(CombatError::InferenceFailed(format!(
+                    "V11 输入 {name} 长度异常: expected={expected}, got={}",
+                    v.len()
+                )));
+            }
+            if v.iter().any(|x| !x.is_finite()) {
+                return Err(CombatError::InferenceFailed(format!(
+                    "V11 输入 {name} 包含 NaN/Inf"
+                )));
+            }
+            Ok(())
+        };
+        let check_i16 = |name: &str, v: &[i16], expected: usize| -> Result<(), CombatError> {
+            if v.len() != expected {
+                return Err(CombatError::InferenceFailed(format!(
+                    "V11 输入 {name} 长度异常: expected={expected}, got={}",
+                    v.len()
+                )));
+            }
+            if v.iter().any(|&t| t < 0 || (t as usize) >= hw) {
+                return Err(CombatError::InferenceFailed(format!(
+                    "V11 输入 {name} 包含越界格点索引（有效范围 0..{hw}）"
+                )));
+            }
+            Ok(())
+        };
+
+        check_f32("grid", &self.grid, V11_GRID_CHANNELS * hw)?;
+        check_f32("squad", &self.squad, V7_SQUAD_SLOTS * V11_SQUAD_FEAT)?;
+        check_f32("glob", &self.glob, V11_GLOB_FEAT)?;
+        check_f32("entities", &self.entities, V7_ENTITIES_MAX * V11_ENTITY_FEAT)?;
+        check_i16("entity_tiles", &self.entity_tiles, V7_ENTITIES_MAX)?;
+        check_f32("events", &self.events, V7_EVENTS_MAX * V7_EVENT_FEAT)?;
+        check_i16("event_tiles", &self.event_tiles, V7_EVENTS_MAX)?;
+        check_i16("squad_tiles", &self.squad_tiles, V7_SQUAD_SLOTS)?;
+        check_f32("mask_type", &self.mask_type, V7_MASK_TYPES)?;
+        check_f32("mask_slot", &self.mask_slot, V7_MASK_TYPES * V7_SQUAD_SLOTS)?;
+        check_f32("mask_tile", &self.mask_tile, V7_SQUAD_SLOTS * hw)?;
+
+        let expected_dir_bias = V7_SQUAD_SLOTS * hw * V7_DIRS * V11_DIR_BIAS_FEAT;
+        if self.dir_bias_u8.len() != expected_dir_bias {
+            return Err(CombatError::InferenceFailed(format!(
+                "V11 输入 dir_bias 长度异常: expected={expected_dir_bias}, got={}",
+                self.dir_bias_u8.len()
+            )));
+        }
+        check_f32("pair_bias", &self.pair_bias, hw * hw * V11_PAIR_BIAS_CH)?;
+
+        Ok(())
+    }
+
+    /// 校验已按静态画布（`10×14`）填充的 V11 观测批是否合法覆盖当前逻辑关卡尺寸 `(stage_rows, stage_cols)`。
+    pub fn validate_for_stage(&self, stage_rows: u8, stage_cols: u8) -> Result<(), CombatError> {
+        if stage_rows == 0 || stage_cols == 0 {
+            return Err(CombatError::InferenceFailed(format!(
+                "逻辑关卡网格维度非法: {stage_rows}x{stage_cols}"
+            )));
+        }
+        if self.rows < stage_rows || self.cols < stage_cols {
+            return Err(CombatError::InferenceFailed(format!(
+                "V11TensorBatch 画布({}x{}) 小于当前关卡({stage_rows}x{stage_cols})",
+                self.rows, self.cols
+            )));
+        }
+        self.validate(self.rows, self.cols)
+    }
+}
+
+/// 通用 V7 / V11 策略输出解码与严格形状/有限性校验（纯 Rust，便于离线单测）。
+///
+/// 对齐 `model_v7.py` / `model_v11.py` 共享动作头契约：
 /// - `act5_logits`: `[1, 5]` -> `[Wait, Deploy, SkillOn, SkillOff, Retreat]`
 /// - `slot_logits`: `[1, 8]` -> 8 槽位打分（仅在 `0..min(dock.slot_count, 8)` 内取 argmax）
 /// - `td_logits`: `[1, H * W * 4]` -> 联合 (地块, 朝向) 打分：`a_td = argmax(td_logits)`，
 ///   `tile_idx = a_td / 4`，`dir_idx = a_td % 4`（`0=Up, 1=Right, 2=Down, 3=Left`）
-/// - `h_out`: `[1, 16, 384]`（6144 个有限 FP32）
+/// - `h_out`: `[1, 16, d_model]`（总元素数必须严格等于 `expected_mem_len` 且全有限）
+/// - `v_obs`: 可选 `(v_obs_mean, v_obs_std)`，若存在必须双有限
 ///
 /// 为什么非 `Deploy` 意图的 `target_tile` 强制为 `None`：
-/// V7 训练中 `td_logits` 仅在部署动作上施加监督，技能/撤退动作必须从会话侧已部署追踪表
+/// 训练中 `td_logits` 仅在部署动作上施加监督，技能/撤退动作必须从会话侧已部署追踪表
 /// `deployed_slots` 获取真实干员坐标，严禁把未监督的 `td_logits` 峰值当作目标地块。
-pub fn decode_v7_outputs(
+#[allow(clippy::too_many_arguments)]
+pub fn decode_combat_outputs(
     act5_logits: &[f32],
     slot_logits: &[f32],
     td_logits: &[f32],
     h_out: &[f32],
+    expected_mem_len: usize,
     grid: &GridSpec,
     dock: &DockSpec,
     latency_ms: f32,
+    v_obs: Option<(f32, f32)>,
 ) -> Result<RawCombatOutput, CombatError> {
     // 前置校验配置，确保 rows/cols/slot_count 严格 >= 1，杜绝任何除零 panic
     grid.validate()?;
@@ -580,6 +807,11 @@ pub fn decode_v7_outputs(
         return Err(CombatError::InferenceFailed(format!(
             "latency_ms 非法: {latency_ms}"
         )));
+    }
+    if expected_mem_len == 0 {
+        return Err(CombatError::InferenceFailed(
+            "expected_mem_len 不能为 0".into(),
+        ));
     }
     if act5_logits.len() != V7_ACT5_CLASSES {
         return Err(CombatError::InferenceFailed(format!(
@@ -605,17 +837,24 @@ pub fn decode_v7_outputs(
             td_logits.len()
         )));
     }
-    if h_out.len() != V7_MEM_LEN {
+    if h_out.len() != expected_mem_len {
         return Err(CombatError::InferenceFailed(format!(
-            "h_out 长度应为 {V7_MEM_LEN} ([1,16,384])，实际: {}",
+            "h_out 长度应为 {expected_mem_len}，实际: {}",
             h_out.len()
         )));
+    }
+    if let Some((m, s)) = v_obs {
+        if !m.is_finite() || !s.is_finite() {
+            return Err(CombatError::InferenceFailed(format!(
+                "v_obs 包含非有限数值: ({m}, {s})"
+            )));
+        }
     }
 
     let check_finite = |name: &str, slice: &[f32]| -> Result<(), CombatError> {
         if slice.iter().any(|v| !v.is_finite()) {
             return Err(CombatError::InferenceFailed(format!(
-                "V7 输出 {name} 包含 NaN/Inf"
+                "策略输出 {name} 包含 NaN/Inf"
             )));
         }
         Ok(())
@@ -664,7 +903,31 @@ pub fn decode_v7_outputs(
         target_tile,
         latency_ms,
         note: None,
+        v_obs,
     })
+}
+
+/// V7 兼容解码封装（固定校验 `h_out` 长度为 `V7_MEM_LEN = 6144`，`v_obs = None`）。
+pub fn decode_v7_outputs(
+    act5_logits: &[f32],
+    slot_logits: &[f32],
+    td_logits: &[f32],
+    h_out: &[f32],
+    grid: &GridSpec,
+    dock: &DockSpec,
+    latency_ms: f32,
+) -> Result<RawCombatOutput, CombatError> {
+    decode_combat_outputs(
+        act5_logits,
+        slot_logits,
+        td_logits,
+        h_out,
+        V7_MEM_LEN,
+        grid,
+        dock,
+        latency_ms,
+        None,
+    )
 }
 
 fn argmax(logits: &[f32]) -> (usize, f32) {
@@ -693,21 +956,357 @@ fn softmax_argmax(logits: &[f32]) -> (usize, f32) {
     (best_i, prob)
 }
 
-/// 基于 ONNX Runtime 的 V7 递归记忆作战后端（持有 `[1, 16, 384]` FP32 `h_mem`）。
-pub struct OrtV7Backend {
+/// 已校验通过的 ONNX I/O 契约摘要（由纯函数生成，便于离线单测校验逻辑而无需加载真实 `.so`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ValidatedOnnxContract {
+    version: CombatModelVersion,
+    mem_dim: usize,
+    has_v_obs: bool,
+}
+
+/// 端口元数据视图（解耦 `ort::value::Outlet`，使离线单测可直接构造任意合法/畸形签名）。
+struct PortDesc<'a> {
+    name: &'a str,
+    dtype: &'a ValueType,
+}
+
+/// 严格校验单端口的元素类型与张量维数；`expected_dims[i] == Some(d)` 时要求静态维精确匹配 `d`（`-1` 动态维按参数控制）。
+fn check_tensor_port(
+    port: &PortDesc<'_>,
+    expected_ty: TensorElementType,
+    expected_dims: &[Option<i64>],
+    allow_dynamic_at: &[bool],
+) -> Result<Vec<i64>, CombatError> {
+    let ValueType::Tensor { ty, shape, .. } = port.dtype else {
+        return Err(CombatError::ModelLoadFailed(format!(
+            "ONNX 端口 '{}' 不是张量类型: {:?}",
+            port.name, port.dtype
+        )));
+    };
+    if *ty != expected_ty {
+        return Err(CombatError::ModelLoadFailed(format!(
+            "ONNX 端口 '{}' 元素类型应为 {expected_ty:?}，实际: {ty:?}",
+            port.name
+        )));
+    }
+    if shape.len() != expected_dims.len() {
+        return Err(CombatError::ModelLoadFailed(format!(
+            "ONNX 端口 '{}' 秩(rank)应为 {}，实际: {} (shape={shape})",
+            port.name,
+            expected_dims.len(),
+            shape.len()
+        )));
+    }
+    for (idx, (&actual, (&exp, &allow_dyn))) in shape
+        .iter()
+        .zip(expected_dims.iter().zip(allow_dynamic_at.iter()))
+        .enumerate()
+    {
+        if let Some(e) = exp {
+            if actual != e && !(allow_dyn && actual < 0) {
+                return Err(CombatError::ModelLoadFailed(format!(
+                    "ONNX 端口 '{}' 第 {idx} 维应为 {e}，实际: {actual} (shape={shape})",
+                    port.name
+                )));
+            }
+        }
+    }
+    Ok(shape.iter().copied().collect())
+}
+
+/// 构造期允许的最大递归记忆维度上限（防止畸形 ONNX 元数据导致巨额堆分配）。
+const MAX_ONNX_MEM_DIM: i64 = 4096;
+
+/// 自动识别并校验 V7（12 输入）或 V11-85M（14 输入 + 5D `u8` `dir_bias` + 动态 `d_model` + 成对可选 `v_obs`）I/O 契约。
+fn validate_onnx_io_contract(
+    inputs: &[PortDesc<'_>],
+    outputs: &[PortDesc<'_>],
+) -> Result<ValidatedOnnxContract, CombatError> {
+    let find_in = |name: &str| inputs.iter().find(|p| p.name == name);
+    let find_out = |name: &str| outputs.iter().find(|p| p.name == name);
+    let input_names: Vec<&str> = inputs.iter().map(|i| i.name).collect();
+    let output_names: Vec<&str> = outputs.iter().map(|o| o.name).collect();
+
+    let looks_v11 =
+        find_in("dir_bias").is_some() && find_in("squad_tiles").is_some() && find_in("pair_bias").is_some();
+    let looks_v7 = find_in("dir_bias_f32").is_some();
+
+    if looks_v11 && !looks_v7 {
+        if inputs.len() != V11_REQUIRED_INPUTS.len() {
+            return Err(CombatError::ModelLoadFailed(format!(
+                "V11 ONNX 输入端口数量应为 {}，实际: {} ({input_names:?})",
+                V11_REQUIRED_INPUTS.len(),
+                inputs.len()
+            )));
+        }
+        for req in V11_REQUIRED_INPUTS {
+            if find_in(req).is_none() {
+                return Err(CombatError::ModelLoadFailed(format!(
+                    "V11 ONNX 缺少必需输入 '{req}'（现有输入: {input_names:?}）"
+                )));
+            }
+        }
+        for req in V11_REQUIRED_OUTPUTS {
+            if find_out(req).is_none() {
+                return Err(CombatError::ModelLoadFailed(format!(
+                    "V11 ONNX 缺少必需输出 '{req}'（现有输出: {output_names:?}）"
+                )));
+            }
+        }
+
+        // 逐一严格校验全部 14 个 V11 输入端口的元素类型与形状（特别是 5D u8 dir_bias 与 4 通道 pair_bias）
+        check_tensor_port(
+            find_in("grid").unwrap(),
+            TensorElementType::Float32,
+            &[
+                Some(1),
+                Some(V11_GRID_CHANNELS as i64),
+                Some(V7_GRID_H_PAD as i64),
+                Some(V7_GRID_W_PAD as i64),
+            ],
+            &[true, false, true, true],
+        )?;
+        check_tensor_port(
+            find_in("squad").unwrap(),
+            TensorElementType::Float32,
+            &[Some(1), Some(V7_SQUAD_SLOTS as i64), Some(V11_SQUAD_FEAT as i64)],
+            &[true, false, false],
+        )?;
+        check_tensor_port(
+            find_in("glob").unwrap(),
+            TensorElementType::Float32,
+            &[Some(1), Some(V11_GLOB_FEAT as i64)],
+            &[true, false],
+        )?;
+        check_tensor_port(
+            find_in("entities").unwrap(),
+            TensorElementType::Float32,
+            &[Some(1), Some(V7_ENTITIES_MAX as i64), Some(V11_ENTITY_FEAT as i64)],
+            &[true, false, false],
+        )?;
+        check_tensor_port(
+            find_in("entity_tiles").unwrap(),
+            TensorElementType::Int16,
+            &[Some(1), Some(V7_ENTITIES_MAX as i64)],
+            &[true, false],
+        )?;
+        check_tensor_port(
+            find_in("events").unwrap(),
+            TensorElementType::Float32,
+            &[Some(1), Some(V7_EVENTS_MAX as i64), Some(V7_EVENT_FEAT as i64)],
+            &[true, false, false],
+        )?;
+        check_tensor_port(
+            find_in("event_tiles").unwrap(),
+            TensorElementType::Int16,
+            &[Some(1), Some(V7_EVENTS_MAX as i64)],
+            &[true, false],
+        )?;
+        check_tensor_port(
+            find_in("squad_tiles").unwrap(),
+            TensorElementType::Int16,
+            &[Some(1), Some(V7_SQUAD_SLOTS as i64)],
+            &[true, false],
+        )?;
+        check_tensor_port(
+            find_in("mask_type").unwrap(),
+            TensorElementType::Float32,
+            &[Some(1), Some(V7_MASK_TYPES as i64)],
+            &[true, false],
+        )?;
+        check_tensor_port(
+            find_in("mask_slot").unwrap(),
+            TensorElementType::Float32,
+            &[Some(1), Some(V7_MASK_TYPES as i64), Some(V7_SQUAD_SLOTS as i64)],
+            &[true, false, false],
+        )?;
+        check_tensor_port(
+            find_in("mask_tile").unwrap(),
+            TensorElementType::Float32,
+            &[Some(1), Some(V7_SQUAD_SLOTS as i64), Some(V7_TILES_PAD as i64)],
+            &[true, false, true],
+        )?;
+        // 关键硬校验：dir_bias 必须是 5D [1, 8, 140, 4, 12] Uint8，拒绝 4D 或浮点误导出
+        check_tensor_port(
+            find_in("dir_bias").unwrap(),
+            TensorElementType::Uint8,
+            &[
+                Some(1),
+                Some(V7_SQUAD_SLOTS as i64),
+                Some(V7_TILES_PAD as i64),
+                Some(V7_DIRS as i64),
+                Some(V11_DIR_BIAS_FEAT as i64),
+            ],
+            &[true, false, true, false, false],
+        )?;
+        check_tensor_port(
+            find_in("pair_bias").unwrap(),
+            TensorElementType::Float32,
+            &[
+                Some(1),
+                Some(V7_TILES_PAD as i64),
+                Some(V7_TILES_PAD as i64),
+                Some(V11_PAIR_BIAS_CH as i64),
+            ],
+            &[true, true, true, false],
+        )?;
+
+        // 动态提取 h_in 的 d_model（支持 Full 448 / Mini 224 等合理正整数宽度，防畸形元数据巨额分配）
+        let h_in_shape = check_tensor_port(
+            find_in("h_in").unwrap(),
+            TensorElementType::Float32,
+            &[Some(1), Some(V11_MEM_SLOTS as i64), None],
+            &[true, false, false],
+        )?;
+        let d_model = h_in_shape[2];
+        if d_model <= 0 || d_model > MAX_ONNX_MEM_DIM {
+            return Err(CombatError::ModelLoadFailed(format!(
+                "V11 ONNX h_in 的 d_model 必须在 1..={MAX_ONNX_MEM_DIM} 内，实际: {d_model}"
+            )));
+        }
+        let mem_dim = d_model as usize;
+
+        // 构造期同步校验全部 4 个必需输出的 dtype 与秩，防止导出头不匹配在战局中途才暴露
+        check_tensor_port(
+            find_out("act5_logits").unwrap(),
+            TensorElementType::Float32,
+            &[Some(1), Some(V7_ACT5_CLASSES as i64)],
+            &[true, false],
+        )?;
+        check_tensor_port(
+            find_out("slot_logits").unwrap(),
+            TensorElementType::Float32,
+            &[Some(1), Some(V7_SQUAD_SLOTS as i64)],
+            &[true, false],
+        )?;
+        check_tensor_port(
+            find_out("td_logits").unwrap(),
+            TensorElementType::Float32,
+            &[Some(1), Some((V7_TILES_PAD * V7_DIRS) as i64)],
+            &[true, true],
+        )?;
+        check_tensor_port(
+            find_out("h_out").unwrap(),
+            TensorElementType::Float32,
+            &[Some(1), Some(V11_MEM_SLOTS as i64), Some(d_model)],
+            &[true, false, false],
+        )?;
+
+        // 可选价值观测头 v_obs_mean / v_obs_std 必须成对出现，缺一则报错以防导出截断
+        let mean_port = find_out(V11_OPTIONAL_VOBS_OUTPUTS[0]);
+        let std_port = find_out(V11_OPTIONAL_VOBS_OUTPUTS[1]);
+        let has_v_obs = match (mean_port, std_port) {
+            (Some(mp), Some(sp)) => {
+                for p in [mp, sp] {
+                    if !matches!(
+                        p.dtype,
+                        ValueType::Tensor {
+                            ty: TensorElementType::Float32,
+                            ..
+                        }
+                    ) {
+                        return Err(CombatError::ModelLoadFailed(format!(
+                            "V11 ONNX 可选输出 '{}' 必须为 Float32 张量，实际: {:?}",
+                            p.name, p.dtype
+                        )));
+                    }
+                }
+                true
+            }
+            (None, None) => false,
+            _ => {
+                return Err(CombatError::ModelLoadFailed(format!(
+                    "V11 ONNX 可选输出 v_obs_mean 与 v_obs_std 必须成对存在（现有输出: {output_names:?}）"
+                )));
+            }
+        };
+
+        return Ok(ValidatedOnnxContract {
+            version: CombatModelVersion::V11,
+            mem_dim,
+            has_v_obs,
+        });
+    }
+
+    if looks_v7 && !looks_v11 {
+        if inputs.len() != V7_REQUIRED_INPUTS.len() {
+            return Err(CombatError::ModelLoadFailed(format!(
+                "V7 ONNX 输入端口数量应为 {}，实际: {} ({input_names:?})",
+                V7_REQUIRED_INPUTS.len(),
+                inputs.len()
+            )));
+        }
+        for req in V7_REQUIRED_INPUTS {
+            if find_in(req).is_none() {
+                return Err(CombatError::ModelLoadFailed(format!(
+                    "V7 ONNX 缺少必需输入 '{req}'（现有输入: {input_names:?}）"
+                )));
+            }
+        }
+        for req in V7_REQUIRED_OUTPUTS {
+            if find_out(req).is_none() {
+                return Err(CombatError::ModelLoadFailed(format!(
+                    "V7 ONNX 缺少必需输出 '{req}'（现有输出: {output_names:?}）"
+                )));
+            }
+        }
+        check_tensor_port(
+            find_out("act5_logits").unwrap(),
+            TensorElementType::Float32,
+            &[Some(1), Some(V7_ACT5_CLASSES as i64)],
+            &[true, false],
+        )?;
+        check_tensor_port(
+            find_out("slot_logits").unwrap(),
+            TensorElementType::Float32,
+            &[Some(1), Some(V7_SQUAD_SLOTS as i64)],
+            &[true, false],
+        )?;
+        check_tensor_port(
+            find_out("td_logits").unwrap(),
+            TensorElementType::Float32,
+            &[Some(1), Some((V7_TILES_PAD * V7_DIRS) as i64)],
+            &[true, true],
+        )?;
+        check_tensor_port(
+            find_out("h_out").unwrap(),
+            TensorElementType::Float32,
+            &[Some(1), Some(V7_MEM_SLOTS as i64), Some(V7_MEM_DIM as i64)],
+            &[true, false, false],
+        )?;
+        return Ok(ValidatedOnnxContract {
+            version: CombatModelVersion::V7,
+            mem_dim: V7_MEM_DIM,
+            has_v_obs: false,
+        });
+    }
+
+    Err(CombatError::ModelLoadFailed(format!(
+        "无法识别作战 ONNX 模型版本（既不匹配 V7 12 输入也不匹配 V11 14 输入；现有输入: {input_names:?}）"
+    )))
+}
+
+/// 基于 ONNX Runtime 的统一作战递归记忆后端（自动兼容 V7 12 输入与 V11-85M 14 输入）。
+pub struct OrtCombatBackend {
     session: Session,
+    version: CombatModelVersion,
+    mem_dim: usize,
+    has_v_obs: bool,
     h_mem: Vec<f32>,
     backend_name: String,
 }
 
-impl OrtV7Backend {
-    /// 加载 `CombatONNXWrapper` ONNX 模型，复用进程级共享 ORT 环境，并校验全部 12 输入 + 4 输出契约。
+/// 100% 向后兼容旧类型名别名。
+pub type OrtV7Backend = OrtCombatBackend;
+
+impl OrtCombatBackend {
+    /// 加载 V7 或 V11-85M ONNX 模型，复用进程级共享 ORT 环境，并在构造期严格校验全部 I/O 契约。
     pub fn new(ort_lib_path: &str, model_path: &str) -> Result<Self, CombatError> {
         let env = shared_ort_env(ort_lib_path).map_err(CombatError::InitFailed)?;
         let path = Path::new(model_path);
         if !path.is_file() {
             return Err(CombatError::ModelLoadFailed(format!(
-                "找不到 V7 作战 ONNX 模型: {}",
+                "找不到作战 ONNX 模型: {}",
                 path.display()
             )));
         }
@@ -723,62 +1322,70 @@ impl OrtV7Backend {
             .with_intra_op_spinning(false)
             .map_err(|e| CombatError::ModelLoadFailed(format!("spin control: {e}")))?
             .commit_from_file(path)
-            .map_err(|e| CombatError::ModelLoadFailed(format!("加载 V7 ONNX 失败: {e}")))?;
+            .map_err(|e| CombatError::ModelLoadFailed(format!("加载作战 ONNX 失败: {e}")))?;
 
-        // 构造期校验全部 12 输入与 4 输出名称，避免在战斗中途才暴露模型导出不匹配
-        let input_names: Vec<&str> = session.inputs().iter().map(|i| i.name()).collect();
-        for req in V7_REQUIRED_INPUTS {
-            if !input_names.contains(&req) {
-                return Err(CombatError::ModelLoadFailed(format!(
-                    "V7 ONNX 缺少必需输入 '{req}'（现有输入: {input_names:?}）"
-                )));
-            }
-        }
-        let output_names: Vec<&str> = session.outputs().iter().map(|o| o.name()).collect();
-        for req in V7_REQUIRED_OUTPUTS {
-            if !output_names.contains(&req) {
-                return Err(CombatError::ModelLoadFailed(format!(
-                    "V7 ONNX 缺少必需输出 '{req}'（现有输出: {output_names:?}）"
-                )));
-            }
-        }
+        let in_descs: Vec<PortDesc<'_>> = session
+            .inputs()
+            .iter()
+            .map(|o: &Outlet| PortDesc {
+                name: o.name(),
+                dtype: o.dtype(),
+            })
+            .collect();
+        let out_descs: Vec<PortDesc<'_>> = session
+            .outputs()
+            .iter()
+            .map(|o: &Outlet| PortDesc {
+                name: o.name(),
+                dtype: o.dtype(),
+            })
+            .collect();
+        let contract = validate_onnx_io_contract(&in_descs, &out_descs)?;
 
         let stem = path
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("v7.onnx");
+            .unwrap_or(match contract.version {
+                CombatModelVersion::V7 => "v7.onnx",
+                CombatModelVersion::V11 => "v11.onnx",
+            });
+        let prefix = match contract.version {
+            CombatModelVersion::V7 => "ort-v7",
+            CombatModelVersion::V11 => "ort-v11",
+        };
+        let mem_len = V11_MEM_SLOTS * contract.mem_dim;
 
         Ok(Self {
             session,
-            h_mem: vec![0.0f32; V7_MEM_LEN],
-            backend_name: format!("ort-v7:{stem}"),
+            version: contract.version,
+            mem_dim: contract.mem_dim,
+            has_v_obs: contract.has_v_obs,
+            h_mem: vec![0.0f32; mem_len],
+            backend_name: format!("{prefix}:{stem}"),
         })
     }
 
-    /// 只读访问当前递归记忆缓冲（长度恒为 6144）。
+    /// 只读访问当前递归记忆缓冲（V7 长度 6144；V11 长度 `16 * d_model`）。
     pub fn h_mem(&self) -> &[f32] {
         &self.h_mem
     }
-}
 
-impl CombatBackend for OrtV7Backend {
-    fn name(&self) -> &str {
-        &self.backend_name
+    #[inline]
+    pub fn version(&self) -> CombatModelVersion {
+        self.version
     }
 
-    fn model_ready(&self) -> bool {
-        true
+    #[inline]
+    pub fn mem_dim(&self) -> usize {
+        self.mem_dim
     }
 
-    fn reset_memory(&mut self) {
-        self.h_mem.fill(0.0);
+    #[inline]
+    pub fn has_v_obs(&self) -> bool {
+        self.has_v_obs
     }
 
-    fn infer(&mut self, obs: &CombatFrameObs<'_>) -> Result<RawCombatOutput, CombatError> {
-        let t0 = Instant::now();
-        obs.grid.validate()?;
-        obs.dock.validate()?;
-
+    fn infer_v7(&mut self, obs: &CombatFrameObs<'_>, t0: Instant) -> Result<RawCombatOutput, CombatError> {
         // 尚未挂载视觉到 V7 编码器时，安全待命且绝不 panic 或污染 h_mem
         let Some(batch) = obs.v7_batch else {
             return Ok(RawCombatOutput {
@@ -787,6 +1394,7 @@ impl CombatBackend for OrtV7Backend {
                 target_tile: None,
                 latency_ms: 0.0,
                 note: Some("waiting_v7_obs".to_string()),
+                v_obs: None,
             });
         };
 
@@ -956,6 +1564,266 @@ impl CombatBackend for OrtV7Backend {
         self.h_mem.copy_from_slice(mem_slice);
         Ok(out)
     }
+
+    fn infer_v11(&mut self, obs: &CombatFrameObs<'_>, t0: Instant) -> Result<RawCombatOutput, CombatError> {
+        // 尚未挂载关卡预设或视觉编码尚未产出合法帧时，安全待命且绝不污染 h_mem
+        let Some(batch) = obs.v11_batch else {
+            return Ok(RawCombatOutput {
+                intent: CombatIntent::Wait,
+                confidence: 0.0,
+                target_tile: None,
+                latency_ms: 0.0,
+                note: Some("waiting_v11_obs".to_string()),
+                v_obs: None,
+            });
+        };
+
+        batch.validate_for_stage(obs.grid.rows, obs.grid.cols)?;
+        let expected_mem_len = V11_MEM_SLOTS * self.mem_dim;
+        if self.h_mem.len() != expected_mem_len || self.h_mem.iter().any(|v| !v.is_finite()) {
+            return Err(CombatError::InferenceFailed(
+                "V11 内部 h_mem 长度或数值异常".into(),
+            ));
+        }
+
+        let h = batch.rows as usize;
+        let w = batch.cols as usize;
+        let hw = h * w;
+
+        // 零拷贝视图构造全部 14 个 V11 输入张量
+        let t_grid =
+            TensorRef::from_array_view(([1usize, V11_GRID_CHANNELS, h, w], batch.grid.as_slice()))
+                .map_err(|e| CombatError::InferenceFailed(format!("构造 V11 grid 视图失败: {e}")))?;
+        let t_squad = TensorRef::from_array_view((
+            [1usize, V7_SQUAD_SLOTS, V11_SQUAD_FEAT],
+            batch.squad.as_slice(),
+        ))
+        .map_err(|e| CombatError::InferenceFailed(format!("构造 V11 squad 视图失败: {e}")))?;
+        let t_glob =
+            TensorRef::from_array_view(([1usize, V11_GLOB_FEAT], batch.glob.as_slice()))
+                .map_err(|e| CombatError::InferenceFailed(format!("构造 V11 glob 视图失败: {e}")))?;
+        let t_entities = TensorRef::from_array_view((
+            [1usize, V7_ENTITIES_MAX, V11_ENTITY_FEAT],
+            batch.entities.as_slice(),
+        ))
+        .map_err(|e| CombatError::InferenceFailed(format!("构造 V11 entities 视图失败: {e}")))?;
+        let t_entity_tiles = TensorRef::from_array_view((
+            [1usize, V7_ENTITIES_MAX],
+            batch.entity_tiles.as_slice(),
+        ))
+        .map_err(|e| {
+            CombatError::InferenceFailed(format!("构造 V11 entity_tiles 视图失败: {e}"))
+        })?;
+        let t_events = TensorRef::from_array_view((
+            [1usize, V7_EVENTS_MAX, V7_EVENT_FEAT],
+            batch.events.as_slice(),
+        ))
+        .map_err(|e| CombatError::InferenceFailed(format!("构造 V11 events 视图失败: {e}")))?;
+        let t_event_tiles = TensorRef::from_array_view((
+            [1usize, V7_EVENTS_MAX],
+            batch.event_tiles.as_slice(),
+        ))
+        .map_err(|e| {
+            CombatError::InferenceFailed(format!("构造 V11 event_tiles 视图失败: {e}"))
+        })?;
+        let t_squad_tiles = TensorRef::from_array_view((
+            [1usize, V7_SQUAD_SLOTS],
+            batch.squad_tiles.as_slice(),
+        ))
+        .map_err(|e| {
+            CombatError::InferenceFailed(format!("构造 V11 squad_tiles 视图失败: {e}"))
+        })?;
+        let t_mask_type =
+            TensorRef::from_array_view(([1usize, V7_MASK_TYPES], batch.mask_type.as_slice()))
+                .map_err(|e| {
+                    CombatError::InferenceFailed(format!("构造 V11 mask_type 视图失败: {e}"))
+                })?;
+        let t_mask_slot = TensorRef::from_array_view((
+            [1usize, V7_MASK_TYPES, V7_SQUAD_SLOTS],
+            batch.mask_slot.as_slice(),
+        ))
+        .map_err(|e| CombatError::InferenceFailed(format!("构造 V11 mask_slot 视图失败: {e}")))?;
+        let t_mask_tile = TensorRef::from_array_view((
+            [1usize, V7_SQUAD_SLOTS, hw],
+            batch.mask_tile.as_slice(),
+        ))
+        .map_err(|e| CombatError::InferenceFailed(format!("构造 V11 mask_tile 视图失败: {e}")))?;
+        let t_dir_bias = TensorRef::from_array_view((
+            [1usize, V7_SQUAD_SLOTS, hw, V7_DIRS, V11_DIR_BIAS_FEAT],
+            batch.dir_bias_u8.as_slice(),
+        ))
+        .map_err(|e| CombatError::InferenceFailed(format!("构造 V11 dir_bias 视图失败: {e}")))?;
+        let t_h_in = TensorRef::from_array_view((
+            [V7_MEM_BATCH, V11_MEM_SLOTS, self.mem_dim],
+            self.h_mem.as_slice(),
+        ))
+        .map_err(|e| CombatError::InferenceFailed(format!("构造 V11 h_in 视图失败: {e}")))?;
+        let t_pair_bias = TensorRef::from_array_view((
+            [1usize, hw, hw, V11_PAIR_BIAS_CH],
+            batch.pair_bias.as_slice(),
+        ))
+        .map_err(|e| CombatError::InferenceFailed(format!("构造 V11 pair_bias 视图失败: {e}")))?;
+
+        let outputs = self
+            .session
+            .run(ort::inputs![
+                "grid" => t_grid,
+                "squad" => t_squad,
+                "glob" => t_glob,
+                "entities" => t_entities,
+                "entity_tiles" => t_entity_tiles,
+                "events" => t_events,
+                "event_tiles" => t_event_tiles,
+                "squad_tiles" => t_squad_tiles,
+                "mask_type" => t_mask_type,
+                "mask_slot" => t_mask_slot,
+                "mask_tile" => t_mask_tile,
+                "dir_bias" => t_dir_bias,
+                "h_in" => t_h_in,
+                "pair_bias" => t_pair_bias,
+            ])
+            .map_err(|e| CombatError::InferenceFailed(format!("V11 Session::run 失败: {e}")))?;
+
+        let (act5_shape, act5_slice) = outputs
+            .get("act5_logits")
+            .ok_or_else(|| CombatError::InferenceFailed("V11 输出缺少 act5_logits".into()))?
+            .try_extract_tensor::<f32>()
+            .map_err(|e| CombatError::InferenceFailed(format!("读取 act5_logits 失败: {e}")))?;
+        let (slot_shape, slot_slice) = outputs
+            .get("slot_logits")
+            .ok_or_else(|| CombatError::InferenceFailed("V11 输出缺少 slot_logits".into()))?
+            .try_extract_tensor::<f32>()
+            .map_err(|e| CombatError::InferenceFailed(format!("读取 slot_logits 失败: {e}")))?;
+        let (td_shape, td_slice) = outputs
+            .get("td_logits")
+            .ok_or_else(|| CombatError::InferenceFailed("V11 输出缺少 td_logits".into()))?
+            .try_extract_tensor::<f32>()
+            .map_err(|e| CombatError::InferenceFailed(format!("读取 td_logits 失败: {e}")))?;
+        let (mem_shape, mem_slice) = outputs
+            .get("h_out")
+            .ok_or_else(|| CombatError::InferenceFailed("V11 输出缺少 h_out".into()))?
+            .try_extract_tensor::<f32>()
+            .map_err(|e| CombatError::InferenceFailed(format!("读取 h_out 失败: {e}")))?;
+
+        let expected_td_dim = (hw * V7_DIRS) as i64;
+        if act5_shape.len() != 2 || act5_shape[0] != 1 || act5_shape[1] != V7_ACT5_CLASSES as i64 {
+            return Err(CombatError::InferenceFailed(format!(
+                "V11 act5_logits 形状应为 [1, {V7_ACT5_CLASSES}]，实际: {act5_shape}"
+            )));
+        }
+        if slot_shape.len() != 2 || slot_shape[0] != 1 || slot_shape[1] != V7_SQUAD_SLOTS as i64 {
+            return Err(CombatError::InferenceFailed(format!(
+                "V11 slot_logits 形状应为 [1, {V7_SQUAD_SLOTS}]，实际: {slot_shape}"
+            )));
+        }
+        if td_shape.len() != 2 || td_shape[0] != 1 || td_shape[1] != expected_td_dim {
+            return Err(CombatError::InferenceFailed(format!(
+                "V11 td_logits 形状应为 [1, {expected_td_dim}]，实际: {td_shape}"
+            )));
+        }
+        if mem_shape.len() != 3
+            || mem_shape[0] != V7_MEM_BATCH as i64
+            || mem_shape[1] != V11_MEM_SLOTS as i64
+            || mem_shape[2] != self.mem_dim as i64
+        {
+            return Err(CombatError::InferenceFailed(format!(
+                "V11 h_out 形状应为 [1, {V11_MEM_SLOTS}, {}]，实际: {mem_shape}",
+                self.mem_dim
+            )));
+        }
+
+        // 可选价值观测头（若模型导出则严格校验标量元素数与有限性）
+        let v_obs = if self.has_v_obs {
+            let (_, mean_slice) = outputs
+                .get(V11_OPTIONAL_VOBS_OUTPUTS[0])
+                .ok_or_else(|| CombatError::InferenceFailed("V11 输出缺少 v_obs_mean".into()))?
+                .try_extract_tensor::<f32>()
+                .map_err(|e| CombatError::InferenceFailed(format!("读取 v_obs_mean 失败: {e}")))?;
+            let (_, std_slice) = outputs
+                .get(V11_OPTIONAL_VOBS_OUTPUTS[1])
+                .ok_or_else(|| CombatError::InferenceFailed("V11 输出缺少 v_obs_std".into()))?
+                .try_extract_tensor::<f32>()
+                .map_err(|e| CombatError::InferenceFailed(format!("读取 v_obs_std 失败: {e}")))?;
+            if mean_slice.len() != 1 || std_slice.len() != 1 {
+                return Err(CombatError::InferenceFailed(format!(
+                    "V11 v_obs 输出应为单元素，实际: mean={}, std={}",
+                    mean_slice.len(),
+                    std_slice.len()
+                )));
+            }
+            let (m, s) = (mean_slice[0], std_slice[0]);
+            if !m.is_finite() || !s.is_finite() {
+                return Err(CombatError::InferenceFailed(format!(
+                    "V11 v_obs 输出包含 NaN/Inf: ({m}, {s})"
+                )));
+            }
+            Some((m, s))
+        } else {
+            None
+        };
+
+        let latency_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let decode_grid = GridSpec::with_dimensions(batch.rows, batch.cols);
+        let out = decode_combat_outputs(
+            act5_slice,
+            slot_slice,
+            td_slice,
+            mem_slice,
+            expected_mem_len,
+            &decode_grid,
+            &obs.dock,
+            latency_ms,
+            v_obs,
+        )?;
+
+        if let CombatIntent::Deploy { row, col, .. } = out.intent {
+            if row >= obs.grid.rows || col >= obs.grid.cols {
+                return Err(CombatError::InferenceFailed(format!(
+                    "V11 解码部署格 ({row}, {col}) 落入关卡({}x{})外围 padding 区",
+                    obs.grid.rows, obs.grid.cols
+                )));
+            }
+        }
+
+        // 仅在全部输出通过校验后写回递归记忆，保证异常帧不污染 GRU 状态
+        self.h_mem.copy_from_slice(mem_slice);
+        Ok(out)
+    }
+}
+
+impl CombatBackend for OrtCombatBackend {
+    fn name(&self) -> &str {
+        &self.backend_name
+    }
+
+    fn model_ready(&self) -> bool {
+        true
+    }
+
+    fn model_version(&self) -> CombatModelVersion {
+        self.version
+    }
+
+    fn policy_step_interval_ms(&self) -> u64 {
+        match self.version {
+            CombatModelVersion::V7 => 0,
+            CombatModelVersion::V11 => V11_POLICY_STEP_MS,
+        }
+    }
+
+    fn reset_memory(&mut self) {
+        self.h_mem.fill(0.0);
+    }
+
+    fn infer(&mut self, obs: &CombatFrameObs<'_>) -> Result<RawCombatOutput, CombatError> {
+        let t0 = Instant::now();
+        obs.grid.validate()?;
+        obs.dock.validate()?;
+        match self.version {
+            CombatModelVersion::V7 => self.infer_v7(obs, t0),
+            CombatModelVersion::V11 => self.infer_v11(obs, t0),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1005,6 +1873,7 @@ mod tests {
             grid,
             dock,
             v7_batch: None,
+            v11_batch: None,
         };
         let out0 = backend.infer(&obs_black).unwrap();
         assert_eq!(out0.intent, CombatIntent::Wait);
@@ -1029,6 +1898,7 @@ mod tests {
             grid,
             dock,
             v7_batch: None,
+            v11_batch: None,
         };
 
         let d1 = backend.infer(&make_obs(200)).unwrap();
@@ -1085,6 +1955,7 @@ mod tests {
             grid,
             dock,
             v7_batch: None,
+            v11_batch: None,
         };
         assert_eq!(obs_ok.validate_and_stride().unwrap(), stride);
 
@@ -1100,6 +1971,7 @@ mod tests {
             grid,
             dock,
             v7_batch: None,
+            v11_batch: None,
         };
         assert!(matches!(
             obs_short.validate_and_stride(),
@@ -1214,5 +2086,237 @@ mod tests {
             decode_v7_outputs(&deploy_act, &slot_logits, &td_peak, &bad_mem, &grid, &dock, 5.0),
             Err(CombatError::InferenceFailed(_))
         ));
+    }
+
+    #[test]
+    fn quant_dir_bias_u8_handles_boundaries_rounding_and_non_finite() {
+        assert_eq!(quant_dir_bias_u8(0.0), 0);
+        assert_eq!(quant_dir_bias_u8(-1.5), 0);
+        assert_eq!(quant_dir_bias_u8(f32::NAN), 0);
+        assert_eq!(quant_dir_bias_u8(f32::NEG_INFINITY), 0);
+        assert_eq!(quant_dir_bias_u8(f32::INFINITY), 0);
+        assert_eq!(quant_dir_bias_u8(1.0), 64);
+        assert_eq!(quant_dir_bias_u8(0.5), 32);
+        assert_eq!(quant_dir_bias_u8(0.25), 16);
+        assert_eq!(quant_dir_bias_u8(3.5), 224);
+        assert_eq!(quant_dir_bias_u8(4.0), 255);
+        assert_eq!(quant_dir_bias_u8(10.0), 255);
+    }
+
+    #[test]
+    fn v11_tensor_batch_validates_all_13_observation_tensors_finiteness_and_tile_bounds() {
+        let mut batch = V11TensorBatch::zeros(10, 14).unwrap();
+        assert_eq!(batch.grid.len(), V11_GRID_CHANNELS * 140);
+        assert_eq!(batch.squad.len(), 8 * V11_SQUAD_FEAT);
+        assert_eq!(batch.glob.len(), V11_GLOB_FEAT);
+        assert_eq!(batch.entities.len(), 8 * V11_ENTITY_FEAT);
+        assert_eq!(batch.squad_tiles.len(), 8);
+        assert_eq!(batch.dir_bias_u8.len(), 8 * 140 * 4 * V11_DIR_BIAS_FEAT);
+        assert_eq!(batch.pair_bias.len(), 140 * 140 * V11_PAIR_BIAS_CH);
+        assert!(batch.validate(10, 14).is_ok());
+        assert!(batch.validate_for_stage(7, 11).is_ok());
+        assert!(batch.validate_for_stage(11, 14).is_err());
+
+        batch.pair_bias[99] = f32::INFINITY;
+        assert!(matches!(
+            batch.validate(10, 14),
+            Err(CombatError::InferenceFailed(_))
+        ));
+
+        let mut bad_tile = V11TensorBatch::zeros(10, 14).unwrap();
+        bad_tile.squad_tiles[0] = 140;
+        assert!(matches!(
+            bad_tile.validate(10, 14),
+            Err(CombatError::InferenceFailed(_))
+        ));
+
+        let mut bad_dir = V11TensorBatch::zeros(10, 14).unwrap();
+        bad_dir.dir_bias_u8.pop();
+        assert!(matches!(
+            bad_dir.validate(10, 14),
+            Err(CombatError::InferenceFailed(_))
+        ));
+    }
+
+    #[test]
+    fn decode_combat_outputs_supports_dynamic_v11_memory_and_optional_v_obs() {
+        let grid = GridSpec::with_dimensions(10, 14);
+        let dock = DockSpec::default();
+        let act5 = [-1.0f32, 3.0, -2.0, -2.0, -2.0];
+        let mut slot_logits = vec![0.0f32; V7_SQUAD_SLOTS];
+        slot_logits[5] = 4.0;
+        let mut td_logits = vec![0.0f32; 10 * 14 * 4];
+        td_logits[(4 * 14 + 3) * 4 + 2] = 6.0; // (4, 3) Down
+
+        for mem_dim in [V11_MEM_DIM_FULL, V11_MEM_DIM_MINI] {
+            let h_out = vec![0.1f32; V11_MEM_SLOTS * mem_dim];
+            let out = decode_combat_outputs(
+                &act5,
+                &slot_logits,
+                &td_logits,
+                &h_out,
+                V11_MEM_SLOTS * mem_dim,
+                &grid,
+                &dock,
+                12.5,
+                Some((0.72, 0.14)),
+            )
+            .unwrap();
+            assert_eq!(
+                out.intent,
+                CombatIntent::Deploy {
+                    slot: 5,
+                    row: 4,
+                    col: 3,
+                    dir: CombatDirection::Down,
+                }
+            );
+            assert_eq!(out.v_obs, Some((0.72, 0.14)));
+        }
+
+        // 非有限 v_obs 必须拒绝
+        let h_out = vec![0.0f32; V11_MEM_SLOTS * V11_MEM_DIM_FULL];
+        assert!(matches!(
+            decode_combat_outputs(
+                &act5,
+                &slot_logits,
+                &td_logits,
+                &h_out,
+                h_out.len(),
+                &grid,
+                &dock,
+                5.0,
+                Some((f32::NAN, 0.1)),
+            ),
+            Err(CombatError::InferenceFailed(_))
+        ));
+    }
+
+    #[test]
+    fn onnx_io_contract_auto_detects_v7_and_v11_and_rejects_malformed_dir_bias_or_partial_vobs() {
+        use ort::value::{Shape, SymbolicDimensions};
+
+        let tensor = |ty: TensorElementType, dims: &[i64]| ValueType::Tensor {
+            ty,
+            shape: Shape::new(dims.iter().copied()),
+            dimension_symbols: SymbolicDimensions::empty(dims.len()),
+        };
+
+        let make_v11_inputs = |dir_bias_ty: TensorElementType, dir_bias_dims: &[i64], d_model: i64| {
+            vec![
+                ("grid", tensor(TensorElementType::Float32, &[1, 38, 10, 14])),
+                ("squad", tensor(TensorElementType::Float32, &[1, 8, 59])),
+                ("glob", tensor(TensorElementType::Float32, &[1, 27])),
+                ("entities", tensor(TensorElementType::Float32, &[1, 8, 18])),
+                ("entity_tiles", tensor(TensorElementType::Int16, &[1, 8])),
+                ("events", tensor(TensorElementType::Float32, &[1, 64, 15])),
+                ("event_tiles", tensor(TensorElementType::Int16, &[1, 64])),
+                ("squad_tiles", tensor(TensorElementType::Int16, &[1, 8])),
+                ("mask_type", tensor(TensorElementType::Float32, &[1, 4])),
+                ("mask_slot", tensor(TensorElementType::Float32, &[1, 4, 8])),
+                ("mask_tile", tensor(TensorElementType::Float32, &[1, 8, 140])),
+                ("dir_bias", tensor(dir_bias_ty, dir_bias_dims)),
+                ("h_in", tensor(TensorElementType::Float32, &[1, 16, d_model])),
+                ("pair_bias", tensor(TensorElementType::Float32, &[1, 140, 140, 4])),
+            ]
+        };
+        let make_v11_outputs = |d_model: i64, with_mean: bool, with_std: bool| {
+            let mut v = vec![
+                ("act5_logits", tensor(TensorElementType::Float32, &[1, 5])),
+                ("slot_logits", tensor(TensorElementType::Float32, &[1, 8])),
+                ("td_logits", tensor(TensorElementType::Float32, &[1, 560])),
+                ("h_out", tensor(TensorElementType::Float32, &[1, 16, d_model])),
+            ];
+            if with_mean {
+                v.push(("v_obs_mean", tensor(TensorElementType::Float32, &[1])));
+            }
+            if with_std {
+                v.push(("v_obs_std", tensor(TensorElementType::Float32, &[1])));
+            }
+            v
+        };
+
+        // 1) V11 Full (d_model=448) 带成对 v_obs 通过
+        let ins_full = make_v11_inputs(TensorElementType::Uint8, &[1, 8, 140, 4, 12], 448);
+        let outs_full = make_v11_outputs(448, true, true);
+        let in_p: Vec<_> = ins_full.iter().map(|(n, d)| PortDesc { name: n, dtype: d }).collect();
+        let out_p: Vec<_> = outs_full.iter().map(|(n, d)| PortDesc { name: n, dtype: d }).collect();
+        let c_full = validate_onnx_io_contract(&in_p, &out_p).unwrap();
+        assert_eq!(c_full.version, CombatModelVersion::V11);
+        assert_eq!(c_full.mem_dim, 448);
+        assert!(c_full.has_v_obs);
+
+        // 2) V11 Mini (d_model=224) 不带 v_obs 通过
+        let ins_mini = make_v11_inputs(TensorElementType::Uint8, &[1, 8, 140, 4, 12], 224);
+        let outs_mini = make_v11_outputs(224, false, false);
+        let in_p: Vec<_> = ins_mini.iter().map(|(n, d)| PortDesc { name: n, dtype: d }).collect();
+        let out_p: Vec<_> = outs_mini.iter().map(|(n, d)| PortDesc { name: n, dtype: d }).collect();
+        let c_mini = validate_onnx_io_contract(&in_p, &out_p).unwrap();
+        assert_eq!(c_mini.version, CombatModelVersion::V11);
+        assert_eq!(c_mini.mem_dim, 224);
+        assert!(!c_mini.has_v_obs);
+
+        // 3) 4D dir_bias 必须以 ModelLoadFailed 拒绝
+        let ins_4d = make_v11_inputs(TensorElementType::Uint8, &[8, 140, 4, 12], 448);
+        let in_p: Vec<_> = ins_4d.iter().map(|(n, d)| PortDesc { name: n, dtype: d }).collect();
+        let out_p: Vec<_> = outs_full.iter().map(|(n, d)| PortDesc { name: n, dtype: d }).collect();
+        assert!(matches!(
+            validate_onnx_io_contract(&in_p, &out_p),
+            Err(CombatError::ModelLoadFailed(_))
+        ));
+
+        // 4) Float32 dir_bias 必须以 ModelLoadFailed 拒绝
+        let ins_f32 = make_v11_inputs(TensorElementType::Float32, &[1, 8, 140, 4, 12], 448);
+        let in_p: Vec<_> = ins_f32.iter().map(|(n, d)| PortDesc { name: n, dtype: d }).collect();
+        assert!(matches!(
+            validate_onnx_io_contract(&in_p, &out_p),
+            Err(CombatError::ModelLoadFailed(_))
+        ));
+
+        // 5) 仅导出 v_obs_mean 缺 v_obs_std 必须以 ModelLoadFailed 拒绝
+        let outs_half = make_v11_outputs(448, true, false);
+        let in_p: Vec<_> = ins_full.iter().map(|(n, d)| PortDesc { name: n, dtype: d }).collect();
+        let out_p: Vec<_> = outs_half.iter().map(|(n, d)| PortDesc { name: n, dtype: d }).collect();
+        assert!(matches!(
+            validate_onnx_io_contract(&in_p, &out_p),
+            Err(CombatError::ModelLoadFailed(_))
+        ));
+
+        // 6) 拒绝额外未知输入、超大 d_model (> 4096) 与非 Float32 动作输出
+        let mut ins_extra = ins_full.clone();
+        ins_extra.push(("unexpected_input", tensor(TensorElementType::Float32, &[1])));
+        let in_p: Vec<_> = ins_extra.iter().map(|(n, d)| PortDesc { name: n, dtype: d }).collect();
+        let out_p: Vec<_> = outs_full.iter().map(|(n, d)| PortDesc { name: n, dtype: d }).collect();
+        assert!(matches!(
+            validate_onnx_io_contract(&in_p, &out_p),
+            Err(CombatError::ModelLoadFailed(_))
+        ));
+
+        let ins_huge_mem = make_v11_inputs(TensorElementType::Uint8, &[1, 8, 140, 4, 12], 8192);
+        let outs_huge_mem = make_v11_outputs(8192, false, false);
+        let in_p: Vec<_> = ins_huge_mem.iter().map(|(n, d)| PortDesc { name: n, dtype: d }).collect();
+        let out_p: Vec<_> = outs_huge_mem.iter().map(|(n, d)| PortDesc { name: n, dtype: d }).collect();
+        assert!(matches!(
+            validate_onnx_io_contract(&in_p, &out_p),
+            Err(CombatError::ModelLoadFailed(_))
+        ));
+
+        // 7) V7 12 输入自动识别为 CombatModelVersion::V7 (mem_dim=384)
+        let v7_ins: Vec<(&str, ValueType)> = V7_REQUIRED_INPUTS
+            .iter()
+            .map(|&n| (n, tensor(TensorElementType::Float32, &[1])))
+            .collect();
+        let v7_outs: Vec<(&str, ValueType)> = vec![
+            ("act5_logits", tensor(TensorElementType::Float32, &[1, 5])),
+            ("slot_logits", tensor(TensorElementType::Float32, &[1, 8])),
+            ("td_logits", tensor(TensorElementType::Float32, &[1, 560])),
+            ("h_out", tensor(TensorElementType::Float32, &[1, 16, 384])),
+        ];
+        let in_p: Vec<_> = v7_ins.iter().map(|(n, d)| PortDesc { name: n, dtype: d }).collect();
+        let out_p: Vec<_> = v7_outs.iter().map(|(n, d)| PortDesc { name: n, dtype: d }).collect();
+        let c_v7 = validate_onnx_io_contract(&in_p, &out_p).unwrap();
+        assert_eq!(c_v7.version, CombatModelVersion::V7);
+        assert_eq!(c_v7.mem_dim, V7_MEM_DIM);
+        assert!(!c_v7.has_v_obs);
     }
 }

@@ -1,19 +1,21 @@
-//! 零堆分配视觉战场状态估计器（`BattleStateEstimator`）。
+//! 零堆分配视觉战场状态估计器（`BattleStateEstimator`，同时支持 V7 与 V11-85M 协议）。
 //!
-//! 为什么把原始 RGBA 像素到 V7 11 张量观测批的转换集中在 Rust 单一模块：
+//! 为什么把原始 RGBA 像素到 V7（11 张量）/ V11（13 张量 + 5D `u8` `dir_bias` + 4 通道 `pair_bias`）
+//! 观测批的转换集中在 Rust 单一模块：
 //! - 严守帧铁律与 4 FPS 实时预算：直接按 `stride_bytes` 读取 `ImageReader` 原始 RGBA 切片，
-//!   在 `load_stage_preset` 时一次性预分配 `V7TensorBatch`（固定 `10×14` 画布）与全部暂存缓冲，
-//!   热循环 `update_from_frame` 零 `Vec` 分配、零 `Bitmap` 拷贝；
-//! - 严格逐通道对齐 `obs_encoder_v7.mjs` 训练契约（`grid[32,10,14]`、`squad[8,37]`、`glob[19]`、
-//!   `entities[8,16]`、`events[64,15]`、`dir_bias_f32[8,140,4,8]` 与动作掩码），并确保
-//!   `mask_slot[1/2/3, s]` 仅对已确认部署站位的槽位开放，从源头杜绝模型向未知位置发射技能或撤退。
+//!   在 `load_stage_preset` 时一次性预分配 `V7TensorBatch` / `V11TensorBatch`（固定 `10×14` 画布）
+//!   与全部暂存缓冲，热循环 `update_from_frame_versioned` 零 `Vec` 分配、零 `Bitmap` 拷贝；
+//! - 严格逐通道对齐 `obs_encoder_v7.mjs` 与 `obs_encoder_v11.mjs` (`visionCoarse`) 训练契约，
+//!   并确保 `mask_slot[1/2/3, s]` 仅对已确认部署站位的槽位开放，从源头杜绝模型向未知位置发射技能或撤退。
 
 use std::sync::Arc;
 
 use crate::combat::backend::{
-    V7TensorBatch, V7_DIRS, V7_DIR_BIAS_FEAT, V7_ENTITIES_MAX, V7_ENTITY_FEAT, V7_EVENTS_MAX,
-    V7_EVENT_FEAT, V7_GRID_CHANNELS, V7_GRID_H_PAD, V7_GRID_W_PAD, V7_MASK_TYPES, V7_SQUAD_FEAT,
-    V7_SQUAD_SLOTS, V7_TILES_PAD,
+    quant_dir_bias_u8, CombatModelVersion, V11TensorBatch, V7TensorBatch, V11_DIR_BIAS_FEAT,
+    V11_ENTITY_FEAT, V11_GLOB_FEAT, V11_GRID_CHANNELS, V11_OP_STATIC_DIM, V11_PAIR_BIAS_CH,
+    V11_SQUAD_FEAT, V7_DIRS, V7_DIR_BIAS_FEAT, V7_ENTITIES_MAX, V7_ENTITY_FEAT, V7_EVENTS_MAX,
+    V7_EVENT_FEAT, V7_GRID_CHANNELS, V7_GRID_H_PAD, V7_GRID_W_PAD, V7_MASK_TYPES,
+    V7_SQUAD_FEAT, V7_SQUAD_SLOTS, V7_TILES_PAD,
 };
 use crate::combat::geometry::{dock_slot_box, DockSpec, GridSpec, ScreenLayout, TileProjectionTable};
 use crate::combat::stage::{
@@ -24,30 +26,53 @@ use crate::combat::types::{CombatDirection, CombatError, NormRect};
 /// 战场棋盘逻辑格点坐标 `(row_v7, col)`（V7 原生自下而上行序）。
 pub type TileCoord = (u8, u8);
 
-/// 已确认部署干员的完整站位与真实朝向（供 `BattleStateEstimator` 精确写入 `ch8..11` 与攻防覆盖场）。
+/// 已确认部署干员的完整站位、真实朝向与单调部署序号（供 V7 `ch8..11` 与 V11 嘲讽顺位/远程受击追踪）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrackedDeploy {
     pub row: u8,
     pub col: u8,
     pub dir: CombatDirection,
+    /// 同局内单调递增部署序号（用于 V11 `deploy_order_rank` 与 `grid[ch37]` 仇恨顺位编码）。
+    pub deploy_seq: u64,
+}
+
+/// 估计器输出的版本化张量视图（零拷贝借用内部预分配缓冲）。
+pub enum CombatObsView<'a> {
+    None,
+    V7(&'a V7TensorBatch),
+    V11(&'a V11TensorBatch),
 }
 
 const OP_STATIC_DIM: usize = 26;
 const URGENCY_ETA: f32 = 0.97;
 const EV_WAVE_SPAWN: usize = 0;
 const EV_AIR_WAVE: usize = 1;
+const EV_LEAK: usize = 3;
 const EV_OP_DIED: usize = 4;
+
+/// 视觉远程受击启发式判定参数：无近战接敌时单帧 HP 跌幅 >= 5% 记为远程受击，维持 3.0s 衰减窗。
+const RANGED_HIT_HP_DROP_MIN: f32 = 0.05;
+const RANGED_HIT_WINDOW_S: f32 = 3.0;
 
 /// 卡槽立绘 dHash 匹配最大汉明距离（64-bit，允许轻度亮度/费用灰化偏移而不误匹配其他干员）。
 const DOCK_DHASH_MAX_HAMMING: u32 = 20;
 
-/// 预计算的单个 `(slot, tile, dir)` 覆盖格表，用于零分配更新 `atk_cov`、`heal_cov` 与 `dir_bias_f32`。
+/// 预计算的单个 `(slot, tile, dir)` 覆盖格表，用于零分配更新攻防覆盖场、`dir_bias_f32` 与 V11 `dir_bias_u8`。
 #[derive(Clone, Debug, Default)]
 struct ReachEntry {
-    /// 覆盖格在 `10×14` 画布上的线性下标 `r_v7 * 14 + c`。
+    /// 基础射程覆盖格在 `10×14` 画布上的线性下标 `r_v7 * 14 + c`。
     pad_keys: Vec<u16>,
+    /// 技能扩展/变更射程覆盖格（仅在预设提供 `skill_range_offsets` 时非空）。
+    skill_pad_keys: Vec<u16>,
+    /// 基础与技能射程的去重并集（供 V11 `fail_heatmap_cov`/`exact_air_path_cov`/`choke_cov`）。
+    union_pad_keys: Vec<u16>,
     path_cov: f32,
     melee_tile_cov: f32,
+    skill_path_cov: f32,
+    skill_melee_cov: f32,
+    exact_air_path_cov: f32,
+    choke_cov: f32,
+    skill_range_all: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -85,21 +110,32 @@ pub struct EstimatorStats {
     pub prev_trial_events: u32,
 }
 
-/// 实时视觉到 V7 结构化张量的状态估计器（持有全部预分配缓冲）。
+/// 实时视觉到 V7 / V11 结构化张量的状态估计器（持有全部预分配缓冲，4 FPS 热循环零堆分配）。
 pub struct BattleStateEstimator {
+    model_version: CombatModelVersion,
     preset: Option<StagePreset>,
     static_fields: Option<StageStaticFields>,
     squad_presets: Vec<SquadSlotPreset>,
     static_squad_feats: [[f32; OP_STATIC_DIM]; V7_SQUAD_SLOTS],
+    static_v11_squad_feats: [[f32; V11_OP_STATIC_DIM]; V7_SQUAD_SLOTS],
     op_reach: Vec<Vec<[ReachEntry; V7_DIRS]>>,
 
-    /// 静态地形通道缓存（与 `obs_encoder_v7.mjs` 的 `ch0..6`、`ch26..28` 对齐）。
+    /// 静态地形通道缓存（与 `obs_encoder_v7/v11.mjs` 的 `ch0..6`、`ch26..28`、咽喉掩码对齐）。
     static_ch0_6: [f32; 7 * V7_TILES_PAD],
     static_is_highland: [f32; V7_TILES_PAD],
     static_is_start_fly: [f32; V7_TILES_PAD],
     static_air_path: [f32; V7_TILES_PAD],
     static_ground_path: [f32; V7_TILES_PAD],
+    static_choke_mask: [f32; V7_TILES_PAD],
     static_dist_raw: [f32; V7_TILES_PAD],
+    /// 预计算的 `path * URGENCY_ETA^dist_to_goal` 衰减表（消除热循环内数万次 `powf()` 开销）。
+    static_urg_decay_ground: [f32; V7_TILES_PAD],
+    static_urg_decay_both: [f32; V7_TILES_PAD],
+    total_air_mass: f32,
+    total_choke_mass: f32,
+    avg_def_norm: f32,
+    avg_res_norm: f32,
+    stage_preview: [f32; 8],
 
     /// 按 `(width, height, active_rect)` 缓存的逐格精确 3D 投影表（`Arc` 克隆零堆分配）。
     cached_proj: Option<Arc<TileProjectionTable>>,
@@ -145,8 +181,25 @@ pub struct BattleStateEstimator {
     enemy_elite: [f32; V7_TILES_PAD],
     enemy_cands: Vec<EnemyCandidate>,
 
-    /// 预分配的固定 `10×14` V7 观测张量批，每帧原地覆写。
+    /// V11 专用预分配暂存与跨帧时序追踪缓冲（零堆分配）。
+    phys_dps_cov: [f32; V7_TILES_PAD],
+    arts_dps_cov: [f32; V7_TILES_PAD],
+    heal_dps_cov: [f32; V7_TILES_PAD],
+    anti_air_cov: [f32; V7_TILES_PAD],
+    ranged_threat_tile: [f32; V7_TILES_PAD],
+    ally_aggro_tile: [f32; V7_TILES_PAD],
+    vis_threat_tile: [f32; V7_TILES_PAD],
+    prev_fail_heatmap: [f32; V7_TILES_PAD],
+    prev_slot_hp: [Option<f32>; V7_SQUAD_SLOTS],
+    slot_last_ranged_hit_s: [Option<f32>; V7_SQUAD_SLOTS],
+    /// 最近受远程攻击格点记录 `Some((last_hit_s, accum_weight))`（3.0s 窗口内衰减归零，输出 `weight / 3.0`）。
+    recent_ranged_hit_tiles: [Option<(f32, f32)>; V7_TILES_PAD],
+    slot_retreat_or_death_s: [Option<f32>; V7_SQUAD_SLOTS],
+    prev_trial_end_s: f32,
+
+    /// 预分配的固定 `10×14` V7 / V11 观测张量批，每帧原地覆写。
     batch: V7TensorBatch,
+    v11_batch: V11TensorBatch,
 }
 
 impl Default for BattleStateEstimator {
@@ -159,18 +212,30 @@ impl BattleStateEstimator {
     pub fn new() -> Self {
         let batch = V7TensorBatch::zeros(V7_GRID_H_PAD as u8, V7_GRID_W_PAD as u8)
             .expect("V7 10x14 静态画布尺寸恒合法");
+        let v11_batch = V11TensorBatch::zeros(V7_GRID_H_PAD as u8, V7_GRID_W_PAD as u8)
+            .expect("V11 10x14 静态画布尺寸恒合法");
         Self {
+            model_version: CombatModelVersion::V7,
             preset: None,
             static_fields: None,
             squad_presets: Vec::new(),
             static_squad_feats: [[0.0; OP_STATIC_DIM]; V7_SQUAD_SLOTS],
+            static_v11_squad_feats: [[0.0; V11_OP_STATIC_DIM]; V7_SQUAD_SLOTS],
             op_reach: Vec::new(),
             static_ch0_6: [0.0; 7 * V7_TILES_PAD],
             static_is_highland: [0.0; V7_TILES_PAD],
             static_is_start_fly: [0.0; V7_TILES_PAD],
             static_air_path: [0.0; V7_TILES_PAD],
             static_ground_path: [0.0; V7_TILES_PAD],
+            static_choke_mask: [0.0; V7_TILES_PAD],
             static_dist_raw: [0.0; V7_TILES_PAD],
+            static_urg_decay_ground: [0.0; V7_TILES_PAD],
+            static_urg_decay_both: [0.0; V7_TILES_PAD],
+            total_air_mass: 0.0,
+            total_choke_mass: 0.0,
+            avg_def_norm: 0.25,
+            avg_res_norm: 0.10,
+            stage_preview: [0.0; 8],
             cached_proj: None,
             cached_active_rect: (0, 0, 0, 0),
             empty_tile_baseline: [[0.0; 3]; V7_TILES_PAD],
@@ -206,8 +271,33 @@ impl BattleStateEstimator {
             enemy_blocked: [0.0; V7_TILES_PAD],
             enemy_elite: [0.0; V7_TILES_PAD],
             enemy_cands: Vec::with_capacity(V7_TILES_PAD),
+            phys_dps_cov: [0.0; V7_TILES_PAD],
+            arts_dps_cov: [0.0; V7_TILES_PAD],
+            heal_dps_cov: [0.0; V7_TILES_PAD],
+            anti_air_cov: [0.0; V7_TILES_PAD],
+            ranged_threat_tile: [0.0; V7_TILES_PAD],
+            ally_aggro_tile: [0.0; V7_TILES_PAD],
+            vis_threat_tile: [0.0; V7_TILES_PAD],
+            prev_fail_heatmap: [0.0; V7_TILES_PAD],
+            prev_slot_hp: [None; V7_SQUAD_SLOTS],
+            slot_last_ranged_hit_s: [None; V7_SQUAD_SLOTS],
+            recent_ranged_hit_tiles: [None; V7_TILES_PAD],
+            slot_retreat_or_death_s: [None; V7_SQUAD_SLOTS],
+            prev_trial_end_s: 0.0,
             batch,
+            v11_batch,
         }
+    }
+
+    /// 设置当前输出观测协议版本（默认 V7；由 `CombatSession::with_backend` 按后端版本自动同步）。
+    #[inline]
+    pub fn set_model_version(&mut self, v: CombatModelVersion) {
+        self.model_version = v;
+    }
+
+    #[inline]
+    pub fn model_version(&self) -> CombatModelVersion {
+        self.model_version
     }
 
     #[inline]
@@ -238,7 +328,15 @@ impl BattleStateEstimator {
         self.static_is_start_fly.fill(0.0);
         self.static_air_path.fill(0.0);
         self.static_ground_path.fill(0.0);
+        self.static_choke_mask.fill(0.0);
         self.static_dist_raw.fill(0.0);
+        self.static_urg_decay_ground.fill(0.0);
+        self.static_urg_decay_both.fill(0.0);
+        self.total_air_mass = 0.0;
+        self.total_choke_mass = 0.0;
+        self.avg_def_norm = preset.avg_def_norm_or_default();
+        self.avg_res_norm = preset.avg_res_norm_or_default();
+        self.stage_preview = fields.stage_preview;
 
         let h = fields.rows as usize;
         let w = fields.cols as usize;
@@ -262,11 +360,19 @@ impl BattleStateEstimator {
                 self.static_is_start_fly[p_idx] = if t.is_fly_start() { 1.0 } else { 0.0 };
                 self.static_air_path[p_idx] = fields.air_path_mask[s_idx];
                 self.static_ground_path[p_idx] = fields.ground_path_mask[s_idx];
+                self.static_choke_mask[p_idx] = fields.choke_mask[s_idx];
                 self.static_dist_raw[p_idx] = fields.dist_to_goal[s_idx];
+                let decay = URGENCY_ETA.powf(fields.dist_to_goal[s_idx]);
+                self.static_urg_decay_ground[p_idx] = fields.ground_path_mask[s_idx] * decay;
+                self.static_urg_decay_both[p_idx] =
+                    (fields.ground_path_mask[s_idx] + fields.air_path_mask[s_idx]) * decay;
+
+                self.total_air_mass += fields.air_path_mask[s_idx];
+                self.total_choke_mass += fields.choke_mask[s_idx];
             }
         }
 
-        // 2) 构建 8 槽位编队静态特征（若预设不足 8 位，以标准 8 职业先验补齐）
+        // 2) 构建 8 槽位编队静态特征（V7 26 维 + V11 45 维；预设不足 8 位时以标准 8 职业先验补齐）
         let mut defaults = SquadSlotPreset::standard_8op_defaults();
         let mut squad_presets = Vec::with_capacity(V7_SQUAD_SLOTS);
         for k in 0..V7_SQUAD_SLOTS {
@@ -276,63 +382,161 @@ impl BattleStateEstimator {
                 .cloned()
                 .unwrap_or_else(|| defaults.remove(0));
             self.static_squad_feats[k] = op.to_v7_static_feats();
+            self.static_v11_squad_feats[k] = op.to_v11_static_feats();
             squad_presets.push(op);
         }
 
-        // 3) 预计算每个槽位在全部 (tile, dir) 上的 4 向覆盖表（V7 y-up 方向：0=UP, 1=RIGHT, 2=DOWN, 3=LEFT）
+        // 3) 预计算每个槽位在全部 (tile, dir) 上的 4 向覆盖表（含 V11 技能射程、空中覆盖与咽喉覆盖）
         let mut op_reach = Vec::with_capacity(V7_SQUAD_SLOTS);
+        let rotate_offsets = |r: usize, c: usize, d: usize, offsets: &[[i8; 2]]| -> Vec<u16> {
+            let mut keys = Vec::with_capacity(offsets.len().max(1));
+            for &[dx, dy] in offsets {
+                // 面向 RIGHT=[dx,dy] 逆时针旋转至 V7/V11 四向：0=UP(+r), 1=RIGHT(+c), 2=DOWN(-r), 3=LEFT(-c)
+                let (dr, dc): (isize, isize) = match d {
+                    0 => (dx as isize, -(dy as isize)),
+                    1 => (dy as isize, dx as isize),
+                    2 => (-(dx as isize), dy as isize),
+                    _ => (-(dy as isize), -(dx as isize)),
+                };
+                let rr = r as isize + dr;
+                let cc = c as isize + dc;
+                if rr >= 0 && rr < h as isize && cc >= 0 && cc < w as isize {
+                    keys.push(((rr as usize) * V7_GRID_W_PAD + (cc as usize)) as u16);
+                }
+            }
+            keys
+        };
+
         for op in &squad_presets {
             let mut per_tile = vec![std::array::from_fn(|_| ReachEntry::default()); V7_TILES_PAD];
             for r in 0..h {
                 for c in 0..w {
                     let p_idx = r * V7_GRID_W_PAD + c;
                     for d in 0..V7_DIRS {
-                        let mut pad_keys = Vec::with_capacity(op.range_offsets.len().max(1));
+                        let pad_keys = rotate_offsets(r, c, d, &op.range_offsets);
                         let mut path_cov = 0.0f32;
                         let mut melee_tile_cov = 0.0f32;
 
-                        for &[dx, dy] in &op.range_offsets {
-                            // 面向 RIGHT=[dx,dy] 逆时针旋转至 V7 四向：0=UP(+r), 1=RIGHT(+c), 2=DOWN(-r), 3=LEFT(-c)
-                            let (dr, dc): (isize, isize) = match d {
-                                0 => (dx as isize, -(dy as isize)),
-                                1 => (dy as isize, dx as isize),
-                                2 => (-(dx as isize), dy as isize),
-                                _ => (-(dy as isize), -(dx as isize)),
-                            };
-                            let rr = r as isize + dr;
-                            let cc = c as isize + dc;
-                            if rr >= 0 && rr < h as isize && cc >= 0 && cc < w as isize {
-                                let pk = (rr as usize) * V7_GRID_W_PAD + (cc as usize);
-                                pad_keys.push(pk as u16);
-                                if !op.is_heal_pure {
-                                    let p_val = if op.can_hit_air {
-                                        self.static_ground_path[pk] + self.static_air_path[pk]
-                                    } else {
-                                        self.static_ground_path[pk]
-                                    };
-                                    path_cov += p_val;
-                                }
-                                if self.static_ch0_6[1 * V7_TILES_PAD + pk] > 0.5
-                                    && self.static_ground_path[pk] > 0.0
-                                {
-                                    melee_tile_cov += 1.0;
-                                }
+                        for &pk_u16 in &pad_keys {
+                            let pk = pk_u16 as usize;
+                            if !op.is_heal_pure {
+                                let p_val = if op.can_hit_air {
+                                    self.static_ground_path[pk] + self.static_air_path[pk]
+                                } else {
+                                    self.static_ground_path[pk]
+                                };
+                                path_cov += p_val;
+                            }
+                            if self.static_ch0_6[1 * V7_TILES_PAD + pk] > 0.5
+                                && self.static_ground_path[pk] > 0.0
+                            {
+                                melee_tile_cov += 1.0;
                             }
                         }
 
-                        // 执旗手降权，与 obs_encoder_v7.mjs 保持一致，避免先锋抢占前排输出格
+                        // 执旗手降权，与 obs_encoder_v7/v11.mjs 保持一致，避免先锋抢占前排输出格
                         let scaled_path = if op.is_heal_pure {
                             0.0
                         } else if op.drops_block_on_skill {
                             (path_cov / 8.0) * 0.15
                         } else {
                             path_cov / 8.0
+                        }
+                        .min(3.5);
+                        let melee_cov = (melee_tile_cov / 4.0).min(1.0);
+
+                        // V11 技能射程与并集覆盖预计算
+                        let (skill_pad_keys, skill_path_cov, skill_melee_cov) =
+                            if let Some(sr) = &op.skill_range_offsets {
+                                let skeys = rotate_offsets(r, c, d, sr);
+                                let mut sp_cov = 0.0f32;
+                                let mut sm_cov = 0.0f32;
+                                for &pk_u16 in &skeys {
+                                    let pk = pk_u16 as usize;
+                                    if !op.is_heal_pure {
+                                        let p_val = if op.can_hit_air {
+                                            self.static_ground_path[pk] + self.static_air_path[pk]
+                                        } else {
+                                            self.static_ground_path[pk]
+                                        };
+                                        sp_cov += p_val;
+                                    }
+                                    if self.static_ch0_6[1 * V7_TILES_PAD + pk] > 0.5
+                                        && self.static_ground_path[pk] > 0.0
+                                    {
+                                        sm_cov += 1.0;
+                                    }
+                                }
+                                let scaled_sp = if op.is_heal_pure {
+                                    0.0
+                                } else if op.skill_range_all {
+                                    1.0
+                                } else if op.drops_block_on_skill {
+                                    ((sp_cov / 8.0) * 0.15).min(3.5)
+                                } else {
+                                    (sp_cov / 8.0).min(3.5)
+                                };
+                                (skeys, scaled_sp, (sm_cov / 4.0).min(1.0))
+                            } else {
+                                let sp = if !op.is_heal_pure && op.skill_range_all {
+                                    1.0
+                                } else {
+                                    scaled_path
+                                };
+                                (Vec::new(), sp, melee_cov)
+                            };
+
+                        let mut union_pad_keys =
+                            Vec::with_capacity(pad_keys.len() + skill_pad_keys.len());
+                        union_pad_keys.extend_from_slice(&pad_keys);
+                        for &sk in &skill_pad_keys {
+                            if !union_pad_keys.contains(&sk) {
+                                union_pad_keys.push(sk);
+                            }
+                        }
+
+                        let exact_air_path_cov = if !op.is_heal_pure
+                            && op.can_hit_air
+                            && self.total_air_mass > 1e-6
+                        {
+                            if op.skill_range_all {
+                                1.0
+                            } else {
+                                let mass: f32 = union_pad_keys
+                                    .iter()
+                                    .map(|&pk| self.static_air_path[pk as usize])
+                                    .sum();
+                                (mass / self.total_air_mass).clamp(0.0, 1.0)
+                            }
+                        } else {
+                            0.0
+                        };
+
+                        let choke_cov = if self.total_choke_mass > 1e-6 {
+                            if op.skill_range_all {
+                                1.0
+                            } else {
+                                let mass: f32 = union_pad_keys
+                                    .iter()
+                                    .map(|&pk| self.static_choke_mask[pk as usize])
+                                    .sum();
+                                (mass / self.total_choke_mass.clamp(1.0, 4.0)).clamp(0.0, 1.0)
+                            }
+                        } else {
+                            0.0
                         };
 
                         per_tile[p_idx][d] = ReachEntry {
                             pad_keys,
-                            path_cov: scaled_path.min(3.5),
-                            melee_tile_cov: (melee_tile_cov / 4.0).min(1.0),
+                            skill_pad_keys,
+                            union_pad_keys,
+                            path_cov: scaled_path,
+                            melee_tile_cov: melee_cov,
+                            skill_path_cov,
+                            skill_melee_cov,
+                            exact_air_path_cov,
+                            choke_cov,
+                            skill_range_all: op.skill_range_all,
                         };
                     }
                 }
@@ -410,17 +614,29 @@ impl BattleStateEstimator {
             && self.last_tile_bg_diff[p_idx] < 0.12
     }
 
-    /// 确认部署后立即扣除对应干员费用（杜绝费用只增不减失控）。
+    /// 确认部署后立即扣除对应干员费用并清空其再部署计时（杜绝费用只增不减失控）。
     pub fn on_deploy_confirmed(&mut self, logical_slot: u8) {
-        if let Some(op) = self.squad_presets.get(logical_slot as usize) {
+        let s = logical_slot as usize;
+        if let Some(op) = self.squad_presets.get(s) {
             self.dp_est = (self.dp_est - op.cost).max(0.0);
+        }
+        if s < V7_SQUAD_SLOTS {
+            self.slot_retreat_or_death_s[s] = None;
+            self.prev_slot_hp[s] = None;
+            self.slot_last_ranged_hit_s[s] = None;
         }
     }
 
-    /// 撤退干员后按方舟规则返还 50% 初始费用（向上取整近似）。
+    /// 撤退干员后按方舟规则返还 50% 初始费用，并记录撤退时间戳供 V11 `redeploy_rem_norm` 追踪。
     pub fn on_retreat_confirmed(&mut self, logical_slot: u8) {
-        if let Some(op) = self.squad_presets.get(logical_slot as usize) {
+        let s = logical_slot as usize;
+        if let Some(op) = self.squad_presets.get(s) {
             self.dp_est = (self.dp_est + (op.cost * 0.5).floor()).min(99.0);
+        }
+        if s < V7_SQUAD_SLOTS {
+            self.slot_retreat_or_death_s[s] = Some(self.elapsed_s);
+            self.prev_slot_hp[s] = None;
+            self.slot_last_ranged_hit_s[s] = None;
         }
     }
 
@@ -435,6 +651,15 @@ impl BattleStateEstimator {
 
     /// 记录友方干员阵亡事件到事件银行（供同局与跨试次 Try-2 记忆）。
     pub fn record_op_died(&mut self, row: u8, col: u8) {
+        for s in 0..V7_SQUAD_SLOTS {
+            if let Some(u) = self.deployed_slots_obs[s] {
+                if u.row == row && u.col == col {
+                    self.slot_retreat_or_death_s[s] = Some(self.elapsed_s);
+                    self.prev_slot_hp[s] = None;
+                    self.slot_last_ranged_hit_s[s] = None;
+                }
+            }
+        }
         if self.visual_events.len() < V7_EVENTS_MAX {
             self.visual_events.push(VisualEvent {
                 ev_type: EV_OP_DIED,
@@ -448,8 +673,20 @@ impl BattleStateEstimator {
         }
     }
 
-    /// 重置时序视觉基线与动态观测；`clear_events == false` 时保留上一试次事件银行供 Try-2 复用。
+    /// 带显式槽位号的阵亡记录入口（确保 V11 再部署倒计时 `squad[53]` 精确绑定到阵亡干员槽位）。
+    pub fn record_op_died_slot(&mut self, logical_slot: u8, row: u8, col: u8) {
+        let s = logical_slot as usize;
+        if s < V7_SQUAD_SLOTS {
+            self.slot_retreat_or_death_s[s] = Some(self.elapsed_s);
+            self.prev_slot_hp[s] = None;
+            self.slot_last_ranged_hit_s[s] = None;
+        }
+        self.record_op_died(row, col);
+    }
+
+    /// 重置时序视觉基线与动态观测；`clear_events == false` 时保留上一试次事件银行并构建 V11 Try-2 失败热力图。
     pub fn reset_for_trial(&mut self, clear_events: bool) {
+        let ended_at = self.elapsed_s;
         self.empty_tile_baseline.fill([0.0; 3]);
         self.baseline_valid.fill(false);
         self.baseline_frames = 0;
@@ -467,14 +704,51 @@ impl BattleStateEstimator {
         self.prev_spawn_enemy_active.fill(false);
         self.last_active_enemies = 0;
         self.last_skill_ready_tiles = 0;
+        self.prev_slot_hp.fill(None);
+        self.slot_last_ranged_hit_s.fill(None);
+        self.recent_ranged_hit_tiles.fill(None);
+        self.slot_retreat_or_death_s.fill(None);
         if clear_events {
             self.visual_events.clear();
             self.trial_idx = 0;
+            self.prev_fail_heatmap.fill(0.0);
+            self.prev_trial_end_s = 0.0;
         } else {
-            // 跨试次保留 Try-1 事件并标记为历史试次，供 Try-2 glob[12..18] 与事件银行使用
+            // 跨试次保留 Try-1 事件并构建 V11 高斯失败热力图（exp(-d²/2), d²<=6），供 Try-2 grid[31] 与 dir_bias[9] 使用
             self.trial_idx = self.trial_idx.saturating_add(1);
+            self.prev_trial_end_s = ended_at;
             for ev in &mut self.visual_events {
                 ev.from_prev_trial = true;
+            }
+            self.prev_fail_heatmap.fill(0.0);
+            if let Some(fields) = &self.static_fields {
+                let h = fields.rows as isize;
+                let w = fields.cols as isize;
+                for ev in &self.visual_events {
+                    if ev.ev_type != EV_OP_DIED && ev.ev_type != EV_LEAK {
+                        continue;
+                    }
+                    let er = ev.r as isize;
+                    let ec = ev.c as isize;
+                    for dr in -2..=2isize {
+                        for dc in -2..=2isize {
+                            let d2 = dr * dr + dc * dc;
+                            if d2 > 6 {
+                                continue;
+                            }
+                            let nr = er + dr;
+                            let nc = ec + dc;
+                            if nr >= 0 && nr < h && nc >= 0 && nc < w {
+                                let pk = (nr as usize) * V7_GRID_W_PAD + (nc as usize);
+                                // 对齐 obs_encoder_v11.mjs：漏怪幅值 1.0，友方阵亡幅值 0.65
+                                let amp = if ev.ev_type == EV_LEAK { 1.0 } else { 0.65 };
+                                let g = amp * (-(d2 as f32) * 0.5).exp();
+                                self.prev_fail_heatmap[pk] =
+                                    (self.prev_fail_heatmap[pk] + g).min(2.0);
+                            }
+                        }
+                    }
+                }
             }
         }
         self.enemy_cands.clear();
@@ -490,6 +764,19 @@ impl BattleStateEstimator {
         self.batch.mask_slot.fill(0.0);
         self.batch.mask_tile.fill(0.0);
         self.batch.dir_bias_f32.fill(0.0);
+
+        self.v11_batch.grid.fill(0.0);
+        self.v11_batch.squad.fill(0.0);
+        self.v11_batch.glob.fill(0.0);
+        self.v11_batch.entities.fill(0.0);
+        self.v11_batch.entity_tiles.fill(0);
+        self.v11_batch.events.fill(0.0);
+        self.v11_batch.event_tiles.fill(0);
+        self.v11_batch.squad_tiles.fill(0);
+        self.v11_batch.mask_type.fill(0.0);
+        self.v11_batch.mask_slot.fill(0.0);
+        self.v11_batch.mask_tile.fill(0.0);
+        self.v11_batch.dir_bias_u8.fill(0);
 
         if self.preset.is_some() {
             self.seed_static_tensors();
@@ -513,6 +800,29 @@ impl BattleStateEstimator {
         for k in 0..V7_SQUAD_SLOTS {
             let base = k * V7_SQUAD_FEAT;
             self.batch.squad[base..base + OP_STATIC_DIM].copy_from_slice(&self.static_squad_feats[k]);
+        }
+
+        // 同步 V11 静态张量（pair_bias 仅在关卡加载/重置时拷贝一次，4 FPS 热循环零重复拷贝）
+        self.v11_batch.grid[..7 * V7_TILES_PAD].copy_from_slice(&self.static_ch0_6);
+        self.v11_batch.grid[26 * V7_TILES_PAD..27 * V7_TILES_PAD]
+            .copy_from_slice(&self.static_is_highland);
+        self.v11_batch.grid[27 * V7_TILES_PAD..28 * V7_TILES_PAD]
+            .copy_from_slice(&self.static_is_start_fly);
+        self.v11_batch.grid[28 * V7_TILES_PAD..29 * V7_TILES_PAD]
+            .copy_from_slice(&self.static_air_path);
+        self.v11_batch.grid[31 * V7_TILES_PAD..32 * V7_TILES_PAD]
+            .copy_from_slice(&self.prev_fail_heatmap);
+        for k in 0..V7_SQUAD_SLOTS {
+            let base = k * V11_SQUAD_FEAT;
+            self.v11_batch.squad[base..base + V11_OP_STATIC_DIM]
+                .copy_from_slice(&self.static_v11_squad_feats[k]);
+        }
+        if let Some(fields) = &self.static_fields {
+            if fields.pair_bias_pad.len() == self.v11_batch.pair_bias.len() {
+                self.v11_batch
+                    .pair_bias
+                    .copy_from_slice(&fields.pair_bias_pad);
+            }
         }
 
         // 预写入静态 dir_bias_f32（ch0 path_cov、医疗 ch5 melee_tile_cov、ch7 ground_exp）
@@ -556,9 +866,7 @@ impl BattleStateEstimator {
         }
     }
 
-    /// 消费单帧原始 RGBA（原生支持 `stride_bytes`，零堆分配）并原地更新全部 11 个 V7 张量。
-    ///
-    /// 未加载关卡预设时返回 `None`（此时 `OrtV7Backend` 安全降级为 `waiting_v7_obs`）。
+    /// 兼容旧签名：按 V7 协议消费单帧原始 RGBA 并返回 `&V7TensorBatch`。
     #[allow(clippy::too_many_arguments)]
     pub fn update_from_frame(
         &mut self,
@@ -573,22 +881,67 @@ impl BattleStateEstimator {
         tracked_deployed: &[Option<TrackedDeploy>],
         pending_deploy_slot: Option<u8>,
     ) -> Option<&V7TensorBatch> {
-        let preset = self.preset.as_ref()?;
-        let fields = self.static_fields.as_ref()?;
+        match self.update_from_frame_versioned(
+            rgba,
+            width,
+            height,
+            stride_bytes,
+            layout,
+            dock,
+            dt_s,
+            ocr_dp,
+            tracked_deployed,
+            pending_deploy_slot,
+            true,
+        ) {
+            CombatObsView::V7(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// 版本化统一视觉估计入口（零堆分配）：
+    /// - 始终执行 4 FPS 视觉采样、费用推算、dHash 物理↔逻辑卡槽重映射、部署/阵亡探针与远程受击追踪；
+    /// - 当 `build_tensors == false`（例如 V11 1 Hz 策略门控的中间帧）时跳过昂贵的张量组装，返回 `CombatObsView::None`；
+    /// - 当 `build_tensors == true` 时按 `model_version` 原地覆写 `V7TensorBatch` 或 `V11TensorBatch`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_from_frame_versioned(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        stride_bytes: usize,
+        layout: &ScreenLayout,
+        dock: &DockSpec,
+        dt_s: f32,
+        ocr_dp: Option<f32>,
+        tracked_deployed: &[Option<TrackedDeploy>],
+        pending_deploy_slot: Option<u8>,
+        build_tensors: bool,
+    ) -> CombatObsView<'_> {
+        let Some(preset) = self.preset.as_ref() else {
+            return CombatObsView::None;
+        };
+        let Some(fields) = self.static_fields.as_ref() else {
+            return CombatObsView::None;
+        };
         if width == 0 || height == 0 || stride_bytes < (width as usize) * 4 {
-            return None;
+            return CombatObsView::None;
         }
         let min_len = (height as usize - 1)
             .saturating_mul(stride_bytes)
             .saturating_add((width as usize) * 4);
         if rgba.len() < min_len {
-            return None;
+            return CombatObsView::None;
         }
 
         let rows = fields.rows;
         let cols = fields.cols;
         let h = rows as usize;
         let w = cols as usize;
+        let dp_rate_per_sec = preset.dp_rate_per_sec;
+        let deploy_limit = preset.deploy_limit as usize;
+        let view = preset.view;
+        let view_side = preset.view_side;
         let dt_clamped = if dt_s.is_finite() {
             dt_s.clamp(0.0, 2.0)
         } else {
@@ -610,7 +963,7 @@ impl BattleStateEstimator {
             4,
         );
         if frame_luma < 0.06 {
-            return None;
+            return CombatObsView::None;
         }
 
         // 1) 按分辨率与有效非黑边视口懒刷新 3D 投影缓存（同视口下零分配）
@@ -624,12 +977,7 @@ impl BattleStateEstimator {
             None => true,
         };
         if need_rebuild_proj {
-            let cam = CameraProjection::new(
-                layout.act_w,
-                layout.act_h,
-                preset.view,
-                preset.view_side,
-            );
+            let cam = CameraProjection::new(layout.act_w, layout.act_h, view, view_side);
             let table = cam.build_v7_projection_table_in_frame(
                 fields,
                 width,
@@ -642,7 +990,9 @@ impl BattleStateEstimator {
             self.cached_proj = Some(Arc::new(table));
             self.cached_active_rect = active_rect;
         }
-        let proj = Arc::clone(self.cached_proj.as_ref()?);
+        let Some(proj) = self.cached_proj.as_ref().map(Arc::clone) else {
+            return CombatObsView::None;
+        };
 
         // 2) 更新时间与实时费用（优先采用 OCR 费用，缺省时按关卡回费率 + 先锋回费池航位推算）
         self.elapsed_s = (self.elapsed_s + dt_clamped).min(600.0);
@@ -653,7 +1003,7 @@ impl BattleStateEstimator {
             let vanguard_gain = (2.5 * dt_clamped).min(self.pending_vanguard_dp);
             self.pending_vanguard_dp = (self.pending_vanguard_dp - vanguard_gain).max(0.0);
             self.dp_est =
-                (self.dp_est + preset.dp_rate_per_sec * dt_clamped + vanguard_gain).clamp(0.0, 99.0);
+                (self.dp_est + dp_rate_per_sec * dt_clamped + vanguard_gain).clamp(0.0, 99.0);
         }
 
         // 同步外部已确认部署槽位（含真实朝向，仅接受落在关卡合法边界内的坐标）
@@ -783,13 +1133,16 @@ impl BattleStateEstimator {
         self.enemy_elite.fill(0.0);
         self.enemy_cands.clear();
 
-        // 先写入已确认追踪的友方干员站位，避免被特效遮挡血条时误判为空地
+        // 先写入已确认追踪的友方干员站位，避免被特效遮挡血条时误判为空地；严格不可治疗干员（绝食流）不计入受伤治疗吸引
+        let mut tile_unhealable = [false; V7_TILES_PAD];
         for k in 0..V7_SQUAD_SLOTS {
             if let Some(unit) = self.deployed_slots_obs[k] {
                 let p_idx = (unit.row as usize) * V7_GRID_W_PAD + (unit.col as usize);
+                let unhealable = self.squad_presets[k].strictly_unhealable;
+                tile_unhealable[p_idx] = unhealable;
                 self.ally_present[p_idx] = 1.0;
                 self.ally_hp[p_idx] = 1.0;
-                self.ally_injured[p_idx] = 0.35;
+                self.ally_injured[p_idx] = if unhealable { 0.0 } else { 0.35 };
             }
         }
 
@@ -843,7 +1196,11 @@ impl BattleStateEstimator {
                     self.ally_present[p_idx] = 1.0;
                     let hp_est = (0.30 + 0.09 * sample.cyan_hits as f32).clamp(0.20, 1.0);
                     self.ally_hp[p_idx] = hp_est;
-                    self.ally_injured[p_idx] = 0.35 + (1.0 - hp_est);
+                    self.ally_injured[p_idx] = if tile_unhealable[p_idx] {
+                        0.0
+                    } else {
+                        0.35 + (1.0 - hp_est)
+                    };
                 }
                 if self.ally_present[p_idx] > 0.5 && (sample.yellow_hits >= 1 || sample.crown_gold_hits >= 2) {
                     self.ally_sp[p_idx] = (0.18 * sample.yellow_hits as f32).clamp(0.0, 1.0);
@@ -925,6 +1282,77 @@ impl BattleStateEstimator {
         self.has_prev_frame = true;
         self.last_active_enemies = active_enemies as u32;
         self.last_skill_ready_tiles = skill_ready_tiles;
+
+        // 4.5) 4 FPS 视觉远程受击启发式追踪（每帧执行，确保 1 Hz 策略步之间不遗漏远程掉血事件）
+        for k in 0..V7_SQUAD_SLOTS {
+            let Some(unit) = self.deployed_slots_obs[k] else {
+                self.prev_slot_hp[k] = None;
+                continue;
+            };
+            let ur = unit.row as usize;
+            let uc = unit.col as usize;
+            let p_idx = ur * V7_GRID_W_PAD + uc;
+            let cur_hp = self.ally_hp[p_idx];
+
+            let mut local_foes = self.ground_enemy[p_idx];
+            if uc > 0 {
+                local_foes += self.ground_enemy[p_idx - 1];
+            }
+            if uc + 1 < w {
+                local_foes += self.ground_enemy[p_idx + 1];
+            }
+            if ur > 0 {
+                local_foes += self.ground_enemy[(ur - 1) * V7_GRID_W_PAD + uc];
+            }
+            if ur + 1 < h {
+                local_foes += self.ground_enemy[(ur + 1) * V7_GRID_W_PAD + uc];
+            }
+
+            if let Some(prev_hp) = self.prev_slot_hp[k] {
+                if (prev_hp - cur_hp) >= RANGED_HIT_HP_DROP_MIN && local_foes == 0.0 {
+                    self.slot_last_ranged_hit_s[k] = Some(self.elapsed_s);
+                    // 在受击友方周围 3×3 合法格累计远程火力威胁（维持 3.0s，写入 grid[36] 时再除以 3.0）
+                    for dr in -1..=1isize {
+                        for dc in -1..=1isize {
+                            let nr = ur as isize + dr;
+                            let nc = uc as isize + dc;
+                            if nr >= 0 && nr < h as isize && nc >= 0 && nc < w as isize {
+                                let npk = (nr as usize) * V7_GRID_W_PAD + (nc as usize);
+                                let prev_w = match self.recent_ranged_hit_tiles[npk] {
+                                    Some((t0, w0)) if self.elapsed_s - t0 <= RANGED_HIT_WINDOW_S => {
+                                        w0
+                                    }
+                                    _ => 0.0,
+                                };
+                                self.recent_ranged_hit_tiles[npk] =
+                                    Some((self.elapsed_s, (prev_w + 1.0).min(3.0)));
+                            }
+                        }
+                    }
+                }
+            }
+            self.prev_slot_hp[k] = Some(cur_hp);
+        }
+
+        // V11 1 Hz 门控的中间帧：已完成全部 4 FPS 视觉采样与探针更新，直接跳过张量构建
+        if !build_tensors {
+            return CombatObsView::None;
+        }
+
+        if self.model_version == CombatModelVersion::V11 {
+            self.fill_v11_batch(
+                h,
+                w,
+                cols,
+                dp_rate_per_sec,
+                deploy_limit,
+                deployed_count,
+                active_enemies,
+                &dock_deployable,
+                pending_deploy_slot,
+            );
+            return CombatObsView::V11(&self.v11_batch);
+        }
 
         // 5) 填充 V7 grid[1, 32, 10, 14]（恢复静态通道并覆写动态通道 7..25、29..31）
         self.batch.grid.fill(0.0);
@@ -1058,7 +1486,6 @@ impl BattleStateEstimator {
         self.batch.mask_slot.fill(0.0);
         self.batch.mask_tile.fill(0.0);
 
-        let deploy_limit = preset.deploy_limit as usize;
         let mut ready_manual_count = 0usize;
 
         for k in 0..V7_SQUAD_SLOTS {
@@ -1132,7 +1559,7 @@ impl BattleStateEstimator {
         // 7) 填充 glob[1, 19]
         self.batch.glob.fill(0.0);
         self.batch.glob[0] = (self.dp_est / 99.0).clamp(0.0, 1.0);
-        self.batch.glob[1] = preset.dp_rate_per_sec.clamp(0.0, 1.0);
+        self.batch.glob[1] = dp_rate_per_sec.clamp(0.0, 1.0);
         self.batch.glob[2] = 1.0; // life_ratio
         self.batch.glob[3] = 0.0; // kills_ratio
         self.batch.glob[4] = 0.0; // leaks_ratio
@@ -1276,15 +1703,13 @@ impl BattleStateEstimator {
                                 max_res = max_res.max(0.10);
                             }
                             inj_a += self.ally_injured[ti];
-                            let p_val = if op.can_hit_air {
-                                self.static_ground_path[ti] + self.static_air_path[ti]
+                            let urg_w = if op.can_hit_air {
+                                self.static_urg_decay_both[ti]
                             } else {
-                                self.static_ground_path[ti]
+                                self.static_urg_decay_ground[ti]
                             };
-                            if p_val > 0.0 {
-                                uncov_urg += p_val
-                                    * URGENCY_ETA.powf(self.static_dist_raw[ti])
-                                    / (1.0 + self.atk_cov[ti]);
+                            if urg_w > 0.0 {
+                                uncov_urg += urg_w / (1.0 + self.atk_cov[ti]);
                             }
                         }
                         if op.drops_block_on_skill {
@@ -1306,7 +1731,585 @@ impl BattleStateEstimator {
 
         // 防御性检查：保证 grid 通道数与批次长度完全一致
         debug_assert_eq!(self.batch.grid.len(), V7_GRID_CHANNELS * V7_TILES_PAD);
-        Some(&self.batch)
+        CombatObsView::V7(&self.batch)
+    }
+
+    /// 原地组装严格对齐 `obs_encoder_v11.mjs` (`visionCoarse`) 契约的 13 个单帧 V11 观测张量（零堆分配）。
+    #[allow(clippy::too_many_arguments)]
+    fn fill_v11_batch(
+        &mut self,
+        h: usize,
+        w: usize,
+        cols: u8,
+        dp_rate_per_sec: f32,
+        deploy_limit: usize,
+        deployed_count: usize,
+        active_enemies: usize,
+        dock_deployable: &[bool; V7_SQUAD_SLOTS],
+        pending_deploy_slot: Option<u8>,
+    ) {
+        // 1) 重置动态栅格并恢复静态地形通道（ch0..6, ch26..28, ch31 Try-2 fail heatmap）
+        self.v11_batch.grid.fill(0.0);
+        self.v11_batch.grid[..7 * V7_TILES_PAD].copy_from_slice(&self.static_ch0_6);
+        self.v11_batch.grid[26 * V7_TILES_PAD..27 * V7_TILES_PAD]
+            .copy_from_slice(&self.static_is_highland);
+        self.v11_batch.grid[27 * V7_TILES_PAD..28 * V7_TILES_PAD]
+            .copy_from_slice(&self.static_is_start_fly);
+        self.v11_batch.grid[28 * V7_TILES_PAD..29 * V7_TILES_PAD]
+            .copy_from_slice(&self.static_air_path);
+        self.v11_batch.grid[31 * V7_TILES_PAD..32 * V7_TILES_PAD]
+            .copy_from_slice(&self.prev_fail_heatmap);
+
+        self.phys_dps_cov.fill(0.0);
+        self.arts_dps_cov.fill(0.0);
+        self.heal_dps_cov.fill(0.0);
+        self.anti_air_cov.fill(0.0);
+        self.ranged_threat_tile.fill(0.0);
+        self.ally_aggro_tile.fill(0.0);
+        self.vis_threat_tile.fill(0.0);
+
+        // 2) 计算已部署干员的基础攻防覆盖、分类 DPS 覆盖（grid[32..35]）、阻挡负载与仇恨顺位（grid[37]）
+        let mut slot_block_load = [0.0f32; V7_SQUAD_SLOTS];
+        let mut tile_ally_dir = [1usize; V7_TILES_PAD];
+        let mut deployed_order = [0usize; V7_SQUAD_SLOTS];
+        let mut dep_n = 0usize;
+
+        for k in 0..V7_SQUAD_SLOTS {
+            let Some(unit) = self.deployed_slots_obs[k] else {
+                continue;
+            };
+            deployed_order[dep_n] = k;
+            dep_n += 1;
+
+            let p_idx = (unit.row as usize) * V7_GRID_W_PAD + (unit.col as usize);
+            let op = &self.squad_presets[k];
+            let dir_idx = match unit.dir {
+                CombatDirection::Up => 0usize,
+                CombatDirection::Right => 1usize,
+                CombatDirection::Down => 2usize,
+                CombatDirection::Left => 3usize,
+            };
+            tile_ally_dir[p_idx] = dir_idx;
+            let dps = op.base_dps_norm();
+
+            // 基础射程（对应 visionCoarse 中 visInSkill=false）累计 atk/heal 与四类 DPS 覆盖
+            for &tk in &self.op_reach[k][p_idx][dir_idx].pad_keys {
+                let ti = tk as usize;
+                if op.is_heal_pure {
+                    self.heal_cov[ti] += 0.5;
+                    self.heal_dps_cov[ti] += dps;
+                } else {
+                    self.atk_cov[ti] += 0.33;
+                    if op.is_arts {
+                        self.arts_dps_cov[ti] += dps;
+                    } else {
+                        self.phys_dps_cov[ti] += dps;
+                    }
+                    if op.can_hit_air {
+                        self.anti_air_cov[ti] += dps;
+                    }
+                }
+            }
+
+            let c = unit.col;
+            let mut local_foes = self.ground_enemy[p_idx];
+            if c + 1 < cols {
+                local_foes += self.ground_enemy[p_idx + 1] * 0.5;
+            }
+            if c > 0 {
+                local_foes += self.ground_enemy[p_idx - 1] * 0.5;
+            }
+            let cap = if op.is_melee { op.block_cnt.max(0.0) } else { 0.0 };
+            if cap > 0.0 {
+                slot_block_load[k] = (local_foes / cap).clamp(0.0, 1.5);
+                let rem_blk = (cap - local_foes).max(0.0);
+                self.v11_batch.grid[14 * V7_TILES_PAD + p_idx] = slot_block_load[k];
+                self.v11_batch.grid[29 * V7_TILES_PAD + p_idx] = (rem_blk / 3.0).min(1.5);
+            }
+        }
+
+        // 按 deploy_seq 升序排列已部署槽位（最晚部署 rank 最高 = 1.0），合成 grid[37] 仇恨权重
+        deployed_order[..dep_n].sort_unstable_by_key(|&k| {
+            let seq = self.deployed_slots_obs[k].map_or(0, |u| u.deploy_seq);
+            (seq, k)
+        });
+        let mut slot_deploy_order_rank = [0.0f32; V7_SQUAD_SLOTS];
+        let mut slot_eff_taunt = [0.0f32; V7_SQUAD_SLOTS];
+        for (rank, &k) in deployed_order[..dep_n].iter().enumerate() {
+            let rank_norm = (rank + 1) as f32 / dep_n as f32;
+            let taunt_norm = self.squad_presets[k].base_taunt_norm();
+            slot_deploy_order_rank[k] = rank_norm;
+            slot_eff_taunt[k] = taunt_norm;
+            if let Some(unit) = self.deployed_slots_obs[k] {
+                let p_idx = (unit.row as usize) * V7_GRID_W_PAD + (unit.col as usize);
+                self.ally_aggro_tile[p_idx] = (0.5 * rank_norm + 0.5 * taunt_norm).clamp(0.05, 1.0);
+            }
+        }
+
+        // 3) 写入 V11 动态栅格通道（严格 visionCoarse：ch22=0、ch25 按 is_elite=0 计算、ch32..37 覆盖与威胁）
+        let hw_denom = (h + w).max(1) as f32;
+        for r in 0..h {
+            for c in 0..w {
+                let p_idx = r * V7_GRID_W_PAD + c;
+                if self.ally_present[p_idx] > 0.5 {
+                    self.v11_batch.grid[7 * V7_TILES_PAD + p_idx] = 1.0;
+                    let d_ch = 8 + tile_ally_dir[p_idx].min(3);
+                    self.v11_batch.grid[d_ch * V7_TILES_PAD + p_idx] = 1.0;
+                    self.v11_batch.grid[12 * V7_TILES_PAD + p_idx] = self.ally_hp[p_idx];
+                    self.v11_batch.grid[13 * V7_TILES_PAD + p_idx] =
+                        if self.ally_skill_ready[p_idx] { 0.5 } else { 0.0 };
+                }
+
+                let g_cnt = self.ground_enemy[p_idx];
+                let a_cnt = self.air_enemy[p_idx];
+                let tot_e = g_cnt + a_cnt;
+                if tot_e > 0.0 {
+                    let is_blocked = if g_cnt > 0.0
+                        && (self.ally_present[p_idx] > 0.5
+                            || (c > 0 && self.ally_present[p_idx - 1] > 0.5)
+                            || (c + 1 < w && self.ally_present[p_idx + 1] > 0.5))
+                    {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    self.enemy_blocked[p_idx] = is_blocked;
+
+                    let hp_r = self.enemy_hp[p_idx];
+                    let is_fly = if a_cnt > 0.0 { 1.0 } else { 0.0 };
+                    let dist_norm = (self.static_dist_raw[p_idx] / hw_denom).clamp(0.0, 1.0);
+                    // V11 visionCoarse 严格屏蔽 is_elite，威胁度按 is_elite = 0.0 计算
+                    let vis_threat =
+                        ((1.0 - dist_norm).powi(2) * (1.0 + 0.5 * is_fly) * (0.5 + 0.5 * hp_r))
+                            .min(3.0);
+                    self.vis_threat_tile[p_idx] = vis_threat;
+
+                    self.v11_batch.grid[15 * V7_TILES_PAD + p_idx] = g_cnt.ln_1p() * 0.5;
+                    self.v11_batch.grid[16 * V7_TILES_PAD + p_idx] = a_cnt.ln_1p() * 0.5;
+                    self.v11_batch.grid[17 * V7_TILES_PAD + p_idx] = hp_r;
+                    self.v11_batch.grid[18 * V7_TILES_PAD + p_idx] = hp_r * tot_e;
+                    self.v11_batch.grid[19 * V7_TILES_PAD + p_idx] = is_blocked;
+                    self.v11_batch.grid[20 * V7_TILES_PAD + p_idx] = self.avg_def_norm;
+                    self.v11_batch.grid[21 * V7_TILES_PAD + p_idx] = self.avg_res_norm;
+                    self.v11_batch.grid[22 * V7_TILES_PAD + p_idx] = 0.0;
+                    self.v11_batch.grid[25 * V7_TILES_PAD + p_idx] = vis_threat;
+
+                    self.enemy_cands.push(EnemyCandidate {
+                        vis_threat,
+                        r: r as u8,
+                        c: c as u8,
+                        pad_idx: p_idx,
+                        dist_norm,
+                        hp_r,
+                        is_fly,
+                        is_blocked,
+                        is_elite: 0.0,
+                    });
+                }
+
+                let atk_c = self.atk_cov[p_idx].min(2.0);
+                let heal_c = self.heal_cov[p_idx].min(2.0);
+                let thr = self.vis_threat_tile[p_idx];
+                self.v11_batch.grid[23 * V7_TILES_PAD + p_idx] = atk_c;
+                self.v11_batch.grid[24 * V7_TILES_PAD + p_idx] = heal_c;
+                self.v11_batch.grid[30 * V7_TILES_PAD + p_idx] = (thr - 0.5 * atk_c).max(0.0);
+
+                self.v11_batch.grid[32 * V7_TILES_PAD + p_idx] = self.phys_dps_cov[p_idx].min(4.0);
+                self.v11_batch.grid[33 * V7_TILES_PAD + p_idx] = self.arts_dps_cov[p_idx].min(4.0);
+                self.v11_batch.grid[34 * V7_TILES_PAD + p_idx] = self.heal_dps_cov[p_idx].min(4.0);
+                self.v11_batch.grid[35 * V7_TILES_PAD + p_idx] = self.anti_air_cov[p_idx].min(4.0);
+
+                let ranged_raw = match self.recent_ranged_hit_tiles[p_idx] {
+                    Some((t0, w0)) if self.elapsed_s - t0 <= RANGED_HIT_WINDOW_S => w0,
+                    _ => 0.0,
+                };
+                self.ranged_threat_tile[p_idx] = ranged_raw;
+                // 对齐 obs_encoder_v11.mjs:1370：单格远程火力累计值除以 3.0 归一化至 [0.0, 1.0]
+                self.v11_batch.grid[36 * V7_TILES_PAD + p_idx] = (ranged_raw / 3.0).clamp(0.0, 1.0);
+                self.v11_batch.grid[37 * V7_TILES_PAD + p_idx] = self.ally_aggro_tile[p_idx];
+            }
+        }
+
+        // 4) 构造合法性掩码、squad_tiles[8] 与 squad[8, 59]（45 静态 + 14 动态）
+        self.v11_batch.mask_type.fill(0.0);
+        self.v11_batch.mask_slot.fill(0.0);
+        self.v11_batch.mask_tile.fill(0.0);
+        self.v11_batch.squad_tiles.fill(0);
+
+        let mut ready_manual_count = 0usize;
+        for k in 0..V7_SQUAD_SLOTS {
+            let op = &self.squad_presets[k];
+            let tracked_tile = self.deployed_slots_obs[k];
+            let deployed = tracked_tile.is_some();
+            let in_flight = pending_deploy_slot == Some(k as u8);
+            let ready = !deployed && !in_flight && dock_deployable[k];
+
+            if ready && self.dp_est >= op.cost && deployed_count < deploy_limit {
+                let mut any_tile = false;
+                let tile_base = k * V7_TILES_PAD;
+                for r in 0..h {
+                    for c in 0..w {
+                        let p_idx = r * V7_GRID_W_PAD + c;
+                        if self.ally_present[p_idx] > 0.5 {
+                            continue;
+                        }
+                        let build_ok = (op.is_melee
+                            && self.static_ch0_6[1 * V7_TILES_PAD + p_idx] > 0.5)
+                            || (op.is_ranged
+                                && self.static_ch0_6[2 * V7_TILES_PAD + p_idx] > 0.5);
+                        if build_ok {
+                            self.v11_batch.mask_tile[tile_base + p_idx] = 1.0;
+                            any_tile = true;
+                        }
+                    }
+                }
+                if any_tile {
+                    self.v11_batch.mask_slot[0 * V7_SQUAD_SLOTS + k] = 1.0;
+                }
+            }
+
+            let mut hp_r = 0.0f32;
+            let mut sp_r = 0.0f32;
+            if let Some(unit) = tracked_tile {
+                let p_idx = (unit.row as usize) * V7_GRID_W_PAD + (unit.col as usize);
+                self.v11_batch.squad_tiles[k] = p_idx as i16;
+                hp_r = self.ally_hp[p_idx].clamp(0.0, 1.0);
+                sp_r = self.ally_sp[p_idx].clamp(0.0, 1.0);
+                self.v11_batch.mask_slot[3 * V7_SQUAD_SLOTS + k] = 1.0;
+                if op.is_manual && self.ally_skill_ready[p_idx] {
+                    self.v11_batch.mask_slot[1 * V7_SQUAD_SLOTS + k] = 1.0;
+                    sp_r = 1.0;
+                    ready_manual_count += 1;
+                }
+            }
+
+            let is_redeploying = !deployed && self.slot_retreat_or_death_s[k].is_some();
+            let redeploy_rem_norm = if is_redeploying {
+                let t0 = self.slot_retreat_or_death_s[k].unwrap();
+                let respawn_s = if op.is_fast_redeploy { 18.0 } else { 70.0 };
+                ((respawn_s - (self.elapsed_s - t0)).max(0.0) / 70.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+
+            let under_ranged_fire = if deployed
+                && self.slot_last_ranged_hit_s[k]
+                    .is_some_and(|t0| self.elapsed_s - t0 <= RANGED_HIT_WINDOW_S)
+            {
+                1.0
+            } else {
+                0.0
+            };
+
+            let s_base = k * V11_SQUAD_FEAT;
+            self.v11_batch.squad[s_base..s_base + V11_OP_STATIC_DIM]
+                .copy_from_slice(&self.static_v11_squad_feats[k]);
+            let d_off = s_base + V11_OP_STATIC_DIM;
+            self.v11_batch.squad[d_off + 0] = if ready { 1.0 } else { 0.0 };
+            self.v11_batch.squad[d_off + 1] = if deployed { 1.0 } else { 0.0 };
+            // 仅在记录过撤退/阵亡进入再部署冷却时置 1.0，避免把开局缺费灰卡误标为再部署中
+            self.v11_batch.squad[d_off + 2] = if is_redeploying { 1.0 } else { 0.0 };
+            self.v11_batch.squad[d_off + 3] = ((self.dp_est - op.cost) / 30.0).clamp(-1.0, 1.0);
+            self.v11_batch.squad[d_off + 4] = hp_r;
+            self.v11_batch.squad[d_off + 5] = sp_r;
+            self.v11_batch.squad[d_off + 6] = 0.0; // in_skill_flag (visionCoarse masked)
+            self.v11_batch.squad[d_off + 7] = 0.0; // ammo_r (visionCoarse masked)
+            self.v11_batch.squad[d_off + 8] = redeploy_rem_norm;
+            self.v11_batch.squad[d_off + 9] = 0.0; // can_stop_active (visionCoarse masked)
+            self.v11_batch.squad[d_off + 10] = slot_block_load[k];
+            self.v11_batch.squad[d_off + 11] = if deployed { slot_deploy_order_rank[k] } else { 0.0 };
+            self.v11_batch.squad[d_off + 12] = if deployed { slot_eff_taunt[k] } else { 0.0 };
+            self.v11_batch.squad[d_off + 13] = under_ranged_fire;
+        }
+
+        for t in 0..V7_MASK_TYPES {
+            let any = (0..V7_SQUAD_SLOTS)
+                .any(|k| self.v11_batch.mask_slot[t * V7_SQUAD_SLOTS + k] > 0.5);
+            self.v11_batch.mask_type[t] = if any { 1.0 } else { 0.0 };
+        }
+
+        // 5) 填充 glob[1, 27]（严格对齐 visionCoarse 与 8 维 stage_preview）
+        self.v11_batch.glob.fill(0.0);
+        self.v11_batch.glob[0] = (self.dp_est / 99.0).clamp(0.0, 1.0);
+        self.v11_batch.glob[1] = dp_rate_per_sec.clamp(0.0, 1.0);
+        self.v11_batch.glob[2] = 1.0;
+        self.v11_batch.glob[3] = 0.0;
+        self.v11_batch.glob[4] = 0.0;
+        self.v11_batch.glob[5] = (self.elapsed_s / 300.0).clamp(0.0, 1.0);
+        self.v11_batch.glob[6] =
+            (deploy_limit.saturating_sub(deployed_count) as f32 / deploy_limit.max(1) as f32)
+                .clamp(0.0, 1.0);
+        self.v11_batch.glob[7] = (active_enemies as f32 / 15.0).min(1.0);
+        self.v11_batch.glob[8] = (1.0 - self.elapsed_s / 180.0).clamp(0.0, 1.0);
+        self.v11_batch.glob[9] = (deployed_count as f32 / V7_SQUAD_SLOTS as f32).clamp(0.0, 1.0);
+        self.v11_batch.glob[10] =
+            (ready_manual_count as f32 / V7_SQUAD_SLOTS as f32).clamp(0.0, 1.0);
+        self.v11_batch.glob[11] = ((h * w) as f32 / V7_TILES_PAD as f32).clamp(0.0, 1.0);
+        self.v11_batch.glob[12] = (self.trial_idx as f32 / 3.0).min(1.0);
+        // glob[13..15], glob[17] 保持 0.0（visionCoarse 未观测）
+        if self.trial_idx > 0 {
+            let mut prev_spawns = 0u32;
+            let mut prev_air = 0u32;
+            for ev in &self.visual_events {
+                if ev.from_prev_trial
+                    && (ev.ev_type == EV_WAVE_SPAWN || ev.ev_type == EV_AIR_WAVE)
+                {
+                    prev_spawns += 1;
+                    if ev.ev_type == EV_AIR_WAVE {
+                        prev_air += 1;
+                    }
+                }
+            }
+            if prev_spawns > 0 {
+                self.v11_batch.glob[16] = (prev_air as f32 / prev_spawns as f32).clamp(0.0, 1.0);
+            }
+            self.v11_batch.glob[18] = (self.prev_trial_end_s / 300.0).clamp(0.0, 1.0);
+        }
+        for i in 0..8 {
+            self.v11_batch.glob[19 + i] = self.stage_preview[i].clamp(0.0, 2.0);
+        }
+
+        // 6) 填充 Top-8 高威胁实体 entities[1, 8, 18] + entity_tiles[1, 8]（valid 移至 index 17）
+        self.enemy_cands.sort_unstable_by(|a, b| {
+            b.vis_threat
+                .partial_cmp(&a.vis_threat)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        self.v11_batch.entities.fill(0.0);
+        self.v11_batch.entity_tiles.fill(0);
+        let top_n = self.enemy_cands.len().min(V7_ENTITIES_MAX);
+        let h_norm = (h.saturating_sub(1)).max(1) as f32;
+        let w_norm = (w.saturating_sub(1)).max(1) as f32;
+        for i in 0..top_n {
+            let e = self.enemy_cands[i];
+            let eb = i * V11_ENTITY_FEAT;
+            self.v11_batch.entities[eb + 0] = e.r as f32 / h_norm;
+            self.v11_batch.entities[eb + 1] = e.c as f32 / w_norm;
+            self.v11_batch.entities[eb + 2] = e.dist_norm;
+            self.v11_batch.entities[eb + 3] = e.hp_r;
+            self.v11_batch.entities[eb + 4] = 0.0; // maxHpN masked
+            self.v11_batch.entities[eb + 5] = 0.0; // atkN masked
+            self.v11_batch.entities[eb + 6] = self.avg_def_norm;
+            self.v11_batch.entities[eb + 7] = self.avg_res_norm;
+            self.v11_batch.entities[eb + 8] = e.is_fly;
+            self.v11_batch.entities[eb + 9] = e.is_blocked;
+            self.v11_batch.entities[eb + 10] = 0.0; // is_elite masked
+            self.v11_batch.entities[eb + 11] = 0.0; // is_boss masked
+            self.v11_batch.entities[eb + 12] = 0.0; // spdN masked
+            self.v11_batch.entities[eb + 13] = self.atk_cov[e.pad_idx].min(2.0);
+            self.v11_batch.entities[eb + 14] = self.heal_cov[e.pad_idx].min(2.0);
+            self.v11_batch.entities[eb + 15] = 0.0; // is_ranged_enemy
+            self.v11_batch.entities[eb + 16] = 0.0; // enemy_range_norm
+            self.v11_batch.entities[eb + 17] = 1.0; // valid flag
+            self.v11_batch.entity_tiles[i] = e.pad_idx as i16;
+        }
+
+        // 7) 填充事件银行 events[1, 64, 15] + event_tiles[1, 64]
+        self.v11_batch.events.fill(0.0);
+        self.v11_batch.event_tiles.fill(0);
+        let ev_n = self.visual_events.len().min(V7_EVENTS_MAX);
+        for i in 0..ev_n {
+            let ev = self.visual_events[i];
+            let eb = i * V7_EVENT_FEAT;
+            if ev.ev_type < 6 {
+                self.v11_batch.events[eb + ev.ev_type] = 1.0;
+            }
+            self.v11_batch.events[eb + 6] = if ev.from_prev_trial { 1.0 } else { 0.0 };
+            self.v11_batch.events[eb + 7] = (ev.t_sec / 300.0).min(1.5);
+            self.v11_batch.events[eb + 8] = (ev.r as f32 / h_norm).clamp(0.0, 1.0);
+            self.v11_batch.events[eb + 9] = (ev.c as f32 / w_norm).clamp(0.0, 1.0);
+            self.v11_batch.events[eb + 10] = ev.is_fly;
+            self.v11_batch.events[eb + 11] = self.avg_def_norm;
+            self.v11_batch.events[eb + 12] = self.avg_res_norm;
+            self.v11_batch.events[eb + 13] = ev.weight.min(3.0);
+            self.v11_batch.events[eb + 14] = 1.0;
+            self.v11_batch.event_tiles[i] =
+                ((ev.r as usize) * V7_GRID_W_PAD + (ev.c as usize)) as i16;
+        }
+
+        // 8) 填充 5D u8 dir_bias[1, 8, 140, 4, 12]（严格清零全部非法槽位与非法地块）
+        self.v11_batch.dir_bias_u8.fill(0);
+        let mut total_fail_heatmap = 0.0f32;
+        for r in 0..h {
+            for c in 0..w {
+                total_fail_heatmap += self.prev_fail_heatmap[r * V7_GRID_W_PAD + c];
+            }
+        }
+        for k in 0..V7_SQUAD_SLOTS {
+            if self.v11_batch.mask_slot[0 * V7_SQUAD_SLOTS + k] < 0.5 {
+                continue;
+            }
+            let op = &self.squad_presets[k];
+            let slot_base = k * V7_TILES_PAD * V7_DIRS * V11_DIR_BIAS_FEAT;
+            let mask_base = k * V7_TILES_PAD;
+
+            for r in 0..h {
+                for c in 0..w {
+                    let t = r * V7_GRID_W_PAD + c;
+                    if self.v11_batch.mask_tile[mask_base + t] < 0.5 {
+                        continue;
+                    }
+                    let ground_exp = if op.is_ranged && self.static_is_highland[t] < 0.5 {
+                        if self.static_ground_path[t] > 0.0 {
+                            1.0
+                        } else {
+                            0.5
+                        }
+                    } else {
+                        0.0
+                    };
+
+                    // 纯医疗槽位仅需每格计算一次局部威胁暴露度（d² <= 4 核加权：d²==0 -> 1.0, d²<=2 -> 0.5, 2<d²<=4 -> 0.25）
+                    let tile_threat_exp = if op.is_heal_pure {
+                        let mut acc = 0.0f32;
+                        for dr in -2..=2isize {
+                            for dc in -2..=2isize {
+                                let d2 = dr * dr + dc * dc;
+                                if d2 > 4 {
+                                    continue;
+                                }
+                                let nr = r as isize + dr;
+                                let nc = c as isize + dc;
+                                if nr >= 0 && nr < h as isize && nc >= 0 && nc < w as isize {
+                                    let npk = (nr as usize) * V7_GRID_W_PAD + (nc as usize);
+                                    let w_d = if d2 == 0 {
+                                        1.0
+                                    } else if d2 <= 2 {
+                                        0.5
+                                    } else {
+                                        0.25
+                                    };
+                                    acc += self.vis_threat_tile[npk] * w_d;
+                                }
+                            }
+                        }
+                        acc.min(3.5)
+                    } else {
+                        0.0
+                    };
+
+                    let t_base = slot_base + t * V7_DIRS * V11_DIR_BIAS_FEAT;
+                    for d in 0..V7_DIRS {
+                        let r_info = &self.op_reach[k][t][d];
+                        let db = t_base + d * V11_DIR_BIAS_FEAT;
+
+                        let fail_heatmap_cov = if r_info.skill_range_all {
+                            (total_fail_heatmap * 0.25).min(3.5)
+                        } else {
+                            (r_info
+                                .union_pad_keys
+                                .iter()
+                                .map(|&pk| self.prev_fail_heatmap[pk as usize])
+                                .sum::<f32>()
+                                * 0.25)
+                                .min(3.5)
+                        };
+
+                        if op.is_heal_pure {
+                            let mut heal_sum = 0.0f32;
+                            for &tk in &r_info.pad_keys {
+                                let ti = tk as usize;
+                                if self.ally_present[ti] > 0.5 {
+                                    let boost = if self.heal_cov[ti] < 0.1 { 2.0 } else { 0.7 };
+                                    heal_sum += self.ally_injured[ti] * boost;
+                                }
+                            }
+                            let heal_val = (heal_sum * 0.4 + r_info.melee_tile_cov * 0.18).min(3.5);
+                            let heal_skill_dim8 = if r_info.skill_range_all {
+                                1.0
+                            } else if !r_info.skill_pad_keys.is_empty() {
+                                r_info.skill_melee_cov
+                            } else {
+                                0.0
+                            };
+                            self.v11_batch.dir_bias_u8[db + 4] = quant_dir_bias_u8(tile_threat_exp);
+                            self.v11_batch.dir_bias_u8[db + 5] = quant_dir_bias_u8(heal_val);
+                            self.v11_batch.dir_bias_u8[db + 7] = quant_dir_bias_u8(ground_exp);
+                            self.v11_batch.dir_bias_u8[db + 8] = quant_dir_bias_u8(heal_skill_dim8);
+                            self.v11_batch.dir_bias_u8[db + 9] = quant_dir_bias_u8(fail_heatmap_cov);
+                            self.v11_batch.dir_bias_u8[db + 11] =
+                                quant_dir_bias_u8(r_info.choke_cov);
+                            continue;
+                        }
+
+                        let mut g_f = 0.0f32;
+                        let mut a_f = 0.0f32;
+                        let mut any_foes = false;
+                        let mut inj_a = 0.0f32;
+                        let mut uncov_urg = 0.0f32;
+
+                        for &tk in &r_info.pad_keys {
+                            let ti = tk as usize;
+                            g_f += self.ground_enemy[ti];
+                            if op.can_hit_air {
+                                a_f += self.air_enemy[ti];
+                            }
+                            if self.ground_enemy[ti] + self.air_enemy[ti] > 0.0 {
+                                any_foes = true;
+                            }
+                            inj_a += self.ally_injured[ti];
+                            let urg_w = if op.can_hit_air {
+                                self.static_urg_decay_both[ti]
+                            } else {
+                                self.static_urg_decay_ground[ti]
+                            };
+                            if urg_w > 0.0 {
+                                uncov_urg += urg_w / (1.0 + self.atk_cov[ti]);
+                            }
+                        }
+                        if op.drops_block_on_skill {
+                            uncov_urg *= 0.15;
+                        }
+
+                        let skill_path_dim8 = if r_info.skill_range_all {
+                            1.0
+                        } else if !r_info.skill_pad_keys.is_empty() {
+                            let mut skill_foes = 0.0f32;
+                            for &tk in &r_info.skill_pad_keys {
+                                let ti = tk as usize;
+                                skill_foes += self.ground_enemy[ti];
+                                if op.can_hit_air {
+                                    skill_foes += self.air_enemy[ti];
+                                }
+                            }
+                            (r_info.skill_path_cov + (skill_foes * (0.25 / 3.0)).min(0.5)).min(3.5)
+                        } else {
+                            r_info.path_cov
+                        };
+
+                        self.v11_batch.dir_bias_u8[db + 0] = quant_dir_bias_u8(r_info.path_cov);
+                        self.v11_batch.dir_bias_u8[db + 1] =
+                            quant_dir_bias_u8((g_f / 3.0).min(2.5));
+                        self.v11_batch.dir_bias_u8[db + 2] = if op.can_hit_air {
+                            quant_dir_bias_u8((a_f / 2.0).min(2.5))
+                        } else {
+                            0
+                        };
+                        self.v11_batch.dir_bias_u8[db + 3] =
+                            quant_dir_bias_u8(if any_foes { self.avg_def_norm } else { 0.0 });
+                        self.v11_batch.dir_bias_u8[db + 4] =
+                            quant_dir_bias_u8(if any_foes { self.avg_res_norm } else { 0.0 });
+                        self.v11_batch.dir_bias_u8[db + 5] =
+                            quant_dir_bias_u8((inj_a / 3.0).min(2.5));
+                        self.v11_batch.dir_bias_u8[db + 6] =
+                            quant_dir_bias_u8((uncov_urg / 5.0).min(3.5));
+                        self.v11_batch.dir_bias_u8[db + 7] = quant_dir_bias_u8(ground_exp);
+                        self.v11_batch.dir_bias_u8[db + 8] = quant_dir_bias_u8(skill_path_dim8);
+                        self.v11_batch.dir_bias_u8[db + 9] = quant_dir_bias_u8(fail_heatmap_cov);
+                        self.v11_batch.dir_bias_u8[db + 10] =
+                            quant_dir_bias_u8(r_info.exact_air_path_cov);
+                        self.v11_batch.dir_bias_u8[db + 11] = quant_dir_bias_u8(r_info.choke_cov);
+                    }
+                }
+            }
+        }
+
+        debug_assert_eq!(self.v11_batch.grid.len(), V11_GRID_CHANNELS * V7_TILES_PAD);
+        debug_assert_eq!(self.v11_batch.glob.len(), V11_GLOB_FEAT);
+        debug_assert_eq!(
+            self.v11_batch.pair_bias.len(),
+            V7_TILES_PAD * V7_TILES_PAD * V11_PAIR_BIAS_CH
+        );
     }
 }
 
@@ -1645,6 +2648,9 @@ mod tests {
             life_points: 3,
             tiles,
             squad_defaults: SquadSlotPreset::standard_8op_defaults(),
+            stage_preview: None,
+            avg_def_norm: None,
+            avg_res_norm: None,
         };
         serde_json::to_string(&preset).unwrap()
     }
@@ -1736,6 +2742,7 @@ mod tests {
             row: 4,
             col: 6,
             dir: CombatDirection::Left,
+            deploy_seq: 1,
         });
 
         let batch = est
@@ -1886,6 +2893,7 @@ mod tests {
             row: 3,
             col: 5,
             dir: CombatDirection::Right,
+            deploy_seq: 1,
         });
         let _ = est
             .update_from_frame(
@@ -1913,5 +2921,318 @@ mod tests {
             "logical slot 2 (Card C) must remap to physical slot 1 after shift"
         );
         assert!(est.stats().dock_remap_hits >= 2);
+    }
+
+    #[test]
+    fn v11_estimator_enforces_vision_coarse_alignment_dps_aggro_ranged_hit_and_try2_fail_heatmap() {
+        let mut est = BattleStateEstimator::new();
+        est.set_model_version(CombatModelVersion::V11);
+        est.load_stage_preset(&synthetic_1_7_json()).unwrap();
+
+        let w = 640u32;
+        let h = 360u32;
+        let stride = (w as usize) * 4 + 32;
+        let layout = ScreenLayout::new(w, h).unwrap();
+        let dock = DockSpec::default();
+        let mut frame = vec![32u8; stride * (h as usize)];
+
+        // 1) build_tensors=false 仍执行 4 FPS 追踪但跳过张量返回
+        assert!(matches!(
+            est.update_from_frame_versioned(
+                &frame,
+                w,
+                h,
+                stride,
+                &layout,
+                &dock,
+                0.25,
+                Some(25.0),
+                &[],
+                None,
+                false,
+            ),
+            CombatObsView::None
+        ));
+        let proj = est.tile_projection().unwrap();
+
+        // 2) 绘制高亮槽位 0(vanguard), 1(sniper) + 地面敌人(3, 7) + 两个已部署友方:
+        //    slot 2 (caster arts, seq=1) @ (4, 6) Left, slot 4 (defender phys, seq=2) @ (3, 4) Right
+        paint_rect(
+            &mut frame,
+            w,
+            h,
+            stride,
+            dock_slot_box(&layout, &dock, 0).unwrap(),
+            [240, 225, 200, 255],
+        );
+        paint_rect(
+            &mut frame,
+            w,
+            h,
+            stride,
+            dock_slot_box(&layout, &dock, 1).unwrap(),
+            [240, 225, 200, 255],
+        );
+        // 满血青蓝血条给 slot 2 @ (4, 6) 与 slot 4 @ (3, 4)
+        paint_rect(
+            &mut frame,
+            w,
+            h,
+            stride,
+            proj.tile_box(4, 6).unwrap(),
+            [30, 210, 240, 255],
+        );
+        paint_rect(
+            &mut frame,
+            w,
+            h,
+            stride,
+            proj.tile_box(3, 4).unwrap(),
+            [30, 210, 240, 255],
+        );
+        // 红色敌方血条给 (3, 7)（大面积红条会在 V7 触发 is_elite=1，但 V11 visionCoarse 必须屏蔽为 0！）
+        paint_rect(
+            &mut frame,
+            w,
+            h,
+            stride,
+            proj.tile_box(3, 7).unwrap(),
+            [240, 30, 30, 255],
+        );
+
+        let mut tracked = [None; V7_SQUAD_SLOTS];
+        tracked[2] = Some(TrackedDeploy {
+            row: 4,
+            col: 6,
+            dir: CombatDirection::Left,
+            deploy_seq: 1,
+        });
+        tracked[4] = Some(TrackedDeploy {
+            row: 3,
+            col: 4,
+            dir: CombatDirection::Right,
+            deploy_seq: 2,
+        });
+
+        let CombatObsView::V11(b1) = est.update_from_frame_versioned(
+            &frame,
+            w,
+            h,
+            stride,
+            &layout,
+            &dock,
+            0.25,
+            Some(25.0),
+            &tracked,
+            None,
+            true,
+        ) else {
+            panic!("expected CombatObsView::V11");
+        };
+        b1.validate_for_stage(7, 11).unwrap();
+
+        // A) visionCoarse 严格屏蔽校验
+        let foe_idx = 3 * V7_GRID_W_PAD + 7;
+        assert_eq!(b1.grid[20 * V7_TILES_PAD + foe_idx], 0.25);
+        assert_eq!(b1.grid[21 * V7_TILES_PAD + foe_idx], 0.10);
+        assert_eq!(b1.grid[22 * V7_TILES_PAD + foe_idx], 0.0, "V11 grid[22] must be masked");
+        assert!(b1.grid[25 * V7_TILES_PAD + foe_idx] > 0.0);
+
+        // B) entities[8, 18]: valid 位于 index 17，[4..5]/[10..12]/[15..16] 均为 0
+        assert_eq!(b1.entity_tiles[0], foe_idx as i16);
+        assert_eq!(b1.entities[4], 0.0);
+        assert_eq!(b1.entities[5], 0.0);
+        assert_eq!(b1.entities[10], 0.0);
+        assert_eq!(b1.entities[11], 0.0);
+        assert_eq!(b1.entities[12], 0.0);
+        assert_eq!(b1.entities[15], 0.0);
+        assert_eq!(b1.entities[16], 0.0);
+        assert_eq!(b1.entities[17], 1.0);
+
+        // C) squad_tiles + deploy_order_rank + aggro (slot 4 seq=2 > slot 2 seq=1)
+        let idx_s2 = 4 * V7_GRID_W_PAD + 6;
+        let idx_s4 = 3 * V7_GRID_W_PAD + 4;
+        assert_eq!(b1.squad_tiles[2], idx_s2 as i16);
+        assert_eq!(b1.squad_tiles[4], idx_s4 as i16);
+        assert_eq!(b1.squad_tiles[0], 0);
+        assert!((b1.squad[2 * V11_SQUAD_FEAT + 56] - 0.5).abs() < 1e-6);
+        assert!((b1.squad[4 * V11_SQUAD_FEAT + 56] - 1.0).abs() < 1e-6);
+        assert!(
+            b1.grid[37 * V7_TILES_PAD + idx_s4] > b1.grid[37 * V7_TILES_PAD + idx_s2],
+            "later-deployed slot 4 must have higher aggro weight on grid[37]"
+        );
+
+        // D) 分类 DPS 覆盖：slot 2 (caster arts + anti-air) 覆盖 (4, 6)，slot 4 (defender phys) 覆盖 (3, 4)
+        assert!(b1.grid[33 * V7_TILES_PAD + idx_s2] > 0.0, "caster must populate arts_dps_cov");
+        assert!(b1.grid[35 * V7_TILES_PAD + idx_s2] > 0.0, "caster must populate anti_air_cov");
+        assert!(b1.grid[32 * V7_TILES_PAD + idx_s4] > 0.0, "defender must populate phys_dps_cov");
+
+        // E) glob[0..27] 校验：glob[2..=4]=[1,0,0], glob[19..27]=stage_preview
+        assert_eq!(b1.glob[2], 1.0);
+        assert_eq!(b1.glob[3], 0.0);
+        assert_eq!(b1.glob[4], 0.0);
+        assert_eq!(b1.glob[12], 0.0);
+        assert_eq!(b1.glob[19], 0.5);
+
+        // F) 5D u8 dir_bias：已部署的 slot 2 必须全 0；可部署的 slot 0 在合法地块非 0
+        let s2_base = 2 * V7_TILES_PAD * V7_DIRS * V11_DIR_BIAS_FEAT;
+        assert!(
+            b1.dir_bias_u8[s2_base..s2_base + V7_TILES_PAD * V7_DIRS * V11_DIR_BIAS_FEAT]
+                .iter()
+                .all(|&v| v == 0),
+            "deployed slot must have zeroed dir_bias_u8"
+        );
+        let s0_base = 0 * V7_TILES_PAD * V7_DIRS * V11_DIR_BIAS_FEAT;
+        assert!(
+            b1.dir_bias_u8[s0_base..s0_base + V7_TILES_PAD * V7_DIRS * V11_DIR_BIAS_FEAT]
+                .iter()
+                .any(|&v| v > 0),
+            "deployable slot 0 must produce non-zero quantized dir_bias_u8"
+        );
+
+        // 未部署且未发生过撤退/阵亡的灰卡槽位 3 不应被误标为 redeploying (squad[47]==0)
+        assert_eq!(b1.squad[3 * V11_SQUAD_FEAT + 47], 0.0);
+
+        // G) 远程受击视觉启发式：slot 2 @ (4, 6) 无近战接敌但 HP 从满血跌落 -> grid[36]=1/3 & squad[2,58]=1
+        let mut frame_hit = frame.clone();
+        // 将 (4, 6) 清回背景并仅涂一条极细青蓝像素使 cyan_hits 显著下降（模拟掉血 >= 5%）
+        let r_s2 = proj.tile_box(4, 6).unwrap();
+        paint_rect(&mut frame_hit, w, h, stride, r_s2, [32, 32, 32, 255]);
+        let thin_bar = NormRect {
+            x0: r_s2.x0 + (r_s2.x1 - r_s2.x0) * 0.20,
+            y0: r_s2.y0 + (r_s2.y1 - r_s2.y0) * 0.65,
+            x1: r_s2.x0 + (r_s2.x1 - r_s2.x0) * 0.30,
+            y1: r_s2.y0 + (r_s2.y1 - r_s2.y0) * 0.72,
+        };
+        paint_rect(&mut frame_hit, w, h, stride, thin_bar, [30, 210, 240, 255]);
+        let CombatObsView::V11(b_hit) = est.update_from_frame_versioned(
+            &frame_hit,
+            w,
+            h,
+            stride,
+            &layout,
+            &dock,
+            0.25,
+            Some(25.0),
+            &tracked,
+            None,
+            true,
+        ) else {
+            panic!("expected V11");
+        };
+        assert!(
+            (b_hit.grid[36 * V7_TILES_PAD + idx_s2] - (1.0 / 3.0)).abs() < 1e-5,
+            "single ranged hit must scale grid[36] by 1/3, got {}",
+            b_hit.grid[36 * V7_TILES_PAD + idx_s2]
+        );
+        assert_eq!(b_hit.squad[2 * V11_SQUAD_FEAT + 58], 1.0);
+
+        // H) Try-2 失败热力图：记录 slot 2 阵亡后 reset_for_trial(false) -> EV_OP_DIED 幅值为 0.65 且邻格高斯衰减
+        est.record_op_died_slot(2, 4, 6);
+        est.reset_for_trial(false);
+        let CombatObsView::V11(b_try2) = est.update_from_frame_versioned(
+            &frame,
+            w,
+            h,
+            stride,
+            &layout,
+            &dock,
+            0.25,
+            Some(25.0),
+            &[],
+            None,
+            true,
+        ) else {
+            panic!("expected V11");
+        };
+        assert!((b_try2.grid[31 * V7_TILES_PAD + idx_s2] - 0.65).abs() < 1e-5);
+        assert!(
+            (b_try2.grid[31 * V7_TILES_PAD + (4 * V7_GRID_W_PAD + 5)] - 0.65 * (-0.5f32).exp())
+                .abs()
+                < 1e-5
+        );
+        assert!((b_try2.glob[12] - (1.0 / 3.0)).abs() < 1e-5);
+        assert!(b_try2.glob[18] > 0.0, "prev_trial_end_s must populate glob[18] on Try-2");
+    }
+
+    #[test]
+    fn v11_dir_bias_parity_for_pure_heal_skill_range_all_and_strictly_unhealable() {
+        let mut preset: StagePreset = serde_json::from_str(&synthetic_1_7_json()).unwrap();
+        // slot 5 = medic (pure heal, 无 skill_range_offsets -> dim 8 必为 0)
+        // slot 6 = 改为全图纯医疗（skill_range_all=true -> dim 8=1.0, dim 9 对全图 fail_heatmap 求和）
+        // slot 4 = defender 改为 strictly_unhealable=true（不应计入 ally_injured）
+        preset.squad_defaults[4].strictly_unhealable = true;
+        preset.squad_defaults[5].skill_range_offsets = None;
+        preset.squad_defaults[5].skill_range_all = false;
+        preset.squad_defaults[6].is_heal_pure = true;
+        preset.squad_defaults[6].is_ranged = true;
+        preset.squad_defaults[6].is_melee = false;
+        preset.squad_defaults[6].skill_range_all = true;
+        preset.squad_defaults[6].cost = 10.0;
+        preset.squad_defaults[5].cost = 10.0;
+
+        let mut est = BattleStateEstimator::new();
+        est.set_model_version(CombatModelVersion::V11);
+        est.load_stage_preset(&serde_json::to_string(&preset).unwrap()).unwrap();
+
+        let w = 640u32;
+        let h = 360u32;
+        let stride = (w as usize) * 4;
+        let layout = ScreenLayout::new(w, h).unwrap();
+        let dock = DockSpec::default();
+        let mut frame = vec![32u8; stride * (h as usize)];
+
+        // 预热建立投影表并在 (3, 7) 记录阵亡事件切入 Try-2（生成 fail_heatmap）
+        let _ = est.update_from_frame_versioned(&frame, w, h, stride, &layout, &dock, 0.25, Some(30.0), &[], None, false);
+        let proj = est.tile_projection().unwrap();
+        est.record_op_died_slot(0, 3, 7);
+        est.reset_for_trial(false);
+
+        // 点亮槽位 5 与 6；在 (3, 4) 放置绝食重装 slot 4；在 (3, 5) 格中心涂红血条（防 3D 框体溢出到邻格，精确验证 d²=2 权重 0.5）
+        paint_rect(&mut frame, w, h, stride, dock_slot_box(&layout, &dock, 5).unwrap(), [240, 225, 200, 255]);
+        paint_rect(&mut frame, w, h, stride, dock_slot_box(&layout, &dock, 6).unwrap(), [240, 225, 200, 255]);
+        paint_rect(&mut frame, w, h, stride, proj.tile_box(3, 4).unwrap(), [30, 210, 240, 255]);
+        let r_foe = proj.tile_box(3, 5).unwrap();
+        let inner_foe = NormRect {
+            x0: r_foe.x0 + (r_foe.x1 - r_foe.x0) * 0.30,
+            y0: r_foe.y0 + (r_foe.y1 - r_foe.y0) * 0.30,
+            x1: r_foe.x0 + (r_foe.x1 - r_foe.x0) * 0.70,
+            y1: r_foe.y0 + (r_foe.y1 - r_foe.y0) * 0.70,
+        };
+        paint_rect(&mut frame, w, h, stride, inner_foe, [240, 30, 30, 255]);
+
+        let mut tracked = [None; V7_SQUAD_SLOTS];
+        tracked[4] = Some(TrackedDeploy {
+            row: 3,
+            col: 4,
+            dir: CombatDirection::Right,
+            deploy_seq: 1,
+        });
+
+        let CombatObsView::V11(b) = est.update_from_frame_versioned(
+            &frame, w, h, stride, &layout, &dock, 0.25, Some(30.0), &tracked, None, true,
+        ) else {
+            panic!("expected V11");
+        };
+
+        let tile_high = 2 * V7_GRID_W_PAD + 6;
+        let db_s5 = (5 * V7_TILES_PAD + tile_high) * V7_DIRS * V11_DIR_BIAS_FEAT;
+        let db_s6 = (6 * V7_TILES_PAD + tile_high) * V7_DIRS * V11_DIR_BIAS_FEAT;
+        let s5_d4 = b.dir_bias_u8[db_s5 + 4];
+        let s5_d8 = b.dir_bias_u8[db_s5 + 8];
+        let s6_d8 = b.dir_bias_u8[db_s6 + 8];
+        let s6_d9 = b.dir_bias_u8[db_s6 + 9];
+
+        // 绝食干员 slot 4 @ (3, 4) 必须从 ally_injured 排除
+        assert_eq!(est.ally_injured[3 * V7_GRID_W_PAD + 4], 0.0);
+        // slot 5 (pure heal, skill_range_offsets=None) dim 8 == 0
+        assert_eq!(s5_d8, 0);
+        // slot 5 对角 d²=2 敌人 (3, 5) 必须以权重 0.5 计入 dim 4 (tile_threat_exp)
+        let expected_d4 =
+            quant_dir_bias_u8((est.vis_threat_tile[3 * V7_GRID_W_PAD + 5] * 0.5).min(3.5));
+        assert_eq!(s5_d4, expected_d4);
+        // slot 6 (skill_range_all=true) dim 8 == 1.0 (64)，且 dim 9 汇总全图 fail_heatmap (> 0)
+        assert_eq!(s6_d8, quant_dir_bias_u8(1.0));
+        assert!(s6_d9 > 0, "skill_range_all must sum global prev_fail_heatmap");
     }
 }

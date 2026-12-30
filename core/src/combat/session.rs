@@ -14,10 +14,10 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::combat::backend::{
-    CombatBackend, CombatFrameObs, DemoHeuristicBackend, OrtV7Backend, RawCombatOutput,
+    CombatBackend, CombatFrameObs, DemoHeuristicBackend, OrtCombatBackend, RawCombatOutput,
     V7_SQUAD_SLOTS,
 };
-use crate::combat::estimator::{BattleStateEstimator, TrackedDeploy};
+use crate::combat::estimator::{BattleStateEstimator, CombatObsView, TrackedDeploy};
 use crate::combat::geometry::{
     detect_active_viewport, direction_drag_end, dock_slot_box, dock_slot_center,
     radial_retreat_point, radial_skill_point, radial_target_box, resolve_tile_box,
@@ -51,9 +51,14 @@ const DEPLOY_DRAG_DIR_MS: u32 = 160;
 const RADIAL_TAP_HOLD_MS: u32 = 50;
 const RADIAL_OPEN_PAUSE_MS: u32 = 110;
 
-/// V7 模型已加载但尚未挂载视觉观测编码器时的状态提示文案。
+/// V11 1 Hz GRU 策略门控抖动容差（毫秒）：吸收 MediaProjection 帧时钟 ±40ms 抖动且不累积漂移。
+const POLICY_JITTER_TOLERANCE_MS: u64 = 40;
+
+/// 模型已加载但尚未挂载视觉观测编码器时的状态提示文案。
 const WAITING_V7_OBS_NOTE: &str = "waiting_v7_obs";
 const WAITING_V7_OBS_LABEL: &str = "V7就绪·待视觉编码";
+const WAITING_V11_OBS_NOTE: &str = "waiting_v11_obs";
+const WAITING_V11_OBS_LABEL: &str = "V11就绪·待视觉编码";
 
 /// 规划器单帧输出（不含外层遥测聚合）。
 #[derive(Clone, Debug, PartialEq)]
@@ -71,6 +76,7 @@ struct TrackedUnit {
     col: u8,
     dir: CombatDirection,
     deploy_ms: u64,
+    deploy_seq: u64,
     absent_frames: u8,
 }
 
@@ -100,13 +106,14 @@ enum PendingSlotUpdate {
     },
 }
 
-/// 规划器向视觉估计器回传的离散状态事件（用于费用扣减/返还与阵亡事件入库）。
+/// 规划器向视觉估计器回传的离散状态事件（用于费用扣减/返还、阵亡入库与清理过期幽灵覆层）。
 #[derive(Default)]
 struct EstimatorFeedback {
     confirmed_deploy_slot: Option<u8>,
+    pending_deploy_missed: bool,
     retreated_slot: Option<u8>,
     skill_on_slot: Option<u8>,
-    died_coords: Vec<(u8, u8)>,
+    died_units: Vec<(u8, u8, u8)>,
 }
 
 impl EstimatorFeedback {
@@ -114,7 +121,14 @@ impl EstimatorFeedback {
         self.confirmed_deploy_slot.is_none()
             && self.retreated_slot.is_none()
             && self.skill_on_slot.is_none()
-            && self.died_coords.is_empty()
+            && self.died_units.is_empty()
+    }
+
+    /// 任一离散站位事件发生（部署确认/回滚/阵亡）时，均需立即清掉过期的 `last_policy_ghost`。
+    fn invalidated_ghost(&self) -> bool {
+        self.confirmed_deploy_slot.is_some()
+            || self.pending_deploy_missed
+            || !self.died_units.is_empty()
     }
 }
 
@@ -123,6 +137,8 @@ pub struct IntentToGesturePlanner {
     last_emit_ms: Option<u64>,
     /// 记录已确认部署的槽位站位、真实朝向与空地计数器。
     deployed_slots: HashMap<u8, TrackedUnit>,
+    /// 单调递增部署序号（用于 V11 嘲讽与部署顺位排名）。
+    next_deploy_seq: u64,
     /// 在途待视觉确认的部署手势（2-of-3 命中后转正，超时回滚解锁槽位）。
     pending_deploy: Option<PendingDeploy>,
     /// 归因诊断统计。
@@ -145,6 +161,7 @@ impl IntentToGesturePlanner {
         Self {
             last_emit_ms: None,
             deployed_slots: HashMap::new(),
+            next_deploy_seq: 0,
             pending_deploy: None,
             deploy_emitted: 0,
             deploy_confirmed: 0,
@@ -158,6 +175,7 @@ impl IntentToGesturePlanner {
     /// 仅清空已部署槽位表与在途部署（模式切换时调用，绝不重置冷却计时器）。
     pub fn clear_deployed_slots(&mut self) {
         self.deployed_slots.clear();
+        self.next_deploy_seq = 0;
         self.pending_deploy = None;
     }
 
@@ -165,7 +183,19 @@ impl IntentToGesturePlanner {
     pub fn reset(&mut self) {
         self.last_emit_ms = None;
         self.deployed_slots.clear();
+        self.next_deploy_seq = 0;
         self.pending_deploy = None;
+    }
+
+    /// 帧时间戳回退时重锚所有内部墙钟计时器，杜绝冷却/部署确认/阵亡检测因 `saturating_sub == 0` 永久死锁。
+    fn on_clock_rollback(&mut self, now_ms: u64) {
+        self.last_emit_ms = None;
+        if let Some(ref mut pd) = self.pending_deploy {
+            pd.emit_ms = now_ms;
+        }
+        for unit in self.deployed_slots.values_mut() {
+            unit.deploy_ms = now_ms;
+        }
     }
 
     /// 零堆分配导出已确认部署的 8 槽位站位与真实朝向快照，供 `BattleStateEstimator` 构建严格动作掩码与覆盖场。
@@ -177,6 +207,7 @@ impl IntentToGesturePlanner {
                     row: unit.row,
                     col: unit.col,
                     dir: unit.dir,
+                    deploy_seq: unit.deploy_seq,
                 });
             }
         }
@@ -204,6 +235,8 @@ impl IntentToGesturePlanner {
                     pd.confirm_hits = pd.confirm_hits.saturating_add(1);
                 }
                 if pd.confirm_hits >= DEPLOY_CONFIRM_MIN_HITS {
+                    self.next_deploy_seq = self.next_deploy_seq.saturating_add(1);
+                    let seq = self.next_deploy_seq;
                     self.deployed_slots.insert(
                         pd.slot,
                         TrackedUnit {
@@ -211,6 +244,7 @@ impl IntentToGesturePlanner {
                             col: pd.col,
                             dir: pd.dir,
                             deploy_ms: now_ms,
+                            deploy_seq: seq,
                             absent_frames: 0,
                         },
                     );
@@ -223,6 +257,7 @@ impl IntentToGesturePlanner {
                     // 部署手势未落地 -> 回滚解锁该槽位并计入手势失误统计
                     self.pending_deploy = None;
                     self.deploy_missed = self.deploy_missed.saturating_add(1);
+                    feedback.pending_deploy_missed = true;
                 } else {
                     self.pending_deploy = Some(pd);
                 }
@@ -251,7 +286,7 @@ impl IntentToGesturePlanner {
         for (slot, r, c) in to_remove {
             self.deployed_slots.remove(&slot);
             self.op_deaths_detected = self.op_deaths_detected.saturating_add(1);
-            feedback.died_coords.push((r, c));
+            feedback.died_units.push((slot, r, c));
         }
     }
 
@@ -378,10 +413,10 @@ impl IntentToGesturePlanner {
         let mut pending_slot_update: Option<PendingSlotUpdate> = None;
         let mut planned = match &raw.intent {
             CombatIntent::Wait => {
-                let badge_text = if raw.note.as_deref() == Some(WAITING_V7_OBS_NOTE) {
-                    WAITING_V7_OBS_LABEL.to_string()
-                } else {
-                    "待命观察".to_string()
+                let badge_text = match raw.note.as_deref() {
+                    Some(WAITING_V7_OBS_NOTE) => WAITING_V7_OBS_LABEL.to_string(),
+                    Some(WAITING_V11_OBS_NOTE) => WAITING_V11_OBS_LABEL.to_string(),
+                    _ => "待命观察".to_string(),
                 };
                 PlannedFrame {
                     intent: CombatIntent::Wait,
@@ -646,6 +681,8 @@ impl IntentToGesturePlanner {
                                 probe_frames: 0,
                             });
                         } else {
+                            self.next_deploy_seq = self.next_deploy_seq.saturating_add(1);
+                            let seq = self.next_deploy_seq;
                             self.deployed_slots.insert(
                                 slot,
                                 TrackedUnit {
@@ -653,6 +690,7 @@ impl IntentToGesturePlanner {
                                     col,
                                     dir,
                                     deploy_ms: now_ms,
+                                    deploy_seq: seq,
                                     absent_frames: 0,
                                 },
                             );
@@ -742,6 +780,16 @@ struct SessionState {
     pending_ocr_dp: Option<f32>,
     /// 已加载关卡预设对应的兜底网格（防止外部 `update_config` 传入默认 10×14 配置时冲掉关卡真实行列数）。
     preset_grid: Option<GridSpec>,
+    /// V11 1 Hz GRU 策略门控步长（毫秒，`0` 表示逐帧推理，V11 为 `1000`）。
+    policy_interval_ms: u64,
+    /// 下一次允许触发策略推理的墙钟时间戳（漂移补偿且无卡顿补发风暴）。
+    next_policy_step_ms: Option<u64>,
+    /// 实际执行的策略推理步数（与总捕获帧数 `step_count` 区分）。
+    policy_step_count: u64,
+    /// 最近一次策略步生成的幽灵覆层提示（在 1 Hz 门控中间帧复用，避免覆层闪烁）。
+    last_policy_ghost: Option<GhostOverlayHint>,
+    /// 最近一次 V11 价值观测诊断 `(mean, std)`。
+    last_v_obs: Option<(f32, f32)>,
 }
 
 impl SessionState {
@@ -784,6 +832,10 @@ impl SessionState {
         }
         self.config.mode = new_mode;
         self.planner.clear_deployed_slots();
+        self.last_policy_ghost = None;
+        if old_mode == CombatMode::Off || new_mode == CombatMode::Off {
+            self.next_policy_step_ms = None;
+        }
         if old_mode == CombatMode::ActiveControl {
             self.pending_cancel = true;
         }
@@ -798,6 +850,10 @@ impl SessionState {
         self.last_intent_label = "WAIT".to_string();
         self.last_confidence = 0.0;
         self.step_count = 0;
+        self.policy_step_count = 0;
+        self.next_policy_step_ms = None;
+        self.last_policy_ghost = None;
+        self.last_v_obs = None;
         self.fail_safe_reason = None;
         self.planner.reset();
 
@@ -812,6 +868,7 @@ impl SessionState {
 
     fn record_fail_safe(&mut self, reason: String, latency_ms: f32) -> CombatDecision {
         self.pending_cancel = false;
+        self.last_policy_ghost = None;
         self.last_latency_ms = latency_ms;
         self.last_intent_label = "FAILSAFE".to_string();
         self.last_confidence = 0.0;
@@ -854,6 +911,10 @@ impl CombatSession {
         config.validate()?;
         let backend_name = backend.name().to_string();
         let model_ready = backend.model_ready();
+        let model_version = backend.model_version();
+        let policy_interval_ms = backend.policy_step_interval_ms();
+        let mut estimator = BattleStateEstimator::new();
+        estimator.set_model_version(model_version);
         Ok(Self {
             state: Mutex::new(SessionState {
                 backend_name,
@@ -873,11 +934,13 @@ impl CombatSession {
                 trial_idx: 0,
                 pending_ocr_dp: None,
                 preset_grid: None,
+                policy_interval_ms,
+                next_policy_step_ms: None,
+                policy_step_count: 0,
+                last_policy_ghost: None,
+                last_v_obs: None,
             }),
-            backend_slot: Mutex::new(CombatBackendSlot {
-                backend,
-                estimator: BattleStateEstimator::new(),
-            }),
+            backend_slot: Mutex::new(CombatBackendSlot { backend, estimator }),
         })
     }
 
@@ -893,7 +956,7 @@ impl CombatSession {
     ) -> Result<CombatDecision, CombatError> {
         let t0 = Instant::now();
 
-        // Phase 1（快锁）：检查外部高危、Off、切后台并快照推理所需参数，随即释放 state 锁
+        // Phase 1（快锁）：检查外部高危、Off、切后台、计算 1 Hz 策略门控并快照推理参数，随即释放 state 锁
         let (
             grid_snap,
             dock_snap,
@@ -902,8 +965,14 @@ impl CombatSession {
             pending_deploy_snap,
             ocr_dp_snap,
             dt_s,
+            due_for_policy,
         ) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // 帧时钟回退保护（如模拟器重启/NTP 校准）：重锚 1 Hz 门控与规划器计时器，防永久死锁
+            if st.last_frame_ms.is_some_and(|prev| timestamp_ms < prev) {
+                st.next_policy_step_ms = None;
+                st.planner.on_clock_rollback(timestamp_ms);
+            }
             let dt_s = match st.last_frame_ms {
                 Some(prev) => (timestamp_ms.saturating_sub(prev) as f32 * 0.001).clamp(0.0, 2.0),
                 None => 0.25,
@@ -939,6 +1008,17 @@ impl CombatSession {
                 ));
             }
 
+            let due_for_policy = if st.policy_interval_ms == 0 {
+                true
+            } else {
+                match st.next_policy_step_ms {
+                    None => true,
+                    Some(next_ms) => {
+                        timestamp_ms.saturating_add(POLICY_JITTER_TOLERANCE_MS) >= next_ms
+                    }
+                }
+            };
+
             (
                 st.config.grid,
                 st.config.dock,
@@ -947,10 +1027,11 @@ impl CombatSession {
                 st.planner.pending_deploy_snapshot(),
                 st.pending_ocr_dp.take(),
                 dt_s,
+                due_for_policy,
             )
         };
 
-        // Phase 2（无 state 锁，仅持有 backend_slot 慢锁）：校验帧缓冲、自动扣除信箱黑边、执行视觉状态估计与策略推理
+        // Phase 2（无 state 锁，仅持有 backend_slot 慢锁）：校验帧缓冲、扣除黑边、4 FPS 视觉追踪 + 按门控执行策略推理
         let probe_layout = ScreenLayout::new(width, height)?;
         let probe_obs = CombatFrameObs {
             rgba,
@@ -963,6 +1044,7 @@ impl CombatSession {
             grid: grid_snap,
             dock: dock_snap,
             v7_batch: None,
+            v11_batch: None,
         };
         let validated_stride = probe_obs.validate_and_stride()?;
         let (ax, ay, aw, ah) = detect_active_viewport(rgba, width, height, validated_stride);
@@ -979,7 +1061,7 @@ impl CombatSession {
             let mut slot = self.backend_slot.lock().unwrap_or_else(|e| e.into_inner());
             let CombatBackendSlot { backend, estimator } = &mut *slot;
             let has_stage_preset = estimator.has_stage_preset();
-            let v7_batch = estimator.update_from_frame(
+            let obs_view = estimator.update_from_frame_versioned(
                 rgba,
                 width,
                 height,
@@ -990,20 +1072,31 @@ impl CombatSession {
                 ocr_dp_snap,
                 &tracked_deployed,
                 pending_deploy_snap.map(|p| p.slot),
+                due_for_policy,
             );
-            let obs = CombatFrameObs {
-                rgba,
-                width,
-                height,
-                stride_bytes,
-                timestamp_ms,
-                external_danger,
-                layout,
-                grid: grid_snap,
-                dock: dock_snap,
-                v7_batch,
+            let res = if due_for_policy {
+                let (v7_batch, v11_batch) = match obs_view {
+                    CombatObsView::None => (None, None),
+                    CombatObsView::V7(b) => (Some(b), None),
+                    CombatObsView::V11(b) => (None, Some(b)),
+                };
+                let obs = CombatFrameObs {
+                    rgba,
+                    width,
+                    height,
+                    stride_bytes,
+                    timestamp_ms,
+                    external_danger,
+                    layout,
+                    grid: grid_snap,
+                    dock: dock_snap,
+                    v7_batch,
+                    v11_batch,
+                };
+                Some(backend.infer(&obs))
+            } else {
+                None
             };
-            let res = backend.infer(&obs);
             let tile_proj = estimator.tile_projection();
             let dock_phys_map = estimator.logical_to_physical_dock();
             let pending_probe_hit = pending_deploy_snap
@@ -1076,9 +1169,29 @@ impl CombatSession {
                     &mut feedback,
                 );
             }
+            if feedback.invalidated_ghost() {
+                st.last_policy_ghost = None;
+            }
 
-            // 将推理失败（如 NaN/Inf logits 或 h_out 异常）就地转为 1 帧 FailSafe，而非向外抛错漏发 cancel_pending
-            let raw = match infer_res {
+            // V11 1 Hz 门控中间帧：仅保持 4 FPS 视觉闭环确认/阵亡摘除，不覆写策略延迟/置信度，复用未过期的幽灵覆层防闪烁
+            let Some(infer_res) = infer_res else {
+                let cancel_pending = std::mem::take(&mut st.pending_cancel);
+                st.step_count = st.step_count.saturating_add(1);
+                let ghost = st.last_policy_ghost.clone();
+                let telemetry = st.snapshot_telemetry();
+                let dec = CombatDecision {
+                    intent: CombatIntent::Wait,
+                    steps: Vec::new(),
+                    ghost,
+                    cancel_pending,
+                    telemetry,
+                };
+                drop(st);
+                return Ok(self.apply_feedback_and_return(dec, feedback));
+            };
+
+            // 将推理失败（如 NaN/Inf logits 或 h_out 异常）就地转为 1 帧 FailSafe，且不推进 1 Hz 策略步计数/时钟
+            let mut raw = match infer_res {
                 Ok(raw) => raw,
                 Err(CombatError::InferenceFailed(reason)) => {
                     st.step_count = st.step_count.saturating_add(1);
@@ -1087,9 +1200,48 @@ impl CombatSession {
                 Err(other) => return Err(other),
             };
 
+            // 仅在实际完成有效策略推理（非 waiting_v7/v11_obs 占位待命）时推进 1 Hz 漂移补偿时钟与策略步数
+            let is_waiting_obs = matches!(
+                raw.note.as_deref(),
+                Some(WAITING_V7_OBS_NOTE) | Some(WAITING_V11_OBS_NOTE)
+            );
+            if !is_waiting_obs {
+                if st.policy_interval_ms > 0 {
+                    let interval = st.policy_interval_ms;
+                    st.next_policy_step_ms = Some(match st.next_policy_step_ms {
+                        None => timestamp_ms.saturating_add(interval),
+                        Some(prev_due) => {
+                            let ideal_next = prev_due.saturating_add(interval);
+                            if ideal_next <= timestamp_ms {
+                                timestamp_ms.saturating_add(interval)
+                            } else {
+                                ideal_next
+                            }
+                        }
+                    });
+                }
+                st.policy_step_count = st.policy_step_count.saturating_add(1);
+            }
+
+            // 若本帧 4 FPS 闭环刚摘除某阵亡干员，同时本帧 1 Hz 推理选中该干员的技能/撤退，
+            // 安全降级为 Wait 并清空 ghost，避免竞态触发误报 FailSafe
+            let evicted_target_slot = match raw.intent {
+                CombatIntent::SkillOn { slot }
+                | CombatIntent::SkillOff { slot }
+                | CombatIntent::Retreat { slot } => {
+                    feedback.died_units.iter().any(|&(s, _, _)| s == slot)
+                }
+                _ => false,
+            };
+            if evicted_target_slot {
+                raw.intent = CombatIntent::Wait;
+                raw.target_tile = None;
+                raw.note = None;
+            }
+
             let cfg = st.config.clone();
             let in_fg = st.in_foreground;
-            let planned = st.planner.plan_with_context(
+            let mut planned = st.planner.plan_with_context(
                 &raw,
                 &cfg,
                 &layout,
@@ -1105,16 +1257,31 @@ impl CombatSession {
                 external_danger,
                 &mut feedback,
             );
+            if evicted_target_slot {
+                planned.ghost = None;
+            }
 
             let latched_cancel = std::mem::take(&mut st.pending_cancel);
             let cancel_pending = planned.cancel_pending || latched_cancel;
 
+            // ActiveControl 下被冷却/在途部署抑制的非 Wait 意图不缓存到 last_policy_ghost，防中间帧悬留过时覆层
+            let action_suppressed = cfg.mode == CombatMode::ActiveControl
+                && !matches!(planned.intent, CombatIntent::Wait | CombatIntent::FailSafe { .. })
+                && planned.steps.is_empty();
             st.step_count = st.step_count.saturating_add(1);
             st.last_latency_ms = elapsed_ms;
-            st.last_intent_label = if matches!(planned.intent, CombatIntent::Wait)
-                && raw.note.as_deref() == Some(WAITING_V7_OBS_NOTE)
-            {
-                WAITING_V7_OBS_LABEL.to_string()
+            st.last_v_obs = raw.v_obs;
+            st.last_policy_ghost = if action_suppressed {
+                None
+            } else {
+                planned.ghost.clone()
+            };
+            st.last_intent_label = if matches!(planned.intent, CombatIntent::Wait) {
+                match raw.note.as_deref() {
+                    Some(WAITING_V7_OBS_NOTE) => WAITING_V7_OBS_LABEL.to_string(),
+                    Some(WAITING_V11_OBS_NOTE) => WAITING_V11_OBS_LABEL.to_string(),
+                    _ => planned.intent.label(),
+                }
             } else {
                 planned.intent.label()
             };
@@ -1137,7 +1304,15 @@ impl CombatSession {
             )
         };
 
-        // Phase 4（已释放 state 快锁，按需同步费用扣减/返还与阵亡事件给估计器，严守永不双锁）
+        Ok(self.apply_feedback_and_return(decision, est_feedback))
+    }
+
+    /// Phase 4（确保调用方已释放 `state` 快锁）：按需同步费用扣减/返还与阵亡事件给估计器，严守永不双锁。
+    fn apply_feedback_and_return(
+        &self,
+        decision: CombatDecision,
+        est_feedback: EstimatorFeedback,
+    ) -> CombatDecision {
         if !est_feedback.is_empty() {
             let mut slot = self.backend_slot.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(s) = est_feedback.confirmed_deploy_slot {
@@ -1149,12 +1324,11 @@ impl CombatSession {
             if let Some(s) = est_feedback.skill_on_slot {
                 slot.estimator.on_skill_on(s);
             }
-            for (r, c) in est_feedback.died_coords {
-                slot.estimator.record_op_died(r, c);
+            for (s, r, c) in est_feedback.died_units {
+                slot.estimator.record_op_died_slot(s, r, c);
             }
         }
-
-        Ok(decision)
+        decision
     }
 }
 
@@ -1166,7 +1340,7 @@ impl CombatSession {
         Self::with_backend(Box::new(DemoHeuristicBackend::new()), config)
     }
 
-    /// 创建基于 ONNX Runtime V7 策略模型的作战会话。
+    /// 创建基于 ONNX Runtime V7 / V11-85M 策略模型的作战会话（构造期自动识别版本）。
     #[uniffi::constructor]
     pub fn new_ort(
         ort_lib_path: String,
@@ -1174,7 +1348,7 @@ impl CombatSession {
         config: CombatConfig,
     ) -> Result<Self, CombatError> {
         config.validate()?;
-        let backend = OrtV7Backend::new(&ort_lib_path, &model_path)?;
+        let backend = OrtCombatBackend::new(&ort_lib_path, &model_path)?;
         Self::with_backend(Box::new(backend), config)
     }
 
@@ -1197,6 +1371,12 @@ impl CombatSession {
             if config.grid == GridSpec::default() {
                 config.grid = pg;
             }
+        }
+        if st.config.grid != config.grid
+            || st.config.dock != config.dock
+            || st.config.radial != config.radial
+        {
+            st.last_policy_ghost = None;
         }
         st.config = config;
         Ok(())
@@ -1221,7 +1401,15 @@ impl CombatSession {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.preset_grid = Some(fallback_grid);
         st.config.grid = fallback_grid;
-        st.planner.clear_deployed_slots();
+        st.planner.reset();
+        st.trial_idx = 0;
+        st.policy_step_count = 0;
+        st.step_count = 0;
+        st.pending_ocr_dp = None;
+        st.fail_safe_reason = None;
+        st.next_policy_step_ms = None;
+        st.last_policy_ghost = None;
+        st.last_v_obs = None;
         st.epoch = st.epoch.wrapping_add(1);
         Ok(summary_label)
     }
@@ -1279,9 +1467,9 @@ impl CombatSession {
         }
     }
 
-    /// 导出归因压测诊断一行摘要（含费用估计、卡槽重映射、部署确认/失误、阵亡摘除与事件数）。
+    /// 导出归因压测诊断一行摘要（含费用估计、卡槽重映射、部署确认/失误、阵亡摘除、策略步数与可选 V11 价值观测）。
     pub fn diagnostics_summary(&self) -> String {
-        let (em, ok, miss, died, sk, ret, dep_cnt) = {
+        let (em, ok, miss, died, sk, ret, dep_cnt, psteps, last_v_obs) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (
                 st.planner.deploy_emitted,
@@ -1291,14 +1479,16 @@ impl CombatSession {
                 st.planner.skill_emitted,
                 st.planner.retreat_emitted,
                 st.planner.deployed_slots.len(),
+                st.policy_step_count,
+                st.last_v_obs,
             )
         };
         let est = {
             let slot = self.backend_slot.lock().unwrap_or_else(|e| e.into_inner());
             slot.estimator.stats()
         };
-        format!(
-            "dp={:.1} dep={} em={} ok={} miss={} died={} sk={} ret={} remaps={} foes={} sr={} ev={}(prev={})",
+        let mut summary = format!(
+            "dp={:.1} dep={} em={} ok={} miss={} died={} sk={} ret={} remaps={} foes={} sr={} ev={}(prev={}) psteps={}",
             est.dp_est,
             dep_cnt,
             em,
@@ -1311,8 +1501,14 @@ impl CombatSession {
             est.active_enemies,
             est.skill_ready_tiles,
             est.visual_event_count,
-            est.prev_trial_events
-        )
+            est.prev_trial_events,
+            psteps
+        );
+        if let Some((m, s)) = last_v_obs {
+            use std::fmt::Write;
+            let _ = write!(&mut summary, " vobs={m:.2}±{s:.2}");
+        }
+        summary
     }
 
     /// 消费单帧原始 RGBA_8888 字节并返回原子决策包。
@@ -1484,6 +1680,7 @@ mod tests {
                 target_tile: Some((3, 5)),
                 latency_ms: 1.0,
                 note: None,
+                v_obs: None,
             },
             RawCombatOutput {
                 intent: CombatIntent::SkillOn { slot: 1 },
@@ -1491,6 +1688,7 @@ mod tests {
                 target_tile: None,
                 latency_ms: 1.0,
                 note: None,
+                v_obs: None,
             },
         ]);
         let sess = CombatSession::with_backend(Box::new(backend), cfg.clone()).unwrap();
@@ -1524,6 +1722,7 @@ mod tests {
                 target_tile: Some((2, 4)),
                 latency_ms: 1.0,
                 note: None,
+                v_obs: None,
             },
             RawCombatOutput {
                 intent: CombatIntent::Deploy {
@@ -1536,6 +1735,7 @@ mod tests {
                 target_tile: Some((5, 7)),
                 latency_ms: 1.0,
                 note: None,
+                v_obs: None,
             },
             RawCombatOutput {
                 intent: CombatIntent::SkillOn { slot: 2 },
@@ -1543,6 +1743,7 @@ mod tests {
                 target_tile: None,
                 latency_ms: 1.0,
                 note: None,
+                v_obs: None,
             },
         ]);
         let sess2 = CombatSession::with_backend(Box::new(backend2), active_cfg).unwrap();
@@ -1583,6 +1784,7 @@ mod tests {
                 target_tile: Some((4, 6)),
                 latency_ms: 2.0,
                 note: None,
+                v_obs: None,
             },
             RawCombatOutput {
                 intent: CombatIntent::SkillOn { slot: 1 },
@@ -1590,6 +1792,7 @@ mod tests {
                 target_tile: None, // 通过部署追踪表解析站位 (4, 6)
                 latency_ms: 2.0,
                 note: None,
+                v_obs: None,
             },
             RawCombatOutput {
                 intent: CombatIntent::Retreat { slot: 1 },
@@ -1597,6 +1800,7 @@ mod tests {
                 target_tile: None,
                 latency_ms: 2.0,
                 note: None,
+                v_obs: None,
             },
         ]);
         let session = CombatSession::with_backend(Box::new(backend), cfg).unwrap();
@@ -1727,6 +1931,7 @@ mod tests {
             target_tile: Some((2, 3)),
             latency_ms: 1.0,
             note: None,
+            v_obs: None,
         }]);
         let sess_nan = CombatSession::with_backend(Box::new(nan_backend), cfg.clone()).unwrap();
         let d_nan = sess_nan
@@ -1748,6 +1953,7 @@ mod tests {
             target_tile: Some((2, 3)),
             latency_ms: 1.0,
             note: None,
+            v_obs: None,
         }]);
         let sess_oob = CombatSession::with_backend(Box::new(oob_backend), cfg.clone()).unwrap();
         let d_oob = sess_oob
@@ -1793,6 +1999,7 @@ mod tests {
                 target_tile: Some((1, 1)),
                 latency_ms: 1.0,
                 note: None,
+                v_obs: None,
             },
             &bad_cfg,
             &layout,
@@ -1851,6 +2058,7 @@ mod tests {
                     target_tile: Some((2, 3)),
                     latency_ms: 1.0,
                     note: None,
+                    v_obs: None,
                 }),
                 Ok(RawCombatOutput {
                     intent: CombatIntent::SkillOn { slot: 0 },
@@ -1858,6 +2066,7 @@ mod tests {
                     target_tile: None,
                     latency_ms: 1.0,
                     note: None,
+                    v_obs: None,
                 }),
             ],
             resets.clone(),
@@ -1915,6 +2124,7 @@ mod tests {
                     target_tile: Some((3, 5)),
                     latency_ms: 5.0,
                     note: None,
+                    v_obs: None,
                 })
             }
             fn reset_memory(&mut self) {}
@@ -1968,6 +2178,7 @@ mod tests {
             target_tile: None,
             latency_ms: 0.0,
             note: Some("waiting_v7_obs".to_string()),
+            v_obs: None,
         }]);
         let sess = CombatSession::with_backend(Box::new(backend), cfg).unwrap();
         let frame = vec![0u8; 320 * 180 * 4];
@@ -2002,6 +2213,7 @@ mod tests {
                 target_tile: None,
                 latency_ms: 1.5,
                 note: None,
+                v_obs: None,
             }]);
             let sess = CombatSession::with_backend(Box::new(backend), dry_cfg.clone()).unwrap();
             let dec = sess
@@ -2027,6 +2239,7 @@ mod tests {
                 target_tile: None,
                 latency_ms: 1.5,
                 note: None,
+                v_obs: None,
             }]);
             let sess = CombatSession::with_backend(Box::new(backend), act_cfg.clone()).unwrap();
             let dec = sess
@@ -2072,6 +2285,7 @@ mod tests {
                     target_tile: Some((self.deploy_row, 5)),
                     latency_ms: 2.0,
                     note: None,
+                    v_obs: None,
                 })
             }
             fn reset_memory(&mut self) {}
@@ -2166,6 +2380,7 @@ mod tests {
             target_tile: None,
             latency_ms: 1.0,
             note: None,
+            v_obs: None,
         };
         let dep_out = RawCombatOutput {
             intent: CombatIntent::Deploy {
@@ -2178,6 +2393,7 @@ mod tests {
             target_tile: Some((3, 5)),
             latency_ms: 1.0,
             note: None,
+            v_obs: None,
         };
         let backend = FixedBackend::new(vec![
             wait_out.clone(),
@@ -2337,5 +2553,455 @@ mod tests {
             assert!(dec.steps.is_empty(), "DryRunPreview must emit 0 steps");
             assert!(dec.telemetry.model_ready);
         }
+    }
+
+    #[test]
+    fn v11_policy_gate_enforces_1hz_jitter_anti_burst_4fps_tracking_1frame_danger_and_resync_reset() {
+        use crate::combat::backend::{CombatModelVersion, V11_POLICY_STEP_MS};
+
+        struct MockV11Backend {
+            infer_calls: Arc<AtomicUsize>,
+            outputs: Vec<RawCombatOutput>,
+        }
+
+        impl CombatBackend for MockV11Backend {
+            fn name(&self) -> &str {
+                "mock-v11"
+            }
+            fn model_ready(&self) -> bool {
+                true
+            }
+            fn model_version(&self) -> CombatModelVersion {
+                CombatModelVersion::V11
+            }
+            fn policy_step_interval_ms(&self) -> u64 {
+                V11_POLICY_STEP_MS
+            }
+            fn infer(&mut self, obs: &CombatFrameObs<'_>) -> Result<RawCombatOutput, CombatError> {
+                let idx = self.infer_calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(b) = obs.v11_batch {
+                    b.validate_for_stage(obs.grid.rows, obs.grid.cols)?;
+                }
+                Ok(self.outputs[idx % self.outputs.len()].clone())
+            }
+            fn reset_memory(&mut self) {}
+        }
+
+        let stages_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../android/app/src/main/assets/combat/stages");
+        let json_1_7 = std::fs::read_to_string(stages_dir.join("1-7.json")).unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let dep_out = RawCombatOutput {
+            intent: CombatIntent::Deploy {
+                slot: 0,
+                row: 3,
+                col: 5,
+                dir: CombatDirection::Right,
+            },
+            confidence: 0.91,
+            target_tile: Some((3, 5)),
+            latency_ms: 14.0,
+            note: None,
+            v_obs: Some((0.83, 0.12)),
+        };
+        let wait_out = RawCombatOutput {
+            intent: CombatIntent::Wait,
+            confidence: 0.77,
+            target_tile: None,
+            latency_ms: 11.0,
+            note: None,
+            v_obs: Some((0.80, 0.11)),
+        };
+
+        let mut cfg = default_combat_config();
+        cfg.mode = CombatMode::ActiveControl;
+        cfg.cooldown_ms = 500;
+
+        let sess = CombatSession::with_backend(
+            Box::new(MockV11Backend {
+                infer_calls: calls.clone(),
+                outputs: vec![dep_out, wait_out.clone(), wait_out],
+            }),
+            cfg,
+        )
+        .unwrap();
+        sess.load_stage_preset(json_1_7).unwrap();
+
+        let w = 640u32;
+        let h = 360u32;
+        let stride = (w as usize) * 4;
+        let blank = vec![48u8; stride * (h as usize)];
+
+        // t=1000ms: 第 1 步策略触发（Deploy slot 0 @ (3,5)），next_policy_step_ms = 2000
+        let d0 = sess.on_frame_slice(&blank, w, h, 0, 1000, false).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(d0.steps.len(), 3);
+        let lat0 = d0.telemetry.latency_ms;
+        let ghost0 = d0.ghost.clone().expect("policy step must produce ghost");
+        assert!(sess.diagnostics_summary().contains("psteps=1 vobs=0.83±0.12"));
+
+        // 构造含青蓝友方血条的帧，用于验证 1 Hz 中间帧仍执行 4 FPS 2-of-3 部署闭环确认！
+        let proj = {
+            let slot = sess.backend_slot.lock().unwrap();
+            slot.estimator.tile_projection().unwrap()
+        };
+        let mut occupied = blank.clone();
+        let rect = proj.tile_box(3, 5).unwrap();
+        let x0 = (rect.x0 * w as f32).floor() as usize;
+        let y0 = (rect.y0 * h as f32).floor() as usize;
+        let x1 = ((rect.x1 * w as f32).ceil() as usize).min(w as usize);
+        let y1 = ((rect.y1 * h as f32).ceil() as usize).min(h as usize);
+        for y in y0..y1 {
+            let row = y * stride;
+            for x in x0..x1 {
+                let off = row + x * 4;
+                occupied[off..off + 4].copy_from_slice(&[30, 210, 240, 255]);
+            }
+        }
+
+        // t=1250ms, 1500ms: 部署尚在途，中间帧跳过推理并保留 ghost/latency/confidence
+        // t=1750ms: 命中第 2 帧视觉确认 -> 确认落地并立即清空过期 last_policy_ghost！
+        for ts in [1250u64, 1500, 1750] {
+            let di = sess.on_frame_slice(&occupied, w, h, 0, ts, false).unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "inter-step at {ts} must skip infer");
+            assert_eq!(di.intent, CombatIntent::Wait);
+            assert!(di.steps.is_empty());
+            if ts < 1750 {
+                assert_eq!(
+                    di.ghost.as_ref(),
+                    Some(&ghost0),
+                    "inter-step at {ts} must preserve ghost while pending"
+                );
+            } else {
+                assert_eq!(
+                    di.ghost, None,
+                    "inter-step at {ts} must clear stale ghost immediately once deploy confirms"
+                );
+            }
+            assert_eq!(
+                di.telemetry.latency_ms, lat0,
+                "inter-step must not clobber latency_ms"
+            );
+            assert_eq!(
+                di.telemetry.confidence, 0.91,
+                "inter-step must not clobber confidence"
+            );
+        }
+        // 在 1500ms(+500ms) 与 1750ms(+750ms) 两帧中间帧内，2-of-3 部署闭环必须已确认！
+        assert!(
+            sess.diagnostics_summary().contains("dep=1 em=1 ok=1"),
+            "4fps visual confirm must work on V11 inter-step frames: {}",
+            sess.diagnostics_summary()
+        );
+
+        // t=1850ms 外部高危信号：即使在 1 Hz 中间帧也必须 1 帧零延迟熔断！
+        let d_danger = sess.on_frame_slice(&occupied, w, h, 0, 1850, true).unwrap();
+        assert!(matches!(d_danger.intent, CombatIntent::FailSafe { .. }));
+        assert!(d_danger.cancel_pending);
+        assert!(d_danger.steps.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // t=1970ms（提前 30ms <= 40ms 抖动容差）：触发第 2 步策略，漂移补偿下 next 锁定在 3000ms
+        let _ = sess.on_frame_slice(&occupied, w, h, 0, 1970, false).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // t=2950ms（距 3000ms 差 50ms > 40ms）：仍跳过
+        let _ = sess.on_frame_slice(&occupied, w, h, 0, 2950, false).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 5 秒卡顿（跳到 t=8000ms）：仅触发 1 次策略，且下一帧 t=8250ms 必须跳过（防 burst 补发风暴）
+        let _ = sess.on_frame_slice(&occupied, w, h, 0, 8000, false).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let _ = sess.on_frame_slice(&occupied, w, h, 0, 8250, false).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "5s stall must NOT burst catch-up");
+
+        // resync() 必须清空 next_policy_step_ms / last_policy_ghost / last_v_obs，使下一帧立即触发策略步
+        sess.resync(true);
+        assert!(!sess.diagnostics_summary().contains("vobs="));
+        let _ = sess.on_frame_slice(&occupied, w, h, 0, 8300, false).unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "first frame after resync must run immediately"
+        );
+
+        // waiting_v11_obs 徽章与遥测文案校验
+        let waiting_backend = FixedBackend::new(vec![RawCombatOutput {
+            intent: CombatIntent::Wait,
+            confidence: 0.0,
+            target_tile: None,
+            latency_ms: 0.0,
+            note: Some("waiting_v11_obs".to_string()),
+            v_obs: None,
+        }]);
+        let waiting_sess =
+            CombatSession::with_backend(Box::new(waiting_backend), default_combat_config()).unwrap();
+        let d_wait = waiting_sess
+            .on_frame_slice(&blank, w, h, 0, 1000, false)
+            .unwrap();
+        assert_eq!(d_wait.ghost.as_ref().unwrap().badge_text, "V11就绪·待视觉编码");
+        assert_eq!(d_wait.telemetry.last_intent_label, "V11就绪·待视觉编码");
+    }
+
+    #[test]
+    fn v11_recovers_from_backward_timestamp_and_avoids_spurious_failsafe_on_coincident_death() {
+        use crate::combat::backend::{CombatModelVersion, V11_POLICY_STEP_MS};
+
+        struct ScriptedV11Backend {
+            calls: Arc<AtomicUsize>,
+            outputs: Vec<Result<RawCombatOutput, CombatError>>,
+        }
+
+        impl CombatBackend for ScriptedV11Backend {
+            fn name(&self) -> &str {
+                "scripted-v11"
+            }
+            fn model_ready(&self) -> bool {
+                true
+            }
+            fn model_version(&self) -> CombatModelVersion {
+                CombatModelVersion::V11
+            }
+            fn policy_step_interval_ms(&self) -> u64 {
+                V11_POLICY_STEP_MS
+            }
+            fn infer(&mut self, _obs: &CombatFrameObs<'_>) -> Result<RawCombatOutput, CombatError> {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                self.outputs[idx.min(self.outputs.len() - 1)].clone()
+            }
+            fn reset_memory(&mut self) {}
+        }
+
+        let stages_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../android/app/src/main/assets/combat/stages");
+        let json_1_7 = std::fs::read_to_string(stages_dir.join("1-7.json")).unwrap();
+
+        let w = 640u32;
+        let h = 360u32;
+        let stride = (w as usize) * 4;
+        let blank = vec![48u8; stride * (h as usize)];
+
+        // 1) 验证 waiting_v11_obs 与 InferenceFailed 不推进 next_policy_step_ms / policy_step_count，
+        //    以及时间戳回退（5000ms -> 200ms）后立即恢复 1 Hz 调度而非永久死锁！
+        let calls1 = Arc::new(AtomicUsize::new(0));
+        let wait_obs = RawCombatOutput {
+            intent: CombatIntent::Wait,
+            confidence: 0.0,
+            target_tile: None,
+            latency_ms: 0.0,
+            note: Some("waiting_v11_obs".to_string()),
+            v_obs: None,
+        };
+        let normal_wait = RawCombatOutput {
+            intent: CombatIntent::Wait,
+            confidence: 0.85,
+            target_tile: None,
+            latency_ms: 5.0,
+            note: None,
+            v_obs: None,
+        };
+        let sess1 = CombatSession::with_backend(
+            Box::new(ScriptedV11Backend {
+                calls: calls1.clone(),
+                outputs: vec![
+                    Ok(wait_obs),
+                    Err(CombatError::InferenceFailed("transient NaN".into())),
+                    Ok(normal_wait.clone()),
+                    Ok(normal_wait),
+                ],
+            }),
+            default_combat_config(),
+        )
+        .unwrap();
+        // t=5000ms: waiting_v11_obs -> psteps 保持 0 且不锁死下一帧
+        let _ = sess1.on_frame_slice(&blank, w, h, 0, 5000, false).unwrap();
+        assert_eq!(calls1.load(Ordering::SeqCst), 1);
+        assert!(sess1.diagnostics_summary().contains("psteps=0"));
+        // t=5250ms: 立即再次尝试推理，遇 InferenceFailed -> FailSafe 且 psteps 仍为 0
+        let d_err = sess1.on_frame_slice(&blank, w, h, 0, 5250, false).unwrap();
+        assert!(matches!(d_err.intent, CombatIntent::FailSafe { .. }));
+        assert_eq!(calls1.load(Ordering::SeqCst), 2);
+        assert!(sess1.diagnostics_summary().contains("psteps=0"));
+        // t=5500ms: 正常推理成功 -> psteps=1，next_policy_step_ms=6500
+        let _ = sess1.on_frame_slice(&blank, w, h, 0, 5500, false).unwrap();
+        assert_eq!(calls1.load(Ordering::SeqCst), 3);
+        assert!(sess1.diagnostics_summary().contains("psteps=1"));
+        // 时钟倒退回 t=200ms：必须立即重锚并触发推理，绝不卡死到 t=6500ms！
+        let _ = sess1.on_frame_slice(&blank, w, h, 0, 200, false).unwrap();
+        assert_eq!(
+            calls1.load(Ordering::SeqCst),
+            4,
+            "backward timestamp must re-anchor policy gate instead of deadlocking"
+        );
+        assert!(sess1.diagnostics_summary().contains("psteps=2"));
+
+        // 2) 验证阵亡摘除与 1 Hz 帧选中该槽位 SkillOn 同帧并发时，安全降级为 Wait + ghost=None（绝不误报 FailSafe）
+        let calls2 = Arc::new(AtomicUsize::new(0));
+        let mut cfg2 = default_combat_config();
+        cfg2.mode = CombatMode::ActiveControl;
+        cfg2.cooldown_ms = 500;
+        let dep_out = RawCombatOutput {
+            intent: CombatIntent::Deploy {
+                slot: 0,
+                row: 3,
+                col: 5,
+                dir: CombatDirection::Right,
+            },
+            confidence: 0.95,
+            target_tile: Some((3, 5)),
+            latency_ms: 5.0,
+            note: None,
+            v_obs: None,
+        };
+        let skill_out = RawCombatOutput {
+            intent: CombatIntent::SkillOn { slot: 0 },
+            confidence: 0.95,
+            target_tile: None,
+            latency_ms: 5.0,
+            note: None,
+            v_obs: None,
+        };
+        let wait_ok = RawCombatOutput {
+            intent: CombatIntent::Wait,
+            confidence: 0.9,
+            target_tile: None,
+            latency_ms: 5.0,
+            note: None,
+            v_obs: None,
+        };
+        let sess2 = CombatSession::with_backend(
+            Box::new(ScriptedV11Backend {
+                calls: calls2.clone(),
+                outputs: vec![
+                    Ok(wait_ok.clone()), // t=1000 预热
+                    Ok(dep_out),         // t=2000 部署 slot 0
+                    Ok(wait_ok.clone()), // t=3000
+                    Ok(wait_ok.clone()), // t=4000
+                    Ok(wait_ok.clone()), // t=5000
+                    Ok(wait_ok.clone()), // t=6000
+                    Ok(skill_out),       // t=7000 恰好在阵亡第 6 帧空地摘除同帧选中 SkillOn(0)
+                ],
+            }),
+            cfg2,
+        )
+        .unwrap();
+        sess2.load_stage_preset(json_1_7).unwrap();
+
+        // t=1000, 1250 预热 2 帧空地基线
+        let _ = sess2.on_frame_slice(&blank, w, h, 0, 1000, false).unwrap();
+        let _ = sess2.on_frame_slice(&blank, w, h, 0, 1250, false).unwrap();
+
+        let proj = {
+            let slot = sess2.backend_slot.lock().unwrap();
+            slot.estimator.tile_projection().unwrap()
+        };
+        let mut occupied = blank.clone();
+        let rect = proj.tile_box(3, 5).unwrap();
+        let x0 = (rect.x0 * w as f32).floor() as usize;
+        let y0 = (rect.y0 * h as f32).floor() as usize;
+        let x1 = ((rect.x1 * w as f32).ceil() as usize).min(w as usize);
+        let y1 = ((rect.y1 * h as f32).ceil() as usize).min(h as usize);
+        for y in y0..y1 {
+            let row = y * stride;
+            for x in x0..x1 {
+                let off = row + x * 4;
+                occupied[off..off + 4].copy_from_slice(&[30, 210, 240, 255]);
+            }
+        }
+
+        // t=2000 部署 slot 0，并在 t=2500 / 2750 确认落地（deploy_ms = 2750）
+        let d_dep = sess2.on_frame_slice(&blank, w, h, 0, 2000, false).unwrap();
+        assert_eq!(d_dep.steps.len(), 3);
+        let _ = sess2.on_frame_slice(&occupied, w, h, 0, 2500, false).unwrap();
+        let _ = sess2.on_frame_slice(&occupied, w, h, 0, 2750, false).unwrap();
+        assert!(sess2.diagnostics_summary().contains("dep=1"));
+
+        // 推进到超过 2500ms 宽限期：t=3000, 4000, 5000 仍在场；
+        // 从 t=5750 开始连续 5 帧空地（5750, 6000, 6250, 6500, 6750）-> absent_frames == 5
+        let _ = sess2.on_frame_slice(&occupied, w, h, 0, 3000, false).unwrap();
+        let _ = sess2.on_frame_slice(&occupied, w, h, 0, 4000, false).unwrap();
+        let _ = sess2.on_frame_slice(&occupied, w, h, 0, 5000, false).unwrap();
+        for ts in [5750u64, 6000, 6250, 6500, 6750] {
+            let _ = sess2.on_frame_slice(&blank, w, h, 0, ts, false).unwrap();
+        }
+        assert!(sess2.diagnostics_summary().contains("dep=1"));
+
+        // t=7000: 第 6 帧空地摘除 slot 0，同帧 1 Hz 策略恰好返回 SkillOn(0) -> 必须降级为 Wait + ghost=None 而非 FailSafe！
+        let d_coinc = sess2.on_frame_slice(&blank, w, h, 0, 7000, false).unwrap();
+        assert_eq!(
+            d_coinc.intent,
+            CombatIntent::Wait,
+            "coincident death eviction + SkillOn must safely downgrade to Wait, got {:?}",
+            d_coinc.intent
+        );
+        assert!(d_coinc.steps.is_empty());
+        assert!(!d_coinc.cancel_pending);
+        assert_eq!(d_coinc.ghost, None);
+        assert!(sess2.diagnostics_summary().contains("dep=0") && sess2.diagnostics_summary().contains("died=1"));
+    }
+
+    /// 端到端真实 ORT V11-85M 冒烟测试（通过环境变量传入本机 ORT/V11 模型/帧路径，仓库内零硬编码路径）。
+    ///
+    /// 运行方式：
+    /// `MOWER_TEST_ORT_LIB=... MOWER_TEST_V11_MODEL=... MOWER_TEST_STAGE=1-7 \
+    ///  MOWER_TEST_FRAME_RGBA=... MOWER_TEST_FRAME_W=2400 MOWER_TEST_FRAME_H=1080 \
+    ///  nix develop -c cargo test --manifest-path core/Cargo.toml ort_v11_live_smoke -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn ort_v11_live_smoke() {
+        let ort_lib = std::env::var("MOWER_TEST_ORT_LIB").expect("set MOWER_TEST_ORT_LIB");
+        let model = std::env::var("MOWER_TEST_V11_MODEL").expect("set MOWER_TEST_V11_MODEL");
+        let stage = std::env::var("MOWER_TEST_STAGE").unwrap_or_else(|_| "1-7".to_string());
+        let w: u32 = std::env::var("MOWER_TEST_FRAME_W")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2400);
+        let h: u32 = std::env::var("MOWER_TEST_FRAME_H")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1080);
+        let rgba = if let Ok(path) = std::env::var("MOWER_TEST_FRAME_RGBA") {
+            std::fs::read(&path).expect("read raw rgba frame")
+        } else {
+            vec![120u8; (w as usize) * (h as usize) * 4]
+        };
+
+        let stages_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../android/app/src/main/assets/combat/stages");
+        let preset_json =
+            std::fs::read_to_string(stages_dir.join(format!("{stage}.json"))).unwrap();
+
+        let mut cfg = default_combat_config();
+        cfg.mode = CombatMode::DryRunPreview;
+        cfg.min_confidence = 0.0;
+
+        let sess = CombatSession::new_ort(ort_lib, model, cfg).unwrap();
+        let summary = sess.load_stage_preset(preset_json).unwrap();
+        println!("Loaded V11 stage preset: {summary}");
+
+        // 连续喂入 8 帧 @ 4 fps (250ms 间隔) -> 1 Hz GRU 门控应精确触发 2 次策略推理步
+        for step in 0..8u64 {
+            let ts = 1000 + step * 250;
+            let dec = sess.on_frame_slice(&rgba, w, h, 0, ts, false).unwrap();
+            println!(
+                "frame={step} ts={ts} intent={:?} conf={:.3} latency={:.1}ms diag={}",
+                dec.intent,
+                dec.telemetry.confidence,
+                dec.telemetry.latency_ms,
+                sess.diagnostics_summary()
+            );
+            assert!(
+                !matches!(dec.intent, CombatIntent::FailSafe { .. }),
+                "real ORT V11 smoke must not FailSafe: {:?}",
+                dec.intent
+            );
+            assert!(dec.steps.is_empty(), "DryRunPreview must emit 0 steps");
+            assert!(dec.telemetry.model_ready);
+        }
+        assert!(
+            sess.diagnostics_summary().contains("psteps=2"),
+            "8 frames at 4 fps must execute exactly 2 1-Hz V11 policy steps: {}",
+            sess.diagnostics_summary()
+        );
     }
 }
