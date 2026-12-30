@@ -1,0 +1,154 @@
+{
+  "extraction": {
+    "total_ops": 216,
+    "train_ops": 200,
+    "unseen_ops": 16,
+    "total_unlocked_pairs": 497,
+    "errors": 0,
+    "elapsed_ms": 760.7,
+    "op_static_dim": 26,
+    "skill_feat_dim": 24,
+    "max_skills": 3,
+    "rarity_hist": {
+      "3": 17,
+      "4": 38,
+      "5": 67,
+      "6": 94
+    },
+    "defined_skills_per_op": {
+      "1": 17,
+      "2": 104,
+      "3": 95
+    },
+    "unlocked_skills_per_op": {
+      "1": 17,
+      "2": 117,
+      "3": 82
+    },
+    "skill_flag_totals": {
+      "rangeChanged": 78,
+      "rangeExpand": 67,
+      "rangeShrink": 11,
+      "rangeAll": 2,
+      "isArtsOrTrue": 167,
+      "skillMakesArts": 93,
+      "dropsBlock": 10,
+      "addsDefOrBlock": 66,
+      "hasHeal": 90,
+      "isDpGen": 44,
+      "isAoe": 200,
+      "isManual": 343,
+      "canHitAir": 228
+    },
+    "ops_switching_capability_across_skills": {
+      "range": 66,
+      "arts": 30,
+      "dropsBlock": 2,
+      "addsDefOrBlock": 44,
+      "heal": 19,
+      "dpGen": 1,
+      "aoe": 52,
+      "manualVsAuto": 118,
+      "antiAir": 0,
+      "anyOpStaticDiff": 199
+    }
+  },
+  "params": {
+    "combat_params": 68682639,
+    "draft_v9a1_params": 8897280,
+    "draft_v9a2_params": 10925376,
+    "draft_overhead_params": 2028096,
+    "draft_overhead_pct_of_draft": 22.79,
+    "draft_overhead_pct_of_total": 2.61,
+    "total_v9a2_params": 79608015,
+    "new_skill_param_tensors": 30
+  },
+  "forward_backward": {
+    "grad_tensors_total": 144,
+    "grad_tensors_nonzero": 144,
+    "teacher_forcing_diff": 0.0,
+    "mobile_export_diff": 5.5e-07,
+    "m512_cpu_ms": 82.85
+  },
+  "masking_stress": {
+    "n_rollouts": 500,
+    "mask_violations": 0,
+    "dup_violations": 0,
+    "max_invalid_skill_prob": 0.0,
+    "skill_picks_hist": [
+      1930,
+      1585,
+      485
+    ],
+    "low_rarity_64x8_passed": true,
+    "pad_and_masked_skill_corruption_diff": 0.0
+  },
+  "commander_integration": {
+    "squad_shape": [
+      1,
+      8,
+      37
+    ],
+    "squad_feat_diff_s2_vs_s3": 1.0,
+    "value_diff_s2_vs_s3": 0.0,
+    "mem_diff_s2_vs_s3": 0.126185
+  },
+  "live_sim_multiskill": {
+    "stage": "main_01-07",
+    "obs_static_vs_json_max_diff": 4.8e-07,
+    "myrtle_s1": {
+      "skillId": "skcom_assist_cost[2]",
+      "spCost": 25,
+      "blockCnt": 0,
+      "castStep": 14,
+      "active_steps": 8
+    },
+    "myrtle_s2": {
+      "skillId": "skchr_myrtle_2",
+      "spCost": 27,
+      "blockCnt": 0,
+      "castStep": 19,
+      "active_steps": 16
+    },
+    "silverash_pre": {
+      "atk": 662.2,
+      "def": 354,
+      "rangeLen": 8
+    },
+    "silverash_s2": {
+      "skillId": "skchr_svrash_2",
+      "spCost": 5,
+      "skillActive": false,
+      "skillAt": 420,
+      "atk": 662.2,
+      "def": 354,
+      "rangeLen": 8,
+      "castStep": 4
+    },
+    "silverash_s3": {
+      "skillId": "skchr_svrash_3",
+      "spCost": 90,
+      "skillActive": true,
+      "skillAt": 1170,
+      "atk": 1505,
+      "def": 106.2,
+      "rangeLen": 16,
+      "castStep": 29
+    },
+    "exusiai_s2_manual": {
+      "skillId": "skchr_angel_2",
+      "skillActive": false,
+      "sp": 39,
+      "spCost": 39,
+      "interval": 0.8929
+    },
+    "exusiai_s3_auto": {
+      "skillId": "skchr_angel_3",
+      "skillActive": true,
+      "sp": 0,
+      "spCost": 38,
+      "interval": 0.8214
+    },
+    "kroos_3star_invalid_skill_fallback": true
+  }
+}

@@ -1,0 +1,103 @@
+
+==================== V9a-1 COMBAT (l4, 300 upd) ====================
+V9 ROUTE-DAG: precomputed pair_bias_table (174, 140, 140, 4) (torch.float16, 27.28MB) in 1.16s
+V9a-1 INIT: v9a1_sweetspot | Profile=l4 (mb=40x3=120, Envs=10x12=120, total_chunks=960) | Total=77.58M (Combat=68.68M, Draft=8.90M) | Stages=157 train / 16 unseen | Ops=200 train / 16 unseen | Try2=1 MultiTrialK=3 GDrive='/content/drive/MyDrive/mower_rl/v9a1' | Device=cuda AMP=torch.bfloat16
+W1229 15:58:50.371000 2341 torch/_inductor/utils.py:1806] [1/0_1] Not enough SMs to use max_autotune_gemm mode
+V9 COMPILE: torch.compile(dynamic=True) verified on Route-DAG + Frame-Gated MoE + eval_chunk!
+
+=== STAGE 1A: SEQUENTIAL-TBPTT BC V9 (12 rounds x 64 eps | pool=496 clean 3* replays) ===
+W1229 16:02:14.907000 2341 torch/_dynamo/convert_frame.py:2008] [3/8] torch._dynamo hit config.recompile_limit (8)
+W1229 16:02:14.907000 2341 torch/_dynamo/convert_frame.py:2008] [3/8]    function: 'forward' (/content/v9/model_v9.py:387)
+W1229 16:02:14.907000 2341 torch/_dynamo/convert_frame.py:2008] [3/8]    last reason: 3/7: tensor 'core' dtype mismatch. expected BFloat16, actual Float
+W1229 16:02:14.907000 2341 torch/_dynamo/convert_frame.py:2008] [3/8] To log all recompilation reasons, use TORCH_LOGS="recompiles".
+W1229 16:02:14.907000 2341 torch/_dynamo/convert_frame.py:2008] [3/8] To diagnose recompilation issues, see https://docs.pytorch.org/docs/main/user_guide/torch_compiler/compile/programming_model.recompilation.html
+  [BC-V9 rnd  1/12] eps=64 (gen=18.3s opt=158.2s) | bc_loss=2.650 vloss=3.015 fw=0.414 | acc= 54.4% dep_rec=100.0%
+  [BC-V9 rnd  2/12] eps=64 (gen=15.1s opt=12.9s) | bc_loss=2.241 vloss=2.056 fw=0.427 | acc= 61.0% dep_rec=100.0%
+  [BC-V9 rnd  3/12] eps=64 (gen=10.9s opt=11.7s) | bc_loss=2.556 vloss=1.907 fw=0.398 | acc= 52.6% dep_rec=100.0%
+  [BC-V9 rnd  4/12] eps=64 (gen=11.5s opt=12.8s) | bc_loss=1.970 vloss=2.038 fw=0.456 | acc= 81.5% dep_rec=100.0%
+  [BC-V9 rnd  5/12] eps=64 (gen=11.8s opt=12.6s) | bc_loss=2.473 vloss=1.951 fw=0.400 | acc= 61.9% dep_rec=100.0%
+  [BC-V9 rnd  6/12] eps=64 (gen=12.6s opt=12.2s) | bc_loss=1.943 vloss=1.957 fw=0.370 | acc= 81.3% dep_rec=100.0%
+  [BC-V9 rnd  7/12] eps=64 (gen=15.1s opt=12.6s) | bc_loss=2.326 vloss=1.978 fw=0.413 | acc= 65.8% dep_rec=100.0%
+  [BC-V9 rnd  8/12] eps=64 (gen=12.0s opt=11.8s) | bc_loss=1.985 vloss=2.026 fw=0.425 | acc= 53.7% dep_rec=100.0%
+  [BC-V9 rnd  9/12] eps=64 (gen=11.5s opt=13.4s) | bc_loss=2.155 vloss=2.150 fw=0.382 | acc= 64.8% dep_rec=100.0%
+  [BC-V9 rnd 10/12] eps=64 (gen=11.7s opt=13.6s) | bc_loss=1.867 vloss=2.027 fw=0.387 | acc= 90.8% dep_rec=100.0%
+  [BC-V9 rnd 11/12|CAL] eps=64 (gen=11.5s opt=13.2s) | bc_loss=1.944 vloss=1.955 fw=0.407 | acc= 82.9% dep_rec=100.0%
+  [BC-V9 rnd 12/12|CAL] eps=64 (gen=10.7s opt=14.0s) | bc_loss=1.968 vloss=1.976 fw=0.416 | acc= 87.4% dep_rec=100.0%
+  [GDRIVE SKIP] /content/drive not mounted yet; skipping sync.
+=== STAGE 1A COMPLETE | GPU SIL pre-seeded: {'total': 676, 't1_chunks': 676, 't2_chunks': 0, 'stages': 50} ===
+  >>> [EVAL v9a1_sweetspot upd 0 (PURE BC)] SEEN16: win=38% 3*=25% ret=+0.35 | U-V4(8): win=12% 3*=12% ret=-4.35 | U-NEW(8): win=0% kill=23.5% ret=-7.57 | 2x0-V4: kill=15.4% | LOW3-4*: win=0% kill=25.8%
+  [GDRIVE SKIP] /content/drive not mounted yet; skipping sync.
+[v9a1_sweetspot|WARM] upd   1/300 diff=0.85 vc=0.00 | sps= 138 (sim=25.6s opt=85.6s) | win= 20.3% 3*= 14.1% kill= 34.6% ret= -4.09 | act(D/S/R)=6.4/5.0/0.3% | vloss=2.540 ev=+0.00 kl=0.0000 fw=0.669 sil=734
+[v9a1_sweetspot|WARM] upd   2/300 diff=0.85 vc=0.00 | sps= 270 (sim=42.6s opt=14.2s) | win= 45.3% 3*= 32.8% kill= 77.5% ret= +2.14 t2w=17% | act(D/S/R)=4.9/6.2/0.4% | vloss=3.615 ev=-0.00 kl=0.0000 fw=0.796 sil=915
+[v9a1_sweetspot|WARM] upd   3/300 diff=0.85 vc=0.00 | sps= 423 (sim=22.2s opt=14.2s) | win= 46.9% 3*= 28.1% kill= 61.6% ret= +1.92 t2w=31% | act(D/S/R)=5.1/5.9/0.4% | vloss=4.002 ev=+0.01 kl=0.0000 fw=0.806 sil=1046
+[v9a1_sweetspot|WARM] upd   4/300 diff=0.85 vc=0.00 | sps= 406 (sim=23.7s opt=14.2s) | win= 56.2% 3*= 40.6% kill= 83.3% ret= +4.22 t2w=44% | act(D/S/R)=5.1/5.8/0.3% | vloss=3.394 ev=+0.01 kl=0.0000 fw=0.803 sil=1219
+[v9a1_sweetspot|WARM] upd   5/300 diff=0.85 vc=0.00 | sps= 408 (sim=23.5s opt=14.2s) | win= 57.8% 3*= 31.2% kill= 85.3% ret= +4.06 t2w=56% | act(D/S/R)=4.7/5.9/0.4% | vloss=3.172 ev=+0.01 kl=0.0000 fw=0.835 sil=1373
+[v9a1_sweetspot|WARM] upd  10/300 diff=0.85 vc=0.00 | sps= 417 (sim=22.6s opt=14.2s) | win= 56.2% 3*= 34.4% kill= 86.0% ret= +3.42 t2w=47% | act(D/S/R)=5.0/5.6/0.4% | vloss=3.402 ev=+0.00 kl=0.0000 fw=0.853 sil=2068
+  >>> STAGE 1B CRITIC WARMUP DONE at upd 15 (ev=+0.00)! Entering Stage 1C PPO.
+W1229 16:26:41.097000 2341 torch/_dynamo/convert_frame.py:2008] [9/8] torch._dynamo hit config.recompile_limit (8)
+W1229 16:26:41.097000 2341 torch/_dynamo/convert_frame.py:2008] [9/8]    function: 'torch_dynamo_resume_in__eval_chunk_core_at_1072' (/content/v9/model_v9.py:1072)
+W1229 16:26:41.097000 2341 torch/_dynamo/convert_frame.py:2008] [9/8]    last reason: 9/7: GLOBAL_STATE changed: grad_mode 
+W1229 16:26:41.097000 2341 torch/_dynamo/convert_frame.py:2008] [9/8] To log all recompilation reasons, use TORCH_LOGS="recompiles".
+W1229 16:26:41.097000 2341 torch/_dynamo/convert_frame.py:2008] [9/8] To diagnose recompilation issues, see https://docs.pytorch.org/docs/main/user_guide/torch_compiler/compile/programming_model.recompilation.html
+[v9a1_sweetspot|PPO ] upd  20/300 diff=0.85 vc=0.00 | sps= 220 (sim=22.4s opt=47.5s) | win= 67.2% 3*= 46.9% kill= 87.8% ret= +6.37 t2w=66% | act(D/S/R)=5.0/6.4/0.3% | vloss=3.405 ev=+0.02 kl=0.0007 fw=0.530 sil=2400
+  [GDRIVE SYNC] atomically synced ['latest_ckpt.pt', 'metrics.json', 'run_v9.log'] -> /content/drive/MyDrive/mower_rl/v9a1
+[v9a1_sweetspot|PPO ] upd  30/300 diff=0.86 vc=0.00 | sps= 214 (sim=22.9s opt=48.8s) | win= 53.1% 3*= 32.8% kill= 75.7% ret= +3.78 t2w=53% | act(D/S/R)=5.3/6.4/0.6% | vloss=3.171 ev=+0.63 kl=0.0012 fw=0.479 sil=2400
+[v9a1_sweetspot|PPO ] upd  40/300 diff=0.87 vc=0.00 | sps= 208 (sim=22.8s opt=51.0s) | win= 54.7% 3*= 25.0% kill= 70.8% ret= +3.42 t2w=56% | act(D/S/R)=5.4/6.5/0.9% | vloss=2.915 ev=+0.78 kl=0.0030 fw=0.443 sil=2400
+  [GDRIVE SYNC] atomically synced ['latest_ckpt.pt', 'best_policy.pt', 'metrics.json', 'run_v9.log'] -> /content/drive/MyDrive/mower_rl/v9a1
+  >>> [EVAL v9a1_sweetspot upd 40 in 161.8s] SEEN16: win=56% 3*=38% ret=+4.27 | U-V4(8): win=12% 3*=12% kill=42.1% ret=-3.79 | U-NEW(8): win=38% kill=58.0% ret=+0.98 | 2x0(16): win=0% kill=28.6% | LOW3-4*: win=0% kill=26.0% | TRY2-ABL(16): t1=-1.40 t2_ev=-2.36(19%) t2_zero=-1.63 | VC-UV4: win=12% ret=-3.92
+[v9a1_sweetspot|PPO ] upd  50/300 diff=0.89 vc=0.00 | sps= 199 (sim=24.3s opt=52.9s) | win= 57.8% 3*= 29.7% kill= 75.8% ret= +3.20 t2w=47% | act(D/S/R)=5.0/6.7/1.0% | vloss=2.896 ev=+0.76 kl=0.0029 fw=0.405 sil=2400
+[v9a1_sweetspot|PPO ] upd  60/300 diff=0.90 vc=0.00 | sps= 200 (sim=23.6s opt=53.4s) | win= 57.8% 3*= 17.2% kill= 77.8% ret= +3.02 t2w=56% | act(D/S/R)=5.3/6.5/1.8% | vloss=2.865 ev=+0.72 kl=0.0094 fw=0.393 sil=2400
+  [GDRIVE SYNC] atomically synced ['latest_ckpt.pt', 'best_policy.pt', 'metrics.json', 'run_v9.log'] -> /content/drive/MyDrive/mower_rl/v9a1
+[v9a1_sweetspot|PPO ] upd  70/300 diff=0.91 vc=0.00 | sps= 202 (sim=23.0s opt=53.0s) | win= 45.3% 3*= 20.3% kill= 74.7% ret= +1.66 t2w=44% | act(D/S/R)=5.3/6.1/1.7% | vloss=2.994 ev=+0.72 kl=0.0037 fw=0.370 sil=2400
+[v9a1_sweetspot|PPO ] upd  80/300 diff=0.93 vc=0.00 | sps= 201 (sim=22.9s opt=53.5s) | win= 45.3% 3*= 14.1% kill= 78.7% ret= +0.79 t2w=56% | act(D/S/R)=5.4/5.1/2.7% | vloss=2.866 ev=+0.82 kl=0.0084 fw=0.376 sil=2400
+  [GDRIVE SYNC] atomically synced ['latest_ckpt.pt', 'best_policy.pt', 'metrics.json', 'run_v9.log'] -> /content/drive/MyDrive/mower_rl/v9a1
+  >>> [EVAL v9a1_sweetspot upd 80 in 158.1s] SEEN16: win=44% 3*=31% ret=+1.85 | U-V4(8): win=12% 3*=12% kill=40.2% ret=-3.86 | U-NEW(8): win=12% kill=46.3% ret=-3.06 | 2x0(16): win=6% kill=38.1% | LOW3-4*: win=0% kill=24.0% | TRY2-ABL(16): t1=-3.46 t2_ev=-4.92(6%) t2_zero=-3.66 | VC-UV4: win=12% ret=-3.93
+[v9a1_sweetspot|PPO ] upd  90/300 diff=0.94 vc=0.04 | sps= 199 (sim=23.6s opt=53.5s) | win= 53.1% 3*= 17.2% kill= 70.2% ret= +1.95 t2w=59% | act(D/S/R)=5.1/6.7/1.2% | vloss=2.656 ev=+0.80 kl=0.0029 fw=0.390 sil=2400
+[v9a1_sweetspot|PPO ] upd 100/300 diff=0.95 vc=0.08 | sps= 200 (sim=22.9s opt=53.9s) | win= 59.4% 3*= 29.7% kill= 73.3% ret= +3.89 t2w=66% | act(D/S/R)=5.0/6.6/1.9% | vloss=2.673 ev=+0.85 kl=0.0044 fw=0.381 sil=2400
+  [GDRIVE SYNC] atomically synced ['latest_ckpt.pt', 'best_policy.pt', 'metrics.json', 'run_v9.log'] -> /content/drive/MyDrive/mower_rl/v9a1
+[v9a1_sweetspot|PPO ] upd 110/300 diff=0.97 vc=0.12 | sps= 196 (sim=24.5s opt=54.0s) | win= 64.1% 3*= 21.9% kill= 87.4% ret= +3.72 t2w=62% | act(D/S/R)=4.9/5.7/2.0% | vloss=2.610 ev=+0.83 kl=0.0049 fw=0.384 sil=2400
+[v9a1_sweetspot|PPO ] upd 120/300 diff=0.98 vc=0.16 | sps= 199 (sim=23.0s opt=54.1s) | win= 46.9% 3*= 12.5% kill= 75.0% ret= +0.24 t2w=47% | act(D/S/R)=5.1/5.9/2.1% | vloss=2.754 ev=+0.84 kl=0.0084 fw=0.422 sil=2400
+  [GDRIVE SYNC] atomically synced ['latest_ckpt.pt', 'best_policy.pt', 'metrics.json', 'run_v9.log'] -> /content/drive/MyDrive/mower_rl/v9a1
+  >>> [EVAL v9a1_sweetspot upd 120 in 150.2s] SEEN16: win=44% 3*=25% ret=+1.74 | U-V4(8): win=12% 3*=0% kill=41.7% ret=-5.11 | U-NEW(8): win=25% kill=47.7% ret=-1.46 | 2x0(16): win=0% kill=21.7% | LOW3-4*: win=0% kill=21.8% | TRY2-ABL(16): t1=-3.28 t2_ev=-2.54(19%) t2_zero=-3.24 | VC-UV4: win=12% ret=-4.02
+[v9a1_sweetspot|PPO ] upd 130/300 diff=0.99 vc=0.20 | sps= 195 (sim=24.6s opt=54.1s) | win= 51.6% 3*= 26.6% kill= 76.0% ret= +2.23 t2w=62% | act(D/S/R)=4.9/6.7/1.2% | vloss=2.597 ev=+0.86 kl=0.0050 fw=0.398 sil=2400
+[v9a1_sweetspot|PPO ] upd 140/300 diff=1.00 vc=0.24 | sps= 195 (sim=24.8s opt=54.0s) | win= 40.6% 3*= 28.1% kill= 66.9% ret= +1.36 t2w=41% | act(D/S/R)=5.2/6.4/0.6% | vloss=2.788 ev=+0.82 kl=0.0024 fw=0.380 sil=2400
+  [GDRIVE SYNC] atomically synced ['latest_ckpt.pt', 'best_policy.pt', 'metrics.json', 'run_v9.log'] -> /content/drive/MyDrive/mower_rl/v9a1
+[v9a1_sweetspot|PPO ] upd 150/300 diff=1.00 vc=0.28 | sps= 196 (sim=24.6s opt=53.9s) | win= 50.0% 3*= 26.6% kill= 73.1% ret= +2.79 t2w=53% | act(D/S/R)=4.8/6.6/1.0% | vloss=2.565 ev=+0.88 kl=0.0033 fw=0.388 sil=2400
+[v9a1_sweetspot|PPO ] upd 160/300 diff=1.00 vc=0.32 | sps= 194 (sim=25.2s opt=54.1s) | win= 48.4% 3*= 20.3% kill= 70.3% ret= +2.04 t2w=56% | act(D/S/R)=5.1/6.4/1.3% | vloss=2.553 ev=+0.89 kl=0.0046 fw=0.381 sil=2400
+  [GDRIVE SYNC] atomically synced ['latest_ckpt.pt', 'best_policy.pt', 'metrics.json', 'run_v9.log'] -> /content/drive/MyDrive/mower_rl/v9a1
+  >>> [EVAL v9a1_sweetspot upd 160 in 162.9s] SEEN16: win=50% 3*=25% ret=+2.89 | U-V4(8): win=12% 3*=12% kill=42.2% ret=-3.69 | U-NEW(8): win=12% kill=50.0% ret=-4.19 | 2x0(16): win=6% kill=28.5% | LOW3-4*: win=0% kill=24.5% | TRY2-ABL(16): t1=-3.94 t2_ev=-2.92(19%) t2_zero=-3.86 | VC-UV4: win=12% ret=-3.96
+[v9a1_sweetspot|PPO ] upd 170/300 diff=1.00 vc=0.36 | sps= 195 (sim=24.6s opt=54.1s) | win= 51.6% 3*= 29.7% kill= 75.3% ret= +3.65 t2w=56% | act(D/S/R)=5.0/6.1/0.6% | vloss=2.598 ev=+0.87 kl=0.0018 fw=0.388 sil=2400
+[v9a1_sweetspot|PPO ] upd 180/300 diff=1.00 vc=0.40 | sps= 191 (sim=26.1s opt=54.2s) | win= 54.7% 3*= 35.9% kill= 79.5% ret= +4.06 t2w=72% | act(D/S/R)=4.7/6.6/0.5% | vloss=2.623 ev=+0.89 kl=0.0010 fw=0.395 sil=2400
+  [GDRIVE SYNC] atomically synced ['latest_ckpt.pt', 'best_policy.pt', 'metrics.json', 'run_v9.log'] -> /content/drive/MyDrive/mower_rl/v9a1
+[v9a1_sweetspot|PPO ] upd 190/300 diff=1.00 vc=0.40 | sps= 193 (sim=25.3s opt=54.1s) | win= 62.5% 3*= 25.0% kill= 84.9% ret= +4.56 t2w=62% | act(D/S/R)=4.7/6.6/0.5% | vloss=2.650 ev=+0.86 kl=0.0010 fw=0.389 sil=2400
+[v9a1_sweetspot|PPO ] upd 200/300 diff=1.00 vc=0.40 | sps= 195 (sim=24.7s opt=54.0s) | win= 50.0% 3*= 18.8% kill= 70.5% ret= +2.18 t2w=50% | act(D/S/R)=4.9/6.3/0.6% | vloss=2.758 ev=+0.82 kl=0.0021 fw=0.381 sil=2400
+  [GDRIVE SYNC] atomically synced ['latest_ckpt.pt', 'best_policy.pt', 'metrics.json', 'run_v9.log'] -> /content/drive/MyDrive/mower_rl/v9a1
+  >>> [EVAL v9a1_sweetspot upd 200 in 163.6s] SEEN16: win=38% 3*=19% ret=+0.70 | U-V4(8): win=12% 3*=12% kill=45.2% ret=-3.40 | U-NEW(8): win=25% kill=47.9% ret=-0.99 | 2x0(16): win=6% kill=26.7% | LOW3-4*: win=0% kill=22.7% | TRY2-ABL(16): t1=-2.19 t2_ev=-2.78(19%) t2_zero=-2.55 | VC-UV4: win=12% ret=-3.44
+[v9a1_sweetspot|PPO ] upd 210/300 diff=1.00 vc=0.40 | sps= 197 (sim=24.1s opt=54.1s) | win= 53.1% 3*= 26.6% kill= 82.5% ret= +2.49 t2w=66% | act(D/S/R)=4.9/6.3/0.6% | vloss=2.534 ev=+0.87 kl=0.0017 fw=0.396 sil=2400
+[v9a1_sweetspot|PPO ] upd 220/300 diff=1.00 vc=0.40 | sps= 191 (sim=26.3s opt=54.2s) | win= 45.3% 3*= 18.8% kill= 71.6% ret= +1.64 t2w=41% | act(D/S/R)=5.0/6.9/0.6% | vloss=2.770 ev=+0.88 kl=0.0011 fw=0.393 sil=2400
+  [GDRIVE SYNC] atomically synced ['latest_ckpt.pt', 'best_policy.pt', 'metrics.json', 'run_v9.log'] -> /content/drive/MyDrive/mower_rl/v9a1
+[v9a1_sweetspot|PPO ] upd 230/300 diff=1.00 vc=0.40 | sps= 194 (sim=25.0s opt=54.1s) | win= 53.1% 3*= 28.1% kill= 81.2% ret= +2.86 t2w=53% | act(D/S/R)=4.9/6.9/0.6% | vloss=2.671 ev=+0.87 kl=0.0014 fw=0.389 sil=2400
+[v9a1_sweetspot|PPO ] upd 240/300 diff=1.00 vc=0.40 | sps= 191 (sim=26.0s opt=54.2s) | win= 54.7% 3*= 20.3% kill= 81.4% ret= +3.12 t2w=53% | act(D/S/R)=4.4/7.4/0.6% | vloss=2.622 ev=+0.84 kl=0.0009 fw=0.398 sil=2400
+  [GDRIVE SYNC] atomically synced ['latest_ckpt.pt', 'best_policy.pt', 'metrics.json', 'run_v9.log'] -> /content/drive/MyDrive/mower_rl/v9a1
+  >>> [EVAL v9a1_sweetspot upd 240 in 169.4s] SEEN16: win=38% 3*=19% ret=+0.59 | U-V4(8): win=12% 3*=12% kill=45.8% ret=-3.35 | U-NEW(8): win=12% kill=49.8% ret=-3.24 | 2x0(16): win=0% kill=24.7% | LOW3-4*: win=12% kill=35.2% | TRY2-ABL(16): t1=-3.29 t2_ev=-3.53(12%) t2_zero=-4.34 | VC-UV4: win=12% ret=-3.30
+[v9a1_sweetspot|PPO ] upd 250/300 diff=1.00 vc=0.40 | sps= 190 (sim=26.4s opt=54.2s) | win= 62.5% 3*= 26.6% kill= 81.5% ret= +4.12 t2w=59% | act(D/S/R)=4.6/6.5/0.7% | vloss=2.710 ev=+0.86 kl=0.0007 fw=0.398 sil=2400
+[v9a1_sweetspot|PPO ] upd 260/300 diff=1.00 vc=0.40 | sps= 191 (sim=26.4s opt=54.1s) | win= 51.6% 3*= 28.1% kill= 82.2% ret= +3.47 t2w=44% | act(D/S/R)=4.7/6.4/0.6% | vloss=2.635 ev=+0.87 kl=0.0011 fw=0.391 sil=2400
+  [GDRIVE SYNC] atomically synced ['latest_ckpt.pt', 'best_policy.pt', 'metrics.json', 'run_v9.log'] -> /content/drive/MyDrive/mower_rl/v9a1
+[v9a1_sweetspot|PPO ] upd 270/300 diff=1.00 vc=0.40 | sps= 194 (sim=25.1s opt=54.1s) | win= 68.8% 3*= 35.9% kill= 84.0% ret= +5.74 t2w=66% | act(D/S/R)=4.7/7.2/0.7% | vloss=2.543 ev=+0.88 kl=0.0006 fw=0.372 sil=2400
+[v9a1_sweetspot|PPO ] upd 280/300 diff=1.00 vc=0.40 | sps= 191 (sim=26.3s opt=54.2s) | win= 54.7% 3*= 21.9% kill= 85.2% ret= +2.77 t2w=44% | act(D/S/R)=4.6/7.1/0.7% | vloss=2.540 ev=+0.88 kl=0.0005 fw=0.386 sil=2400
+  [GDRIVE SYNC] atomically synced ['latest_ckpt.pt', 'best_policy.pt', 'metrics.json', 'run_v9.log'] -> /content/drive/MyDrive/mower_rl/v9a1
+  >>> [EVAL v9a1_sweetspot upd 280 in 160.3s] SEEN16: win=44% 3*=25% ret=+1.93 | U-V4(8): win=12% 3*=12% kill=44.3% ret=-3.44 | U-NEW(8): win=0% kill=48.8% ret=-5.18 | 2x0(16): win=0% kill=28.1% | LOW3-4*: win=0% kill=30.7% | TRY2-ABL(16): t1=-4.31 t2_ev=-1.99(25%) t2_zero=-3.76 | VC-UV4: win=12% ret=-3.37
+[v9a1_sweetspot|PPO ] upd 290/300 diff=1.00 vc=0.40 | sps= 191 (sim=26.2s opt=54.2s) | win= 60.9% 3*= 26.6% kill= 78.3% ret= +4.52 t2w=62% | act(D/S/R)=4.7/6.5/0.6% | vloss=2.574 ev=+0.88 kl=0.0005 fw=0.382 sil=2400
+[v9a1_sweetspot|PPO ] upd 300/300 diff=1.00 vc=0.40 | sps= 193 (sim=25.7s opt=54.1s) | win= 46.9% 3*= 29.7% kill= 76.9% ret= +2.46 t2w=47% | act(D/S/R)=4.7/6.9/0.6% | vloss=2.566 ev=+0.89 kl=0.0006 fw=0.355 sil=2400
+  [GDRIVE SYNC] atomically synced ['latest_ckpt.pt', 'best_policy.pt', 'metrics.json', 'run_v9.log'] -> /content/drive/MyDrive/mower_rl/v9a1
+  [GDRIVE SYNC] atomically synced ['final_policy.pt', 'best_policy.pt', 'latest_ckpt.pt', 'metrics.json', 'run_v9.log'] -> /content/drive/MyDrive/mower_rl/v9a1
+  >>> [EVAL v9a1_sweetspot upd 300 in 173.7s] SEEN16: win=50% 3*=19% ret=+2.80 | U-V4(8): win=12% 3*=12% kill=47.9% ret=-3.18 | U-NEW(8): win=25% kill=55.9% ret=-0.72 | 2x0(16): win=0% kill=30.4% | LOW3-4*: win=0% kill=35.1% | TRY2-ABL(16): t1=-1.95 t2_ev=-1.80(25%) t2_zero=-2.58 | VC-UV4: win=12% ret=-3.14
+[v9a1_sweetspot] COMPLETE in 24794.6s!
+==================== V9a-1 COMBAT (l4, 300 upd) DONE rc=0 in 424.9 min ====================
+
+==================== V9a-1 ARM64 TRUE-INT8 (U8U8) EXPORT + PARITY GATE ====================
+Traceback (most recent call last):
+  File "/content/v9/export_v9_int8.py", line 24, in <module>
+    import onnx
+ModuleNotFoundError: No module named 'onnx'
+==================== V9a-1 ARM64 TRUE-INT8 (U8U8) EXPORT + PARITY GATE DONE rc=1 in 0.0 min ====================
