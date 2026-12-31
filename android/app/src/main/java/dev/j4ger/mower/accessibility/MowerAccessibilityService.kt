@@ -115,6 +115,9 @@ class MowerAccessibilityService : AccessibilityService() {
                 Log.w(TAG, "human interrupt from GestureExecutor: $reason")
                 CaptureService.onHumanTouchInterrupt()
             },
+            onGestureCancelledOrRejected = { reason ->
+                CaptureService.onCombatGestureCancelled(reason)
+            },
         )
         addOverlay()
         setBorder(RuntimeBus.state.value.border)

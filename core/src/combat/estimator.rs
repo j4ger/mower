@@ -130,6 +130,7 @@ pub struct BattleStateEstimator {
     /// 静态地形通道缓存（与 `obs_encoder_v7/v11.mjs` 的 `ch0..6`、`ch26..28`、咽喉掩码对齐）。
     static_ch0_6: [f32; 7 * V7_TILES_PAD],
     static_is_highland: [f32; V7_TILES_PAD],
+    static_walkable_ground: [bool; V7_TILES_PAD],
     static_is_start_fly: [f32; V7_TILES_PAD],
     static_air_path: [f32; V7_TILES_PAD],
     static_ground_path: [f32; V7_TILES_PAD],
@@ -184,14 +185,31 @@ pub struct BattleStateEstimator {
     detected_speed_x: u8,
     speed_candidate: u8,
     speed_streak: u8,
-    /// 是否处于手势拖拽/选人子弹时间（跳过 `bg_diff` 敌军更新与倍速采样，游戏时钟按 `0.1×` 推进）。
-    gesture_busy: bool,
+    /// 是否处于手指物理拖拽/选人子弹时间（仅在真正在途拖拽/选人时生效，游戏时钟按 `0.2×` 缓行）。
+    in_bullet_time: bool,
+    /// 是否处于抬指后的相机回正过渡期（游戏时钟恢复正常 `1×/2×`，但抑制 `bg_diff`/`motion_diff` 空间敌军误报，
+    /// 并在回正结束后首帧重置 `prev_tile_rgb` 杜绝过期前置帧引发假运动爆发）。
+    camera_settling: bool,
+    /// 槽位本局已确认部署次数（用于明日方舟再部署加费规则：`0 -> 1.0×`、`1 -> 1.5×(floor)`、`>=2 -> 2.0×`）。
+    slot_deploy_count: [u8; V7_SQUAD_SLOTS],
+    /// 最近一次被采纳的带有效采图时间戳的 DP OCR 时刻（用于防部署确认与 post-lift OCR 双重扣费）。
+    last_dp_ocr_captured_ms: Option<u64>,
     /// 最近一次会改变 `dp_est` 的离散动作墙钟时间戳（部署/撤退/先锋回费/重置），用于丢弃旧帧 OCR 费用。
     last_dp_mutation_ms: u64,
     /// 最近一帧墙钟时间戳（供无显式时间戳的动作回调更新 `last_dp_mutation_ms`）。
     last_frame_ts_ms: u64,
     /// 单帧 `>15` 费用跳变的二次确认暂存（需连续 2 帧误差 `<=3.0` 才接受，过滤单帧 OCR 误读）。
     pending_dp_jump: Option<f32>,
+    /// 关卡最大目标生命点（源自 `StagePreset.life_points`，默认 3）与防抖确认后的当前剩余生命。
+    max_life: u32,
+    confirmed_life: u32,
+    /// 2 帧单调非增漏怪防抖暂存 `Some((observed_life, streak))`，防止单帧 OCR 误读错发 `EV_LEAK`。
+    pending_life_drop: Option<(u32, u8)>,
+    /// 顶部战况栏 OCR 读到的已击杀敌人数与总敌人数（`ocr_total_enemies > 0` 时驱动真实 `glob[3]` 与 `glob[8]`）。
+    ocr_kills: u32,
+    ocr_total_enemies: u32,
+    /// 最近一帧距离蓝门最近的已检出敌人格点（用于 `EV_LEAK` 归因至最近 `tile_end`）。
+    last_enemy_tile: Option<TileCoord>,
     /// 已部署干员头顶金色技能就绪皇冠连续命中帧数（用于未校验技能的安全兜底覆盖）。
     slot_crown_streak: [u8; V7_SQUAD_SLOTS],
     recent_air_wave_sec: Option<f32>,
@@ -260,6 +278,7 @@ impl BattleStateEstimator {
             op_reach: Vec::new(),
             static_ch0_6: [0.0; 7 * V7_TILES_PAD],
             static_is_highland: [0.0; V7_TILES_PAD],
+            static_walkable_ground: [false; V7_TILES_PAD],
             static_is_start_fly: [0.0; V7_TILES_PAD],
             static_air_path: [0.0; V7_TILES_PAD],
             static_ground_path: [0.0; V7_TILES_PAD],
@@ -299,10 +318,19 @@ impl BattleStateEstimator {
             detected_speed_x: 1,
             speed_candidate: 1,
             speed_streak: 0,
-            gesture_busy: false,
+            in_bullet_time: false,
+            camera_settling: false,
+            slot_deploy_count: [0; V7_SQUAD_SLOTS],
+            last_dp_ocr_captured_ms: None,
             last_dp_mutation_ms: 0,
             last_frame_ts_ms: 0,
             pending_dp_jump: None,
+            max_life: 3,
+            confirmed_life: 3,
+            pending_life_drop: None,
+            ocr_kills: 0,
+            ocr_total_enemies: 0,
+            last_enemy_tile: None,
             slot_crown_streak: [0; V7_SQUAD_SLOTS],
             recent_air_wave_sec: None,
             prev_spawn_enemy_active: [false; V7_TILES_PAD],
@@ -378,6 +406,7 @@ impl BattleStateEstimator {
         self.dock_ocr_costs = [None; MAX_PHYS_DOCK_SLOTS];
         self.dock_ocr_costs_dirty = false;
         self.logical_to_physical_dock.fill(None);
+        self.slot_deploy_count.fill(0);
         self.slot_crown_streak.fill(0);
         self.rebuild_squad_and_reach();
         if self.preset.is_some() {
@@ -447,10 +476,50 @@ impl BattleStateEstimator {
         })
     }
 
-    /// 标记是否处于手势拖拽/选人子弹时间（控制 `0.1×` 游戏时钟并抑制 `bg_diff`/倍速探测）。
+    /// 兼容旧入口：同时设置子弹时间开关并清除相机回正态。
     #[inline]
     pub fn set_gesture_busy(&mut self, busy: bool) {
-        self.gesture_busy = busy;
+        self.in_bullet_time = busy;
+        self.camera_settling = false;
+    }
+
+    /// 显式拆分设置「手指拖拽子弹时间（`0.2×` 时钟）」与「抬指相机回正期（正常 `1×/2×` 时钟 + 抑制空间差分）」。
+    #[inline]
+    pub fn set_motion_guards(&mut self, in_bullet_time: bool, camera_settling: bool) {
+        self.in_bullet_time = in_bullet_time;
+        self.camera_settling = camera_settling;
+    }
+
+    /// 暂停恢复时丢弃过期帧间差分基线，避免暂停前后的画面跳变触发虚假运动差分。
+    #[inline]
+    pub fn on_battle_pause(&mut self) {
+        self.has_prev_frame = false;
+        self.in_bullet_time = false;
+        self.camera_settling = false;
+    }
+
+    /// 按明日方舟标准再部署加费规则计算槽位当前有效部署费用：
+    /// - 第 1 次（`count == 0`）：`base`
+    /// - 第 2 次（`count == 1`）：`base + floor(base / 2)`（如 9→13、10→15、11→16、15→22）
+    /// - 第 3 次及以上（`count >= 2`）：`base * 2`
+    pub fn effective_deploy_cost(&self, logical_slot: usize) -> f32 {
+        let Some(op) = self.squad_presets.get(logical_slot) else {
+            return 0.0;
+        };
+        let count = self.slot_deploy_count.get(logical_slot).copied().unwrap_or(0);
+        Self::scaled_cost_for_count(op.cost, count)
+    }
+
+    #[inline]
+    fn scaled_cost_for_count(base_cost: f32, deploy_count: u8) -> f32 {
+        if deploy_count == 0 {
+            return base_cost;
+        }
+        let base = base_cost.max(0.0).round() as u32;
+        match deploy_count {
+            1 => (base + base / 2) as f32,
+            _ => (base * 2) as f32,
+        }
     }
 
     #[inline]
@@ -486,6 +555,12 @@ impl BattleStateEstimator {
                     self.dp_est = dp.clamp(0.0, 99.0);
                     self.pending_vanguard_dp = 0.0;
                     self.pending_dp_jump = None;
+                    if captured_at_ms < u64::MAX {
+                        self.last_dp_ocr_captured_ms = Some(
+                            self.last_dp_ocr_captured_ms
+                                .map_or(captured_at_ms, |p| p.max(captured_at_ms)),
+                        );
+                    }
                     return true;
                 }
             }
@@ -495,7 +570,113 @@ impl BattleStateEstimator {
         self.dp_est = dp.clamp(0.0, 99.0);
         self.pending_vanguard_dp = 0.0;
         self.pending_dp_jump = None;
+        if captured_at_ms < u64::MAX {
+            self.last_dp_ocr_captured_ms = Some(
+                self.last_dp_ocr_captured_ms
+                    .map_or(captured_at_ms, |p| p.max(captured_at_ms)),
+            );
+        }
         true
+    }
+
+    /// 注入同帧打包 OCR 读到的战斗顶栏击杀/总数与剩余目标生命点（含 2 帧单调非增漏怪防抖）。
+    pub fn set_ocr_hud_at(
+        &mut self,
+        kills: Option<u32>,
+        total_enemies: Option<u32>,
+        life: Option<u32>,
+        _captured_at_ms: u64,
+    ) {
+        // 1) 更新击杀数/总敌数：总敌数锁定合理上界，击杀数单调非减防单帧误识回退
+        if let Some(tot) = total_enemies {
+            if tot > 0 && tot <= 999 {
+                let kills_valid = kills.map_or(true, |k| k <= tot);
+                if kills_valid && (self.ocr_total_enemies == 0 || tot == self.ocr_total_enemies) {
+                    self.ocr_total_enemies = tot;
+                }
+            }
+        }
+        if let Some(k) = kills {
+            let cap = if self.ocr_total_enemies > 0 {
+                self.ocr_total_enemies
+            } else {
+                999
+            };
+            if k <= cap && k >= self.ocr_kills {
+                self.ocr_kills = k;
+            }
+        }
+
+        // 2) 2 帧单调非增防抖检测漏怪：仅当连续 2 次读数均 < confirmed_life 且非递增才确认扣血并推送 EV_LEAK
+        if let Some(ocr_life) = life {
+            if ocr_life > self.max_life {
+                return;
+            }
+            if ocr_life >= self.confirmed_life {
+                self.pending_life_drop = None;
+                return;
+            }
+            match self.pending_life_drop {
+                Some((prev_life, streak)) if ocr_life <= prev_life => {
+                    let next_streak = streak.saturating_add(1);
+                    if next_streak >= 2 {
+                        let drop_amt = self.confirmed_life.saturating_sub(ocr_life);
+                        self.confirmed_life = ocr_life;
+                        self.pending_life_drop = None;
+                        self.push_leak_event(drop_amt);
+                    } else {
+                        self.pending_life_drop = Some((ocr_life, next_streak));
+                    }
+                }
+                _ => {
+                    // 首次掉血或读数较上一次暂存回弹（非单调）：重新从 streak=1 开始计数
+                    self.pending_life_drop = Some((ocr_life, 1));
+                }
+            }
+        }
+    }
+
+    /// 将确认漏怪归因到距离最近检出敌人最近的蓝门 `tile_end`（无最近敌人时回退首个蓝门）并写入事件银行。
+    fn push_leak_event(&mut self, drop_amt: u32) {
+        if self.visual_events.len() >= V7_EVENTS_MAX {
+            return;
+        }
+        let (leak_r, leak_c) = self.resolve_leak_tile();
+        let weight = (drop_amt.max(1) as f32 * 2.0).clamp(2.0, 3.0);
+        self.visual_events.push(VisualEvent {
+            ev_type: EV_LEAK,
+            t_sec: self.elapsed_s,
+            r: leak_r,
+            c: leak_c,
+            is_fly: 0.0,
+            weight,
+            from_prev_trial: false,
+        });
+    }
+
+    /// 优先选择距离最近已知敌人曼哈顿距离最短的 `tile_end`；无敌人记录时回退首个 `tile_end`。
+    fn resolve_leak_tile(&self) -> TileCoord {
+        let Some(fields) = &self.static_fields else {
+            return (0, 0);
+        };
+        let mut first_end: Option<TileCoord> = None;
+        let mut best: Option<(u32, TileCoord)> = None;
+        for t in &fields.tiles_v7 {
+            if !t.is_end() {
+                continue;
+            }
+            let coord = (t.row, t.col);
+            if first_end.is_none() {
+                first_end = Some(coord);
+            }
+            if let Some((er, ec)) = self.last_enemy_tile {
+                let d = t.row.abs_diff(er) as u32 + t.col.abs_diff(ec) as u32;
+                if best.map_or(true, |(bd, _)| d < bd) {
+                    best = Some((d, coord));
+                }
+            }
+        }
+        best.map(|(_, c)| c).or(first_end).unwrap_or((0, 0))
     }
 
     /// 向后兼容的实时 DP OCR 校准入口（无采图时间戳过滤，保留 `>15` 单帧跳变防抖）。
@@ -730,7 +911,7 @@ impl BattleStateEstimator {
         self.op_reach = op_reach;
     }
 
-    /// 刷新顶栏战斗 HUD 存在性与 `1×/2×` 倍速探针（`gesture_busy == true` 时跳过倍速采样，3 帧防抖防闪烁）。
+    /// 刷新顶栏战斗 HUD 存在性与 `1×/2×` 倍速探针（子弹时间或相机回正期跳过倍速采样，3 帧防抖防闪烁）。
     pub(crate) fn update_hud_and_speed_probes(
         &mut self,
         rgba: &[u8],
@@ -740,7 +921,7 @@ impl BattleStateEstimator {
         layout: &ScreenLayout,
     ) {
         self.battle_hud_present = probe_battle_hud(rgba, width, height, stride_bytes, layout);
-        if !self.gesture_busy {
+        if !self.in_bullet_time && !self.camera_settling {
             if let Some(raw_spd) = probe_battle_speed(rgba, width, height, stride_bytes, layout) {
                 if raw_spd == self.speed_candidate {
                     self.speed_streak = self.speed_streak.saturating_add(1);
@@ -765,6 +946,7 @@ impl BattleStateEstimator {
         // 1) 填充静态网格通道 ch0..6 与 ch26..28（映射到固定 10×14 画布左上角 0..H × 0..W）
         self.static_ch0_6.fill(0.0);
         self.static_is_highland.fill(0.0);
+        self.static_walkable_ground.fill(false);
         self.static_is_start_fly.fill(0.0);
         self.static_air_path.fill(0.0);
         self.static_ground_path.fill(0.0);
@@ -797,6 +979,7 @@ impl BattleStateEstimator {
                 self.static_ch0_6[6 * V7_TILES_PAD + p_idx] = fields.dist_field[s_idx];
 
                 self.static_is_highland[p_idx] = if t.height > 0 { 1.0 } else { 0.0 };
+                self.static_walkable_ground[p_idx] = t.is_walkable_ground();
                 self.static_is_start_fly[p_idx] = if t.is_fly_start() { 1.0 } else { 0.0 };
                 self.static_air_path[p_idx] = fields.air_path_mask[s_idx];
                 self.static_ground_path[p_idx] = fields.ground_path_mask[s_idx];
@@ -884,13 +1067,21 @@ impl BattleStateEstimator {
             && self.last_tile_bg_diff[p_idx] < 0.12
     }
 
-    /// 确认部署后立即扣除对应干员费用并清空其再部署计时（杜绝费用只增不减失控）。
-    pub fn on_deploy_confirmed(&mut self, logical_slot: u8) {
+    /// 确认部署后更新再部署次数，并仅在未收到抬指后（`>= deploy_lift_ms`）OCR 读数时才扣减有效部署费用，
+    /// 彻底杜绝「post-lift OCR 已读到扣费后 DP + 视觉确认再扣一次」的双重扣费竞态。
+    pub fn on_deploy_confirmed_at(&mut self, logical_slot: u8, deploy_lift_ms: u64) {
         let s = logical_slot as usize;
-        if let Some(op) = self.squad_presets.get(s) {
-            self.dp_est = (self.dp_est - op.cost).max(0.0);
+        if s < V7_SQUAD_SLOTS && s < self.squad_presets.len() {
+            let eff_cost = self.effective_deploy_cost(s);
+            let ocr_already_post_lift = self
+                .last_dp_ocr_captured_ms
+                .is_some_and(|ocr_ms| ocr_ms >= deploy_lift_ms);
+            if !ocr_already_post_lift {
+                self.dp_est = (self.dp_est - eff_cost).max(0.0);
+            }
+            self.slot_deploy_count[s] = self.slot_deploy_count[s].saturating_add(1);
         }
-        self.last_dp_mutation_ms = self.last_dp_mutation_ms.max(self.last_frame_ts_ms);
+        self.last_dp_mutation_ms = self.last_dp_mutation_ms.max(deploy_lift_ms);
         self.pending_dp_jump = None;
         if s < V7_SQUAD_SLOTS {
             self.slot_retreat_or_death_s[s] = None;
@@ -900,11 +1091,23 @@ impl BattleStateEstimator {
         }
     }
 
-    /// 撤退干员后按方舟规则返还 50% 初始费用，并记录撤退时间戳供 V11 `redeploy_rem_norm` 追踪。
+    /// 兼容旧入口：使用当前帧墙钟时间戳执行部署确认扣费与再部署计数递增。
+    pub fn on_deploy_confirmed(&mut self, logical_slot: u8) {
+        self.on_deploy_confirmed_at(logical_slot, self.last_frame_ts_ms);
+    }
+
+    /// 撤退干员后按方舟规则返还当次部署费用的 50%（向下取整），并记录撤退时间戳供 V11 `redeploy_rem_norm` 追踪。
     pub fn on_retreat_confirmed(&mut self, logical_slot: u8) {
         let s = logical_slot as usize;
         if let Some(op) = self.squad_presets.get(s) {
-            self.dp_est = (self.dp_est + (op.cost * 0.5).floor()).min(99.0);
+            let prev_count = self
+                .slot_deploy_count
+                .get(s)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(1);
+            let paid_cost = Self::scaled_cost_for_count(op.cost, prev_count);
+            self.dp_est = (self.dp_est + (paid_cost * 0.5).floor()).min(99.0);
         }
         self.last_dp_mutation_ms = self.last_dp_mutation_ms.max(self.last_frame_ts_ms);
         self.pending_dp_jump = None;
@@ -979,8 +1182,21 @@ impl BattleStateEstimator {
         self.has_prev_frame = false;
         self.dp_est = self.preset.as_ref().map(|p| p.initial_dp).unwrap_or(10.0);
         self.pending_vanguard_dp = 0.0;
+        self.slot_deploy_count.fill(0);
+        self.last_dp_ocr_captured_ms = None;
         self.last_dp_mutation_ms = self.last_frame_ts_ms;
         self.pending_dp_jump = None;
+        let max_life = self
+            .preset
+            .as_ref()
+            .map(|p| (p.life_points as u32).max(1))
+            .unwrap_or(3);
+        self.max_life = max_life;
+        self.confirmed_life = max_life;
+        self.pending_life_drop = None;
+        self.ocr_kills = 0;
+        self.ocr_total_enemies = 0;
+        self.last_enemy_tile = None;
         self.elapsed_s = 0.0;
         self.deployed_slots_obs.fill(None);
         self.dock_ref_hashes.fill(None);
@@ -995,7 +1211,8 @@ impl BattleStateEstimator {
         self.detected_speed_x = 1;
         self.speed_candidate = 1;
         self.speed_streak = 0;
-        self.gesture_busy = false;
+        self.in_bullet_time = false;
+        self.camera_settling = false;
         self.slot_crown_streak.fill(0);
         self.recent_air_wave_sec = None;
         self.prev_spawn_enemy_active.fill(false);
@@ -1253,9 +1470,10 @@ impl BattleStateEstimator {
         } else {
             0.0
         };
-        // 游戏时钟与墙钟分离：拖拽/选人子弹时间按 0.1× 缓行，否则跟随防抖后的 1×/2× 倍速推进
-        let speed_mult = if self.gesture_busy {
-            0.1
+        // 游戏时钟与墙钟分离：仅手指物理拖拽/选人子弹时间按明日方舟真实 0.2× 缓行；
+        // 抬指后的相机回正期（camera_settling）游戏已恢复正常 1×/2× 倍速推进。
+        let speed_mult = if self.in_bullet_time {
+            0.2
         } else {
             self.detected_speed_x.max(1) as f32
         };
@@ -1686,10 +1904,13 @@ impl BattleStateEstimator {
         let mut active_enemies = 0usize;
         let mut skill_ready_tiles = 0u32;
         let is_warmup = self.baseline_frames < 2;
+        let spatial_suppressed = self.in_bullet_time || self.camera_settling;
 
-        if self.gesture_busy {
-            // B2 子弹时间保护：拖拽/选人时棋盘整体压暗并叠加绿色可部署高光，
-            // 严禁更新空地基线或通过 bg_diff 产生虚假敌军热力图；仅刷新友方青蓝血条供部署确认探针使用。
+        if spatial_suppressed {
+            // B2 子弹时间 & 相机回正期保护：拖拽/选人时棋盘压暗叠加绿光，抬指后 ~300ms 相机仍在从 10° 侧视角回正，
+            // 严禁更新空地基线或通过 bg_diff/motion_diff 产生虚假敌军/刷怪事件；
+            // 同时清除 `has_prev_frame`，确保回正结束后的第 1 帧重新锚定 `prev_tile_rgb` 不被拖拽前旧帧污染。
+            self.has_prev_frame = false;
             for r in 0..h {
                 for c in 0..w {
                     let p_idx = r * V7_GRID_W_PAD + c;
@@ -1701,7 +1922,9 @@ impl BattleStateEstimator {
                     self.last_tile_cyan_hits[p_idx] = sample.cyan_hits;
                     if sample.cyan_hits >= 1 {
                         self.ally_present[p_idx] = 1.0;
-                        let hp_est = (0.30 + 0.09 * sample.cyan_hits as f32).clamp(0.20, 1.0);
+                        let hp_est = sample
+                            .cyan_hp_ratio
+                            .unwrap_or_else(|| (0.30 + 0.09 * sample.cyan_hits as f32).clamp(0.20, 1.0));
                         self.ally_hp[p_idx] = hp_est;
                         self.ally_injured[p_idx] = if tile_unhealable[p_idx] {
                             0.0
@@ -1714,6 +1937,7 @@ impl BattleStateEstimator {
             self.last_active_enemies = 0;
             self.last_skill_ready_tiles = 0;
         } else {
+            let mut nearest_enemy_to_goal: Option<(f32, TileCoord)> = None;
             for r in 0..h {
                 for c in 0..w {
                     let p_idx = r * V7_GRID_W_PAD + c;
@@ -1756,10 +1980,12 @@ impl BattleStateEstimator {
                     }
                     self.prev_tile_rgb[p_idx] = sample.mean_rgb;
 
-                    // 友方青蓝血条 / 技力条 / 头顶金色技能就绪菱形识别（微步长扫描防漏 3px 细条）
+                    // 友方青蓝血条（y_step=1 峰值行 20 列水平填充率）/ 技力条 / 头顶金色技能就绪菱形识别
                     if sample.cyan_hits >= 1 {
                         self.ally_present[p_idx] = 1.0;
-                        let hp_est = (0.30 + 0.09 * sample.cyan_hits as f32).clamp(0.20, 1.0);
+                        let hp_est = sample
+                            .cyan_hp_ratio
+                            .unwrap_or_else(|| (0.30 + 0.09 * sample.cyan_hits as f32).clamp(0.20, 1.0));
                         self.ally_hp[p_idx] = hp_est;
                         self.ally_injured[p_idx] = if tile_unhealable[p_idx] {
                             0.0
@@ -1803,13 +2029,20 @@ impl BattleStateEstimator {
                         } else {
                             self.ground_enemy[p_idx] = 1.0;
                         }
+                        // 未见红血条的满血新敌人默认 hp_r = 1.0；见血条时按峰值行 20 列水平填充率精确测量
                         self.enemy_hp[p_idx] = if sample.red_hits >= 2 {
-                            (0.20 + 0.10 * sample.red_hits as f32).clamp(0.15, 1.0)
+                            sample
+                                .red_hp_ratio
+                                .unwrap_or_else(|| (0.20 + 0.10 * sample.red_hits as f32).clamp(0.15, 1.0))
                         } else {
-                            0.85
+                            1.0
                         };
-                        if sample.red_hits >= 10 {
+                        if sample.coarse_red_hits >= 8 {
                             self.enemy_elite[p_idx] = 1.0;
+                        }
+                        let dist_goal = self.static_dist_raw[p_idx];
+                        if nearest_enemy_to_goal.map_or(true, |(best_d, _)| dist_goal < best_d) {
+                            nearest_enemy_to_goal = Some((dist_goal, (r as u8, c as u8)));
                         }
                         active_enemies += 1;
 
@@ -1849,6 +2082,9 @@ impl BattleStateEstimator {
                         self.prev_spawn_enemy_active[p_idx] = false;
                     }
                 }
+            }
+            if let Some((_, coord)) = nearest_enemy_to_goal {
+                self.last_enemy_tile = Some(coord);
             }
             self.baseline_frames = self.baseline_frames.saturating_add(1);
             self.has_prev_frame = true;
@@ -1997,6 +2233,7 @@ impl BattleStateEstimator {
         }
 
         // 写入友方与敌方动态栅格通道 + 收集 Top-8 威胁实体候选
+        let melee_blocker_tile = self.compute_melee_blocker_tiles();
         let hw_denom = (h + w).max(1) as f32;
         for r in 0..h {
             for c in 0..w {
@@ -2019,9 +2256,7 @@ impl BattleStateEstimator {
                 let tot_e = g_cnt + a_cnt;
                 if tot_e > 0.0 {
                     let is_blocked = if g_cnt > 0.0
-                        && (self.ally_present[p_idx] > 0.5
-                            || (c > 0 && self.ally_present[p_idx - 1] > 0.5)
-                            || (c + 1 < w && self.ally_present[p_idx + 1] > 0.5))
+                        && self.is_ground_tile_blocked(&melee_blocker_tile, r, c, h, w)
                     {
                         1.0
                     } else {
@@ -2092,8 +2327,9 @@ impl BattleStateEstimator {
             // 部署失误退避冷却期直接清零 ready/mask_slot[0,k]，促使策略在下一决策步立即换选其他有效干员
             let ready = !deployed && !in_flight && !deploy_cooldown_mask[k] && dock_deployable[k];
 
-            // 部署掩码：当白字费用徽章视觉判定可部署时允许 ±2.0 费用容差（兼容潜能减费 Pot -1/-2）
-            let dp_ok = self.dp_est >= (op.cost - 2.0).max(0.0);
+            // 部署掩码：使用含再部署加费（1.0×/1.5×/2.0×）的有效部署费用，允许 ±2.0 潜能容差
+            let eff_cost = self.effective_deploy_cost(k);
+            let dp_ok = self.dp_est >= (eff_cost - 2.0).max(0.0);
             if ready && dp_ok && deployed_count < deploy_limit {
                 let mut any_tile = false;
                 let tile_base = k * V7_TILES_PAD;
@@ -2141,7 +2377,7 @@ impl BattleStateEstimator {
             self.batch.squad[d_off + 0] = if ready { 1.0 } else { 0.0 };
             self.batch.squad[d_off + 1] = if deployed { 1.0 } else { 0.0 };
             self.batch.squad[d_off + 2] = if !deployed && !ready { 1.0 } else { 0.0 };
-            self.batch.squad[d_off + 3] = ((self.dp_est - op.cost) / 30.0).clamp(-1.0, 1.0);
+            self.batch.squad[d_off + 3] = ((self.dp_est - eff_cost) / 30.0).clamp(-1.0, 1.0);
             self.batch.squad[d_off + 4] = hp_r;
             self.batch.squad[d_off + 5] = sp_r;
             self.batch.squad[d_off + 6] = 0.0;
@@ -2157,17 +2393,18 @@ impl BattleStateEstimator {
         }
 
         // 7) 填充 glob[1, 19]
+        let (life_ratio, kills_ratio, leaks_ratio, rem_wave_ratio) = self.hud_glob_ratios();
         self.batch.glob.fill(0.0);
         self.batch.glob[0] = (self.dp_est / 99.0).clamp(0.0, 1.0);
         self.batch.glob[1] = dp_rate_per_sec.clamp(0.0, 1.0);
-        self.batch.glob[2] = 1.0; // life_ratio
-        self.batch.glob[3] = 0.0; // kills_ratio
-        self.batch.glob[4] = 0.0; // leaks_ratio
+        self.batch.glob[2] = life_ratio;
+        self.batch.glob[3] = kills_ratio;
+        self.batch.glob[4] = leaks_ratio;
         self.batch.glob[5] = (self.elapsed_s / 300.0).clamp(0.0, 1.0);
         self.batch.glob[6] =
             deploy_limit.saturating_sub(deployed_count) as f32 / deploy_limit.max(1) as f32;
         self.batch.glob[7] = (active_enemies as f32 / 15.0).min(1.0);
-        self.batch.glob[8] = (1.0 - self.elapsed_s / 180.0).clamp(0.0, 1.0);
+        self.batch.glob[8] = rem_wave_ratio;
         self.batch.glob[9] = deployed_count as f32 / V7_SQUAD_SLOTS as f32;
         self.batch.glob[10] = ready_manual_count as f32 / V7_SQUAD_SLOTS as f32;
         self.batch.glob[11] = (h * w) as f32 / V7_TILES_PAD as f32;
@@ -2448,6 +2685,7 @@ impl BattleStateEstimator {
         }
 
         // 3) 写入 V11 动态栅格通道（严格 visionCoarse：ch22=0、ch25 按 is_elite=0 计算、ch32..37 覆盖与威胁）
+        let melee_blocker_tile = self.compute_melee_blocker_tiles();
         let hw_denom = (h + w).max(1) as f32;
         for r in 0..h {
             for c in 0..w {
@@ -2466,9 +2704,7 @@ impl BattleStateEstimator {
                 let tot_e = g_cnt + a_cnt;
                 if tot_e > 0.0 {
                     let is_blocked = if g_cnt > 0.0
-                        && (self.ally_present[p_idx] > 0.5
-                            || (c > 0 && self.ally_present[p_idx - 1] > 0.5)
-                            || (c + 1 < w && self.ally_present[p_idx + 1] > 0.5))
+                        && self.is_ground_tile_blocked(&melee_blocker_tile, r, c, h, w)
                     {
                         1.0
                     } else {
@@ -2552,8 +2788,9 @@ impl BattleStateEstimator {
             // 部署失误退避冷却期直接清零 ready/mask_slot[0,k]，促使策略在下一决策步立即换选其他有效干员
             let ready = !deployed && !in_flight && !deploy_cooldown_mask[k] && dock_deployable[k];
 
-            // 白字费用徽章视觉判定就绪时允许 ±2.0 费用容差（兼容潜能减费 Pot -1/-2）
-            let dp_ok = self.dp_est >= (op.cost - 2.0).max(0.0);
+            // 白字费用徽章视觉判定就绪时使用含再部署加费（1.0×/1.5×/2.0×）的有效费用，允许 ±2.0 潜能容差
+            let eff_cost = self.effective_deploy_cost(k);
+            let dp_ok = self.dp_est >= (eff_cost - 2.0).max(0.0);
             if ready && dp_ok && deployed_count < deploy_limit {
                 let mut any_tile = false;
                 let tile_base = k * V7_TILES_PAD;
@@ -2621,7 +2858,7 @@ impl BattleStateEstimator {
             self.v11_batch.squad[d_off + 1] = if deployed { 1.0 } else { 0.0 };
             // 仅在记录过撤退/阵亡进入再部署冷却时置 1.0，避免把开局缺费灰卡误标为再部署中
             self.v11_batch.squad[d_off + 2] = if is_redeploying { 1.0 } else { 0.0 };
-            self.v11_batch.squad[d_off + 3] = ((self.dp_est - op.cost) / 30.0).clamp(-1.0, 1.0);
+            self.v11_batch.squad[d_off + 3] = ((self.dp_est - eff_cost) / 30.0).clamp(-1.0, 1.0);
             self.v11_batch.squad[d_off + 4] = hp_r;
             self.v11_batch.squad[d_off + 5] = sp_r;
             self.v11_batch.squad[d_off + 6] = 0.0; // in_skill_flag (visionCoarse masked)
@@ -2641,18 +2878,19 @@ impl BattleStateEstimator {
         }
 
         // 5) 填充 glob[1, 27]（严格对齐 visionCoarse 与 8 维 stage_preview）
+        let (life_ratio, kills_ratio, leaks_ratio, rem_wave_ratio) = self.hud_glob_ratios();
         self.v11_batch.glob.fill(0.0);
         self.v11_batch.glob[0] = (self.dp_est / 99.0).clamp(0.0, 1.0);
         self.v11_batch.glob[1] = dp_rate_per_sec.clamp(0.0, 1.0);
-        self.v11_batch.glob[2] = 1.0;
-        self.v11_batch.glob[3] = 0.0;
-        self.v11_batch.glob[4] = 0.0;
+        self.v11_batch.glob[2] = life_ratio;
+        self.v11_batch.glob[3] = kills_ratio;
+        self.v11_batch.glob[4] = leaks_ratio;
         self.v11_batch.glob[5] = (self.elapsed_s / 300.0).clamp(0.0, 1.0);
         self.v11_batch.glob[6] =
             (deploy_limit.saturating_sub(deployed_count) as f32 / deploy_limit.max(1) as f32)
                 .clamp(0.0, 1.0);
         self.v11_batch.glob[7] = (active_enemies as f32 / 15.0).min(1.0);
-        self.v11_batch.glob[8] = (1.0 - self.elapsed_s / 180.0).clamp(0.0, 1.0);
+        self.v11_batch.glob[8] = rem_wave_ratio;
         self.v11_batch.glob[9] = (deployed_count as f32 / V7_SQUAD_SLOTS as f32).clamp(0.0, 1.0);
         self.v11_batch.glob[10] =
             (ready_manual_count as f32 / V7_SQUAD_SLOTS as f32).clamp(0.0, 1.0);
@@ -2923,6 +3161,95 @@ impl BattleStateEstimator {
             V7_TILES_PAD * V7_TILES_PAD * V11_PAIR_BIAS_CH
         );
     }
+
+    /// 汇总供 V7/V11 `glob[2..=4]` 与 `glob[8]` 使用的实时目标生命、击杀进度、漏怪比例与剩余波次比例。
+    #[inline]
+    fn hud_glob_ratios(&self) -> (f32, f32, f32, f32) {
+        let max_life_f = self.max_life.max(1) as f32;
+        let life_ratio = (self.confirmed_life as f32 / max_life_f).clamp(0.0, 1.0);
+        let leaks_ratio =
+            (self.max_life.saturating_sub(self.confirmed_life) as f32 / max_life_f).clamp(0.0, 1.0);
+        let kills_ratio = if self.ocr_total_enemies > 0 {
+            (self.ocr_kills as f32 / self.ocr_total_enemies as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let rem_wave_ratio = if self.ocr_total_enemies > 0 {
+            (1.0 - kills_ratio).clamp(0.0, 1.0)
+        } else {
+            (1.0 - self.elapsed_s / 180.0).clamp(0.0, 1.0)
+        };
+        (life_ratio, kills_ratio, leaks_ratio, rem_wave_ratio)
+    }
+
+    /// 零堆分配标记所有已确认部署在可通行地面（`height == 0`）且 `block_cnt > 0` 的近战阻挡干员格点。
+    #[inline]
+    fn compute_melee_blocker_tiles(&self) -> [bool; V7_TILES_PAD] {
+        let mut blockers = [false; V7_TILES_PAD];
+        for k in 0..V7_SQUAD_SLOTS {
+            if !self.slot_active[k] {
+                continue;
+            }
+            let Some(unit) = self.deployed_slots_obs[k] else {
+                continue;
+            };
+            let Some(op) = self.squad_presets.get(k) else {
+                continue;
+            };
+            let p_idx = (unit.row as usize) * V7_GRID_W_PAD + (unit.col as usize);
+            if p_idx < V7_TILES_PAD
+                && self.static_is_highland[p_idx] < 0.5
+                && self.static_walkable_ground[p_idx]
+                && op.is_melee
+                && op.block_cnt > 0.0
+            {
+                blockers[p_idx] = true;
+            }
+        }
+        blockers
+    }
+
+    /// 检查地面敌人格点 `(r, c)` 同格或 4-邻接可通行地面 1-hop 邻格内是否存在已追踪近战阻挡干员
+    /// （严格排除高台远程干员、不可通行墙体与 0 阻挡干员）。
+    #[inline]
+    fn is_ground_tile_blocked(
+        &self,
+        melee_blockers: &[bool; V7_TILES_PAD],
+        r: usize,
+        c: usize,
+        h: usize,
+        w: usize,
+    ) -> bool {
+        let p_idx = r * V7_GRID_W_PAD + c;
+        if melee_blockers[p_idx] {
+            return true;
+        }
+        if c > 0 {
+            let nb = p_idx - 1;
+            if self.static_walkable_ground[nb] && melee_blockers[nb] {
+                return true;
+            }
+        }
+        if c + 1 < w {
+            let nb = p_idx + 1;
+            if self.static_walkable_ground[nb] && melee_blockers[nb] {
+                return true;
+            }
+        }
+        if r > 0 {
+            let nb = (r - 1) * V7_GRID_W_PAD + c;
+            if self.static_walkable_ground[nb] && melee_blockers[nb] {
+                return true;
+            }
+        }
+        if r + 1 < h {
+            let nb = (r + 1) * V7_GRID_W_PAD + c;
+            if self.static_walkable_ground[nb] && melee_blockers[nb] {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 struct TileSample {
@@ -2931,15 +3258,31 @@ struct TileSample {
     yellow_hits: u8,
     crown_gold_hits: u8,
     red_hits: u8,
+    coarse_red_hits: u8,
     upper_red_hits: u8,
     lower_red_hits: u8,
+    /// 峰值青蓝血条行上 20 列水平扫描测得的精确友方血量比例 `[0.05, 1.0]`。
+    cyan_hp_ratio: Option<f32>,
+    /// 峰值红血条行上 20 列水平扫描测得的精确敌方血量比例 `[0.05, 1.0]`。
+    red_hp_ratio: Option<f32>,
 }
 
-/// 5×5 背景均值 + 2px 微步长细血条/技力条扫描 + 头顶金色技能就绪菱形扫描（零堆分配）。
+#[inline]
+fn is_cyan_hp_px(r: f32, g: f32, b: f32) -> bool {
+    b >= 0.62 && g >= 0.45 && r <= 0.42 && (b - r) >= 0.25
+}
+
+#[inline]
+fn is_red_hp_px(r: f32, g: f32, b: f32) -> bool {
+    r >= 0.70 && g <= 0.34 && b <= 0.34 && (r - g.max(b)) >= 0.34
+}
+
+/// 5×5 背景均值 + `y_step = 1` 逐行血条定位与 20 列水平填充率扫描 + 头顶金色技能就绪菱形扫描（零堆分配）。
 ///
-/// 为什么不能只做 5×5 粗采样：
-/// 明日方舟真机/模拟器血条与技力条仅 3~4 px 粗，~16 px 垂直步长会直接跳过；
-/// 补充微步长扫描每格仅多读 ~50 像素（整张图 <0.2ms），即可稳定捕获细血条与技能就绪黄标。
+/// 为什么不能按粗步长累加垂直像素数估血量：
+/// 半分辨率 540p 下血条仅 2~4px 粗，`y_step=2` 跨行抖动会导致 `cyan_hits` 瞬变 ±4（约 ±0.36 血量抖动），
+/// 进而误触发 `RANGED_HIT_HP_DROP_MIN` 并污染 `ranged_threat_tile`；
+/// 改为 `y_step=1` 锁定峰值行再沿该行做 20 列均匀水平采样后，血量精度稳定在 ±0.05 且不受 1px 纵移影响。
 #[inline]
 fn sample_tile_dense(
     rgba: &[u8],
@@ -2962,14 +3305,17 @@ fn sample_tile_dense(
     let mut yellow_hits = 0u8;
     let mut crown_gold_hits = 0u8;
     let mut red_hits = 0u8;
+    let mut coarse_red_hits = 0u8;
     let mut upper_red_hits = 0u8;
     let mut lower_red_hits = 0u8;
+    let mut coarse_best_red_row: Option<(usize, u8)> = None;
     const N: usize = 5;
     let y_mid = y0 + span_y / 2;
 
     for iy in 0..N {
         let py = (y0 + (iy * span_y + span_y / 2) / N).min(y1 - 1);
         let row_off = py * stride;
+        let mut row_red_coarse = 0u8;
         for ix in 0..N {
             let px = (x0 + (ix * span_x + span_x / 2) / N).min(x1 - 1);
             let idx = row_off + px * 4;
@@ -2980,7 +3326,7 @@ fn sample_tile_dense(
             sum[1] += g;
             sum[2] += b;
 
-            if b >= 0.62 && g >= 0.45 && r <= 0.42 && (b - r) >= 0.25 {
+            if is_cyan_hp_px(r, g, b) {
                 cyan_hits = cyan_hits.saturating_add(1);
             }
             if r >= 0.68 && g >= 0.60 && b <= 0.38 && (r - b) >= 0.30 {
@@ -2988,6 +3334,8 @@ fn sample_tile_dense(
             }
             if r >= 0.68 && g <= 0.36 && b <= 0.36 && (r - g.max(b)) >= 0.30 {
                 red_hits = red_hits.saturating_add(1);
+                coarse_red_hits = coarse_red_hits.saturating_add(1);
+                row_red_coarse = row_red_coarse.saturating_add(1);
                 if py < y_mid {
                     upper_red_hits = upper_red_hits.saturating_add(1);
                 } else {
@@ -2995,39 +3343,92 @@ fn sample_tile_dense(
                 }
             }
         }
+        if row_red_coarse > 0
+            && coarse_best_red_row.map_or(true, |(_, best_c)| row_red_coarse > best_c)
+        {
+            coarse_best_red_row = Some((py, row_red_coarse));
+        }
     }
 
-    // 底部血条/技力条高密度微步长扫描（2px 步长 × 4 采样列），确保 3~4px 细条不漏检
+    // 底部血条/技力条逐行扫描（严格 y_step = 1 × 8 探测列），精确定位峰值青蓝/红血条行
     let bar_y0 = (y0 + (span_y * 62) / 100).min(sh.saturating_sub(1));
     let bar_y1 = (y1 + (span_y / 12)).min(sh).max(bar_y0 + 1);
-    let y_step = if (bar_y1 - bar_y0) > 24 { 2 } else { 1 };
-    let cols_x = [
-        (x0 + (span_x * 25) / 100).min(x1 - 1),
-        (x0 + (span_x * 42) / 100).min(x1 - 1),
-        (x0 + (span_x * 58) / 100).min(x1 - 1),
-        (x0 + (span_x * 75) / 100).min(x1 - 1),
-    ];
-    let mut py = bar_y0;
-    while py < bar_y1 {
+    let bar_x0 = (x0 + (span_x * 15) / 100).min(x1 - 1);
+    let bar_x1 = (x0 + (span_x * 85) / 100).clamp(bar_x0 + 1, x1);
+    let bar_span_x = bar_x1 - bar_x0;
+
+    const PROBE_COLS: usize = 8;
+    let mut probe_xs = [0usize; PROBE_COLS];
+    for (i, slot) in probe_xs.iter_mut().enumerate() {
+        *slot = (bar_x0 + (i * bar_span_x + bar_span_x / 2) / PROBE_COLS).min(bar_x1 - 1);
+    }
+
+    let mut best_cyan_row: Option<(usize, u8)> = None;
+    let mut best_red_row: Option<(usize, u8)> = None;
+    for py in bar_y0..bar_y1 {
         let row_off = py * stride;
-        for &px in &cols_x {
+        let mut row_cyan = 0u8;
+        let mut row_red = 0u8;
+        for &px in &probe_xs {
             let idx = row_off + px * 4;
             let r = rgba[idx] as f32 * (1.0 / 255.0);
             let g = rgba[idx + 1] as f32 * (1.0 / 255.0);
             let b = rgba[idx + 2] as f32 * (1.0 / 255.0);
-            if b >= 0.62 && g >= 0.45 && r <= 0.42 && (b - r) >= 0.25 {
+            if is_cyan_hp_px(r, g, b) {
                 cyan_hits = cyan_hits.saturating_add(1);
+                row_cyan = row_cyan.saturating_add(1);
             }
             if r >= 0.72 && g >= 0.62 && b <= 0.32 && (r - b) >= 0.35 {
                 yellow_hits = yellow_hits.saturating_add(1);
             }
-            if r >= 0.70 && g <= 0.34 && b <= 0.34 && (r - g.max(b)) >= 0.34 {
+            if is_red_hp_px(r, g, b) {
                 red_hits = red_hits.saturating_add(1);
                 lower_red_hits = lower_red_hits.saturating_add(1);
+                row_red = row_red.saturating_add(1);
             }
         }
-        py += y_step;
+        if row_cyan > 0 && best_cyan_row.map_or(true, |(_, best_c)| row_cyan > best_c) {
+            best_cyan_row = Some((py, row_cyan));
+        }
+        if row_red > 0 && best_red_row.map_or(true, |(_, best_r)| row_red > best_r) {
+            best_red_row = Some((py, row_red));
+        }
     }
+
+    // 沿峰值血条行做 20 列均匀水平采样，计算真实横向填充比例
+    const HP_SCAN_COLS: usize = 20;
+    let cyan_hp_ratio = best_cyan_row.map(|(py, _)| {
+        let row_off = py * stride;
+        let mut hits = 0usize;
+        for i in 0..HP_SCAN_COLS {
+            let px = (bar_x0 + (i * bar_span_x + bar_span_x / 2) / HP_SCAN_COLS).min(bar_x1 - 1);
+            let idx = row_off + px * 4;
+            let r = rgba[idx] as f32 * (1.0 / 255.0);
+            let g = rgba[idx + 1] as f32 * (1.0 / 255.0);
+            let b = rgba[idx + 2] as f32 * (1.0 / 255.0);
+            if is_cyan_hp_px(r, g, b) {
+                hits += 1;
+            }
+        }
+        (hits as f32 / HP_SCAN_COLS as f32).clamp(0.05, 1.0)
+    });
+
+    let red_hp_ratio = best_red_row.or(coarse_best_red_row).map(|(py, _)| {
+        let row_off = py * stride;
+        let mut hits = 0usize;
+        for i in 0..HP_SCAN_COLS {
+            let px = (bar_x0 + (i * bar_span_x + bar_span_x / 2) / HP_SCAN_COLS).min(bar_x1 - 1);
+            let idx = row_off + px * 4;
+            let r = rgba[idx] as f32 * (1.0 / 255.0);
+            let g = rgba[idx + 1] as f32 * (1.0 / 255.0);
+            let b = rgba[idx + 2] as f32 * (1.0 / 255.0);
+            if is_red_hp_px(r, g, b) || (r >= 0.68 && g <= 0.36 && b <= 0.36 && (r - g.max(b)) >= 0.30)
+            {
+                hits += 1;
+            }
+        }
+        (hits as f32 / HP_SCAN_COLS as f32).clamp(0.05, 1.0)
+    });
 
     // 头顶金色 skill_ready 菱形图标扫描（位于干员头顶上方 y0 - 0.65h .. y0 + 0.28h，严格亮金阈值防误检橙黄技力条）
     let crown_y0 = y0.saturating_sub((span_y * 65) / 100);
@@ -3060,8 +3461,11 @@ fn sample_tile_dense(
         yellow_hits,
         crown_gold_hits,
         red_hits,
+        coarse_red_hits,
         upper_red_hits,
         lower_red_hits,
+        cyan_hp_ratio,
+        red_hp_ratio,
     }
 }
 
@@ -4601,10 +5005,10 @@ mod tests {
             0,
             "gesture_busy bullet-time green overlay must NEVER hallucinate enemies via bg_diff"
         );
-        // 4 × 0.5s × 0.1 = 0.2 game seconds -> +0.2 DP
+        // 4 × 0.5s × 0.2 = 0.4 game seconds -> +0.4 DP
         assert!(
-            ((est.stats().dp_est - dp_before_bt) - 0.2).abs() < 1e-3,
-            "bullet-time must advance game clock at 0.1x, got delta={}",
+            ((est.stats().dp_est - dp_before_bt) - 0.4).abs() < 1e-3,
+            "bullet-time must advance game clock at 0.2x, got delta={}",
             est.stats().dp_est - dp_before_bt
         );
     }
@@ -4749,5 +5153,424 @@ mod tests {
         assert_eq!(map[0], Some(1), "阿米娅(20->18) 必须精确绑定到 p=1 而绝不误绑到 p=0(27费炎熔)");
         assert_eq!(map[6], Some(8), "苇草(10) 必须精确绑定到 p=8");
         assert!((est.squad_presets[0].cost - 18.0).abs() < 1e-3, "阿米娅预设费用应被实测底栏自动校准为 18");
+    }
+
+    #[test]
+    fn camera_settling_runs_normal_clock_suppresses_spatial_and_resets_prev_rgb() {
+        let mut est = BattleStateEstimator::new();
+        est.load_stage_preset(&synthetic_1_7_json()).unwrap();
+        let w = 640u32;
+        let h = 360u32;
+        let stride = (w as usize) * 4;
+        let layout = ScreenLayout::new(w, h).unwrap();
+        let dock = DockSpec::default();
+        let base_frame = vec![50u8; stride * (h as usize)];
+
+        // 预热 2 帧建立空地基线与 prev_tile_rgb
+        for _ in 0..2 {
+            let _ = est
+                .update_from_frame(&base_frame, w, h, stride, &layout, &dock, 0.25, None, &[], None)
+                .unwrap();
+        }
+        let proj = est.tile_projection().unwrap();
+
+        // 1) 相机回正期 (in_bullet_time=false, camera_settling=true)：
+        //    时钟必须按正常 1x（+0.5 DP）推进，同时彻底抑制亮色偏移帧的 bg_diff/敌军误检，并清除 has_prev_frame
+        let mut tilted_frame = base_frame.clone();
+        paint_rect(
+            &mut tilted_frame,
+            w,
+            h,
+            stride,
+            proj.tile_box(3, 5).unwrap(),
+            [220, 220, 220, 255],
+        );
+        est.set_motion_guards(false, true);
+        let dp_before = est.stats().dp_est;
+        let _ = est
+            .update_from_frame(&tilted_frame, w, h, stride, &layout, &dock, 0.50, None, &[], None)
+            .unwrap();
+        assert!(
+            ((est.stats().dp_est - dp_before) - 0.50).abs() < 1e-4,
+            "camera_settling must advance clock at normal 1x, got {}",
+            est.stats().dp_est - dp_before
+        );
+        assert_eq!(
+            est.stats().active_enemies,
+            0,
+            "camera_settling must suppress spatial bg_diff enemy hallucinations"
+        );
+        assert!(!est.has_prev_frame, "camera_settling must invalidate prev_tile_rgb");
+
+        // 2) 回正结束后首帧：即使存在中等亮度变化（bg_diff ∈ [0.30, 0.44]），因 has_prev_frame 已清零 -> motion_diff==0，
+        //    绝不因拖拽前过期 prev_tile_rgb 触发假运动爆发！
+        est.set_motion_guards(false, false);
+        let mut slight_shift = base_frame.clone();
+        // L1 RGB 差约 3 * 30 / 255 = 0.353（>= 0.30 且 < 0.45，仅在 motion_diff >= 0.08 时才会触发误报）
+        paint_rect(
+            &mut slight_shift,
+            w,
+            h,
+            stride,
+            proj.tile_box(3, 5).unwrap(),
+            [80, 80, 80, 255],
+        );
+        let _ = est
+            .update_from_frame(&slight_shift, w, h, stride, &layout, &dock, 0.25, None, &[], None)
+            .unwrap();
+        assert_eq!(
+            est.stats().active_enemies,
+            0,
+            "first frame after settling must have motion_diff=0 and never burst false enemies"
+        );
+        assert!(est.has_prev_frame);
+    }
+
+    #[test]
+    fn deploy_cost_escalation_and_no_double_deduction_on_post_lift_ocr() {
+        let mut est = BattleStateEstimator::new();
+        let mut presets = SquadSlotPreset::standard_8op_defaults();
+        presets[0].cost = 9.0;  // 9 -> 13 -> 18
+        presets[1].cost = 10.0; // 10 -> 15 -> 20
+        presets[2].cost = 11.0; // 11 -> 16 -> 22
+        presets[3].cost = 15.0; // 15 -> 22 -> 30
+        est.set_squad_presets(presets);
+        est.load_stage_preset(&synthetic_1_7_json()).unwrap();
+
+        // 验证 1.0x / 1.5x(floor) / 2.0x 标准明日方舟再部署加费曲线
+        assert_eq!(est.effective_deploy_cost(0), 9.0);
+        assert_eq!(est.effective_deploy_cost(1), 10.0);
+        assert_eq!(est.effective_deploy_cost(2), 11.0);
+        assert_eq!(est.effective_deploy_cost(3), 15.0);
+
+        est.set_wall_time_ms(10_000);
+        // >15 单帧跳变需连续 2 帧一致读数确认（从默认 10.0 校准至 40.0）
+        assert!(!est.set_ocr_dp_at(40.0, 9_400));
+        assert!(est.set_ocr_dp_at(40.0, 9_500));
+
+        // 第 1 次部署 slot 0（lift=10000，最近 OCR=9500 < 10000）-> 正常扣 9 费 -> 31.0，计数升至 1（下次 13 费）
+        est.on_deploy_confirmed_at(0, 10_000);
+        assert!((est.stats().dp_est - 31.0).abs() < 1e-4);
+        assert_eq!(est.effective_deploy_cost(0), 13.0);
+
+        // 撤退 slot 0 -> 返还 floor(9 * 0.5) = 4 -> 35.0
+        est.on_retreat_confirmed(0);
+        assert!((est.stats().dp_est - 35.0).abs() < 1e-4);
+
+        // 第 2 次部署 slot 0（lift=12000），但 post-lift OCR 于 t=12100 已读到扣过 13 费的 22.0 DP！
+        assert!(est.set_ocr_dp_at(22.0, 12_100));
+        est.on_deploy_confirmed_at(0, 12_000);
+        assert!(
+            (est.stats().dp_est - 22.0).abs() < 1e-4,
+            "post-lift OCR must prevent double deduction, got {}",
+            est.stats().dp_est
+        );
+        // 部署次数仍须递增至 2（第 3 次部署变为 2.0x = 18 费）
+        assert_eq!(est.effective_deploy_cost(0), 18.0);
+
+        // 第 3 次部署（lift=15000 > last_ocr=12100）-> 扣 18 费 -> 4.0，且之后封顶 2.0x = 18
+        est.on_deploy_confirmed_at(0, 15_000);
+        assert!((est.stats().dp_est - 4.0).abs() < 1e-4);
+        assert_eq!(est.effective_deploy_cost(0), 18.0);
+
+        // 同步验证 10->15->20, 11->16->22, 15->22->30
+        for (slot, c1, c2) in [(1usize, 15.0, 20.0), (2, 16.0, 22.0), (3, 22.0, 30.0)] {
+            est.on_deploy_confirmed_at(slot as u8, 20_000);
+            assert_eq!(est.effective_deploy_cost(slot), c1);
+            est.on_deploy_confirmed_at(slot as u8, 21_000);
+            assert_eq!(est.effective_deploy_cost(slot), c2);
+        }
+
+        // 重置关卡后全部恢复 1.0x 基础费用
+        est.reset_for_trial(true);
+        assert_eq!(est.effective_deploy_cost(0), 9.0);
+        assert_eq!(est.effective_deploy_cost(3), 15.0);
+    }
+
+    #[test]
+    fn ocr_hud_populates_glob_ratios_and_debounces_ev_leak_monotonically() {
+        let mut est = BattleStateEstimator::new();
+        est.set_model_version(CombatModelVersion::V11);
+        est.load_stage_preset(&synthetic_1_7_json()).unwrap();
+        let w = 640u32;
+        let h = 360u32;
+        let stride = (w as usize) * 4;
+        let layout = ScreenLayout::new(w, h).unwrap();
+        let dock = DockSpec::default();
+        let frame = vec![44u8; stride * (h as usize)];
+
+        // 注入击杀 12/40，单帧生命噪声 3 -> 2（绝不立即触发 EV_LEAK）
+        est.set_ocr_hud_at(Some(12), Some(40), Some(2), 1_000);
+        assert_eq!(est.confirmed_life, 3);
+        assert!(est.visual_events.is_empty());
+
+        // 恢复为 3 -> 清除暂存掉血
+        est.set_ocr_hud_at(Some(12), Some(40), Some(3), 1_500);
+        assert_eq!(est.confirmed_life, 3);
+        assert!(est.visual_events.is_empty());
+
+        // 非单调抖动 3 -> 1 -> 2：第 2 帧回升大于前值，重新从 streak=1 计数，仍不触发
+        est.set_ocr_hud_at(Some(15), Some(40), Some(1), 2_000);
+        est.set_ocr_hud_at(Some(15), Some(40), Some(2), 2_500);
+        assert_eq!(est.confirmed_life, 3);
+        assert!(est.visual_events.is_empty());
+
+        // 连续第 2 帧一致读数 2 -> 确认漏怪！confirmed_life=2 并推入 EV_LEAK 归因至蓝门 (3, 0)
+        est.set_ocr_hud_at(Some(20), Some(40), Some(2), 3_000);
+        assert_eq!(est.confirmed_life, 2);
+        assert_eq!(est.visual_events.len(), 1);
+        assert_eq!(est.visual_events[0].ev_type, EV_LEAK);
+        assert_eq!((est.visual_events[0].r, est.visual_events[0].c), (3, 0));
+
+        let CombatObsView::V11(b) = est.update_from_frame_versioned(
+            &frame,
+            w,
+            h,
+            stride,
+            &layout,
+            &dock,
+            0.25,
+            None,
+            &[],
+            None,
+            &[false; V7_SQUAD_SLOTS],
+            true,
+        ) else {
+            panic!("expected V11");
+        };
+        assert!((b.glob[2] - (2.0 / 3.0)).abs() < 1e-4, "glob[2] life_ratio");
+        assert!((b.glob[3] - 0.5).abs() < 1e-4, "glob[3] kills_ratio=20/40");
+        assert!((b.glob[4] - (1.0 / 3.0)).abs() < 1e-4, "glob[4] leaks_ratio=1/3");
+        assert!((b.glob[8] - 0.5).abs() < 1e-4, "glob[8] rem_wave=1-kills_ratio");
+    }
+
+    #[test]
+    fn native_540p_horizontal_hp_scan_eliminates_jitter_and_undamaged_enemy_defaults_to_full_hp() {
+        let mut est = BattleStateEstimator::new();
+        est.set_model_version(CombatModelVersion::V11);
+        est.load_stage_preset(&synthetic_1_7_json()).unwrap();
+        let w = 1200u32;
+        let h = 540u32;
+        let stride = (w as usize) * 4;
+        let layout = ScreenLayout::new(w, h).unwrap();
+        let dock = DockSpec::default();
+        let base = vec![44u8; stride * (h as usize)];
+
+        let mut tracked = [None; V7_SQUAD_SLOTS];
+        tracked[0] = Some(TrackedDeploy {
+            row: 3,
+            col: 5,
+            dir: CombatDirection::Right,
+            deploy_seq: 1,
+        });
+
+        // 预热 2 帧空场建立空地基线与 540p 精确投影表（先不挂 tracked，避免默认满血 1.0 误算成首次 50% 血条的掉血）
+        for _ in 0..2 {
+            let _ = est.update_from_frame_versioned(
+                &base, w, h, stride, &layout, &dock, 0.25, Some(20.0), &[], None,
+                &[false; V7_SQUAD_SLOTS], false,
+            );
+        }
+        let proj = est.tile_projection().unwrap();
+        let ally_rect = proj.tile_box(3, 5).unwrap();
+        let foe_bar_rect = proj.tile_box(3, 7).unwrap();
+        let foe_unhurt_rect = proj.tile_box(3, 8).unwrap();
+
+        let paint_thin_bar = |buf: &mut [u8], tile: NormRect, y_px_offset: isize, fill_frac: f32, rgba_px: [u8; 4]| {
+            let tx0 = (tile.x0 * w as f32).floor() as usize;
+            let tx1 = (tile.x1 * w as f32).ceil() as usize;
+            let ty0 = (tile.y0 * h as f32).floor() as usize;
+            let ty1 = (tile.y1 * h as f32).ceil() as usize;
+            let sx = tx1 - tx0;
+            let sy = ty1 - ty0;
+            let bx0 = tx0 + (sx * 15) / 100;
+            let bx1 = tx0 + (sx * 85) / 100;
+            let fill_x1 = bx0 + (((bx1 - bx0) as f32) * fill_frac).round() as usize;
+            let by0 = ((ty0 + (sy * 75) / 100) as isize + y_px_offset).clamp(0, (h - 3) as isize) as usize;
+            for py in by0..(by0 + 3).min(h as usize) {
+                let row = py * stride;
+                for px in bx0..fill_x1.min(w as usize) {
+                    buf[row + px * 4..row + px * 4 + 4].copy_from_slice(&rgba_px);
+                }
+            }
+        };
+
+        // 连续 3 帧让 3px 细青蓝血条（50% 宽度）垂直抖动 0px -> +1px -> -1px：
+        // y_step=1 峰值行 20 列扫描必须保持恒定 ~0.50 且零远程受击误报！
+        let mut hps = Vec::new();
+        for dy in [0isize, 1, -1] {
+            let mut f = base.clone();
+            paint_thin_bar(&mut f, ally_rect, dy, 0.50, [30, 210, 240, 255]);
+            // 在 (3,7) 绘制 40% 宽度 3px 红血条
+            paint_thin_bar(&mut f, foe_bar_rect, dy, 0.40, [240, 30, 30, 255]);
+            // 在 (3,8) 绘制无红血条的新出现满血敌军（纯高对比灰白前景，bg_diff >= 0.45 且 red_hits == 0）
+            paint_rect(&mut f, w, h, stride, foe_unhurt_rect, [190, 190, 190, 255]);
+
+            let CombatObsView::V11(b) = est.update_from_frame_versioned(
+                &f, w, h, stride, &layout, &dock, 0.25, Some(20.0), &tracked, None,
+                &[false; V7_SQUAD_SLOTS], true,
+            ) else {
+                panic!("expected V11");
+            };
+            let ally_idx = 3 * V7_GRID_W_PAD + 5;
+            let foe_bar_idx = 3 * V7_GRID_W_PAD + 7;
+            let foe_unhurt_idx = 3 * V7_GRID_W_PAD + 8;
+            hps.push(b.grid[12 * V7_TILES_PAD + ally_idx]);
+            assert_eq!(
+                b.grid[36 * V7_TILES_PAD + ally_idx],
+                0.0,
+                "±1px vertical bar shift must NEVER spam ranged_threat_tile"
+            );
+            let red_hp = b.grid[17 * V7_TILES_PAD + foe_bar_idx];
+            assert!(
+                (red_hp - 0.40).abs() <= 0.08,
+                "40% red bar must measure ~0.40, got {red_hp}"
+            );
+            let unhurt_hp = b.grid[17 * V7_TILES_PAD + foe_unhurt_idx];
+            assert!(
+                (unhurt_hp - 1.0).abs() < 1e-4,
+                "undamaged enemy with red_hits<2 must default to hp_r=1.0, got {unhurt_hp}"
+            );
+        }
+        for hp in &hps {
+            assert!((*hp - 0.50).abs() <= 0.06, "50% cyan bar must measure ~0.50, got {hp}");
+        }
+        assert!(
+            (hps[0] - hps[1]).abs() < 1e-4 && (hps[1] - hps[2]).abs() < 1e-4,
+            "±1px shift must produce zero HP jitter: {hps:?}"
+        );
+    }
+
+    #[test]
+    fn is_blocked_checks_4_neighbors_walkable_melee_and_ignores_highground_and_zero_block() {
+        let mut est = BattleStateEstimator::new();
+        est.set_model_version(CombatModelVersion::V11);
+        let mut presets = SquadSlotPreset::standard_8op_defaults();
+        // slot 0: 地面近战 block_cnt=2；slot 1: 地面近战 block_cnt=0；slot 2: 高台远程 block_cnt=1
+        presets[0].is_melee = true;
+        presets[0].block_cnt = 2.0;
+        presets[1].is_melee = true;
+        presets[1].is_ranged = false;
+        presets[1].block_cnt = 0.0;
+        presets[2].is_melee = false;
+        presets[2].is_ranged = true;
+        presets[2].block_cnt = 1.0;
+        est.set_squad_presets(presets);
+        est.load_stage_preset(&synthetic_1_7_json()).unwrap();
+
+        let w = 640u32;
+        let h = 360u32;
+        let stride = (w as usize) * 4;
+        let layout = ScreenLayout::new(w, h).unwrap();
+        let dock = DockSpec::default();
+        let mut frame = vec![44u8; stride * (h as usize)];
+
+        let _ = est.update_from_frame_versioned(
+            &frame, w, h, stride, &layout, &dock, 0.25, Some(20.0), &[], None,
+            &[false; V7_SQUAD_SLOTS], false,
+        );
+        let proj = est.tile_projection().unwrap();
+        // 敌人在地面路 (3, 6)
+        paint_rect(&mut frame, w, h, stride, proj.tile_box(3, 6).unwrap(), [240, 30, 30, 255]);
+        let foe_idx = 3 * V7_GRID_W_PAD + 6;
+
+        // 1) 邻格 (4, 6) 为高台远程干员（height=1）+ 邻格 (3, 5) 为 0 阻挡干员 -> 必须 is_blocked = 0.0！
+        let mut tracked_unblocked = [None; V7_SQUAD_SLOTS];
+        tracked_unblocked[2] = Some(TrackedDeploy {
+            row: 4,
+            col: 6,
+            dir: CombatDirection::Down,
+            deploy_seq: 1,
+        });
+        tracked_unblocked[1] = Some(TrackedDeploy {
+            row: 3,
+            col: 5,
+            dir: CombatDirection::Right,
+            deploy_seq: 2,
+        });
+        let CombatObsView::V11(b0) = est.update_from_frame_versioned(
+            &frame, w, h, stride, &layout, &dock, 0.25, Some(20.0), &tracked_unblocked, None,
+            &[false; V7_SQUAD_SLOTS], true,
+        ) else {
+            panic!("expected V11");
+        };
+        assert_eq!(
+            b0.grid[19 * V7_TILES_PAD + foe_idx],
+            0.0,
+            "highground ranged ally and 0-block melee op must NEVER mark enemy as blocked"
+        );
+
+        // 2) 邻格 (3, 5) 换成地面近战 block_cnt=2 干员 -> 必须 is_blocked = 1.0！
+        let mut tracked_blocked_h = [None; V7_SQUAD_SLOTS];
+        tracked_blocked_h[0] = Some(TrackedDeploy {
+            row: 3,
+            col: 5,
+            dir: CombatDirection::Right,
+            deploy_seq: 1,
+        });
+        let CombatObsView::V11(b1) = est.update_from_frame_versioned(
+            &frame, w, h, stride, &layout, &dock, 0.25, Some(20.0), &tracked_blocked_h, None,
+            &[false; V7_SQUAD_SLOTS], true,
+        ) else {
+            panic!("expected V11");
+        };
+        assert_eq!(
+            b1.grid[19 * V7_TILES_PAD + foe_idx],
+            1.0,
+            "adjacent walkable melee blocker (left) must mark enemy as blocked"
+        );
+
+        // 3) 垂直 4-邻接测试：敌人移到 (3, 3)，地面近战放于下方可行走格 (2, 3)（或上方 (4, 3)）-> 同样必须 is_blocked = 1.0！
+        // 在 synthetic_1_7_json 中，检查哪一列上下相邻均为地面：r=2,3 需看 synthetic_1_7_json 地图布局；
+        // 直接把 (2, 6) 设为 walkable？改为同格 (3, 6) 与右邻 (3, 7) 以及动态构造含南北通道的关卡测试垂直 4-邻接！
+        let vertical_stage = r#"{
+            "schema_version": 1,
+            "stage_code": "V-TEST",
+            "rows": 5,
+            "cols": 5,
+            "row_origin": "bottom_up",
+            "view": [0.0, -5.6, -8.9],
+            "view_side": [0.8, -6.1, -9.8],
+            "initial_dp": 20.0,
+            "dp_rate_per_sec": 1.0,
+            "deploy_limit": 8,
+            "life_points": 3,
+            "tiles": [
+                {"row": 1, "col": 2, "height": 0, "buildable": "none", "tile_key": "tile_end"},
+                {"row": 2, "col": 2, "height": 0, "buildable": "melee", "tile_key": "tile_road"},
+                {"row": 3, "col": 2, "height": 0, "buildable": "melee", "tile_key": "tile_road"},
+                {"row": 4, "col": 2, "height": 0, "buildable": "none", "tile_key": "tile_start"},
+                {"row": 3, "col": 1, "height": 1, "buildable": "ranged", "tile_key": "tile_wall"}
+            ]
+        }"#;
+        est.load_stage_preset(vertical_stage).unwrap();
+        let mut vframe = vec![44u8; stride * (h as usize)];
+        let _ = est.update_from_frame_versioned(
+            &vframe, w, h, stride, &layout, &dock, 0.25, Some(20.0), &[], None,
+            &[false; V7_SQUAD_SLOTS], false,
+        );
+        let vproj = est.tile_projection().unwrap();
+        paint_rect(&mut vframe, w, h, stride, vproj.tile_box(3, 2).unwrap(), [240, 30, 30, 255]);
+        let vfoe_idx = 3 * V7_GRID_W_PAD + 2;
+
+        // 南向邻格 (2, 2) 放置地面近战 block_cnt=2 干员 -> 4-邻接垂直阻挡生效！
+        let mut tracked_v = [None; V7_SQUAD_SLOTS];
+        tracked_v[0] = Some(TrackedDeploy {
+            row: 2,
+            col: 2,
+            dir: CombatDirection::Up,
+            deploy_seq: 1,
+        });
+        let CombatObsView::V11(bv) = est.update_from_frame_versioned(
+            &vframe, w, h, stride, &layout, &dock, 0.25, Some(20.0), &tracked_v, None,
+            &[false; V7_SQUAD_SLOTS], true,
+        ) else {
+            panic!("expected V11");
+        };
+        assert_eq!(
+            bv.grid[19 * V7_TILES_PAD + vfoe_idx],
+            1.0,
+            "4-connected vertical walkable melee neighbor must mark enemy as blocked"
+        );
     }
 }

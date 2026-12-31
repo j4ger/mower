@@ -90,8 +90,12 @@ class CaptureService : Service() {
     private var screenOff = false
     private var targetBackgrounded = false
     private var combatFailSafeLatched = false
-    /** 战斗态短滞回计数：技能特效/子弹时间导致单帧误判 home/null 时防重置，明确结算页或高危仍 1 帧即时退场。 */
+    /** 战斗态短滞回计数：技能特效/子弹时间导致单帧误判时防重置，明确结算页或高危仍 1 帧即时退场。 */
     private var combatBattleGraceFrames = 0
+    /** 战斗中连续黑屏帧计数（luma < 0.06）：>=2 帧判定为放弃/重启切场，下次入战干净 resync(true)。 */
+    private var combatConsecBlackFrames = 0
+    /** 战斗内暂停界面保态冻结标记（避免暂停把已部署站位与空地基线清空）。 */
+    private var combatPausedInBattle = false
     /** 作战 AI 异步 OCR 节流状态（严格按 screen_epoch 防过期，零阻塞 4 FPS 捕获循环）。 */
     private var lastCombatStageScanEpoch = -1L
     private var lastCombatSquadScanEpoch = -1L
@@ -856,6 +860,9 @@ class CaptureService : Service() {
         surfaceAttached = true
         interactivePaused = false
         combatFailSafeLatched = false
+        combatBattleGraceFrames = 0
+        combatConsecBlackFrames = 0
+        combatPausedInBattle = false
         a11yWasDown = MowerAccessibilityService.instance == null
         screenOff = !isScreenUnlockedAndInteractive()
         targetBackgrounded = false
@@ -1216,42 +1223,84 @@ class CaptureService : Service() {
                 }
 
                 val lastHudPresent = combatDriver?.isLastBattleHudPresent() == true
+                val wasInBattle = combatDriver?.isInActiveBattle() == true
+                val gestureBusy = MowerAccessibilityService.instance?.isCombatGestureBusy() == true
+                val frameLuma = sampleCenterFrameLuma(rgba, fw, fh)
+                val isBlackFrame = frameLuma < COMBAT_BLACK_FRAME_LUMA
+                combatConsecBlackFrames = if (isBlackFrame) combatConsecBlackFrames + 1 else 0
+                val isBlackScreenExit = combatConsecBlackFrames >= 2
                 val isDefinitiveNonBattle = detectedScreen != null && detectedScreen in COMBAT_DEFINITIVE_EXIT_SCREENS
+                val activeRect = detectActiveViewport(rgba, fw, fh)
+                val hudPresentNow = if (!isBlackFrame) probeBattleHudLite(rgba, fw, fh, activeRect) else false
 
-                // H7 双层门控：
-                // 1) 手势门控（0 帧）：任何已知非战斗页立刻禁发手势，结算页零盲点；
-                // 2) 会话滞回：明确结算/编队页 1 帧退场；异常跳变（如技能闪光误判 home）在 battleHudPresent 为真时最多保活 4 帧。
-                val inBattle = when {
+                // 战斗态 / 暂停保态 / 明确退场状态机：
+                // 1) 高危红线 / 明确结算/放弃/切图 / 连续 >=2 帧黑屏：立刻退场并要求下次入战 resync(true)；
+                // 2) 战斗中弹出暂停界面（battle_pause 或 UNKNOWN 且 HUD 消失非黑屏）：冻结时钟与推理，保留站位与基线；
+                // 3) 手势门控（0 帧）：仅 battle_running 或演习态（detectedScreen==null && hudPresentNow）允许发射手势。
+                var inBattle = false
+                var battlePaused = false
+                var definitiveExit = false
+                when {
                     externalDanger -> {
                         combatBattleGraceFrames = 0
-                        false
+                        combatPausedInBattle = false
+                        definitiveExit = true
+                    }
+                    isDefinitiveNonBattle || isBlackScreenExit -> {
+                        combatBattleGraceFrames = 0
+                        combatPausedInBattle = false
+                        definitiveExit = true
+                    }
+                    wasInBattle && isBlackFrame -> {
+                        // 单帧黑屏（第 1 帧）先冻结不重置；若下一帧继续黑屏则由 isBlackScreenExit 触发彻底重置
+                        inBattle = true
+                        battlePaused = true
                     }
                     detectedScreen == "battle_running" -> {
                         combatBattleGraceFrames = 4
-                        true
+                        combatPausedInBattle = false
+                        inBattle = true
                     }
-                    isDefinitiveNonBattle -> {
-                        combatBattleGraceFrames = 0
-                        false
+                    wasInBattle && detectedScreen == "battle_pause" -> {
+                        combatPausedInBattle = true
+                        inBattle = true
+                        battlePaused = true
                     }
-                    detectedScreen == null && combatBattleGraceFrames > 0 -> {
-                        // 演习模式红标/1X 按钮/子弹时间暗屏常使 UiEncoder 输出 null，保持战斗态直至明确退场或高危熔断
-                        true
+                    wasInBattle && combatPausedInBattle -> {
+                        if (detectedScreen == null && hudPresentNow) {
+                            // 演习/特殊顶标导致解除暂停后 UiEncoder 输出 null，但实时战斗 HUD 已重新出现 -> 无缝恢复
+                            combatPausedInBattle = false
+                            combatBattleGraceFrames = 4
+                            inBattle = true
+                        } else {
+                            inBattle = true
+                            battlePaused = true
+                        }
                     }
-                    combatBattleGraceFrames > 1 && lastHudPresent -> {
-                        combatBattleGraceFrames -= 1
-                        true
+                    wasInBattle -> {
+                        if (gestureBusy || (detectedScreen == null && hudPresentNow)) {
+                            // 子弹时间压暗或演习红标/1X 按钮使 UiEncoder 输出 null，但战斗仍在进行
+                            if (hudPresentNow) combatBattleGraceFrames = 4
+                            inBattle = true
+                        } else if (combatBattleGraceFrames > 1 && lastHudPresent && hudPresentNow) {
+                            combatBattleGraceFrames -= 1
+                            inBattle = true
+                        } else {
+                            // 未命中任何明确退场页且非黑屏，HUD 已消失 -> 视为暂停/覆盖弹窗，保态冻结而不清零状态
+                            combatPausedInBattle = true
+                            inBattle = true
+                            battlePaused = true
+                        }
                     }
                     else -> {
                         combatBattleGraceFrames = 0
-                        false
+                        combatPausedInBattle = false
                     }
                 }
-                val allowGestures = !externalDanger && inBattle && (
+                val allowGestures = !externalDanger && inBattle && !battlePaused && (
                     detectedScreen == "battle_running" ||
-                        (detectedScreen == null && lastHudPresent)
+                        (detectedScreen == null && (hudPresentNow || lastHudPresent))
                     )
-                val gestureBusy = MowerAccessibilityService.instance?.isCombatGestureBusy() == true
 
                 combatDriver?.onFrame(
                     rgba = rgba,
@@ -1263,15 +1312,18 @@ class CaptureService : Service() {
                     detectedScreen = detectedScreen,
                     gestureBusy = gestureBusy,
                     allowGestures = allowGestures,
+                    battlePaused = battlePaused,
+                    definitiveExit = definitiveExit,
                 )
 
-                // 低频后台提交异步 OCR（严格非阻塞，绝不拖慢 4 FPS 主循环与高危熔断）
-                if (!externalDanger && dw != null) {
+                // 低频后台提交异步 OCR（严格非阻塞，暂停期间不提交战斗 HUD OCR 且不重置 t=0 底栏状态）
+                if (!externalDanger && dw != null && !battlePaused) {
                     maybeSubmitCombatOcr(
                         dw = dw,
                         rgba = rgba,
                         width = fw,
                         height = fh,
+                        activeRect = activeRect,
                         nowMonoMs = captured.monoMs,
                         detectedScreen = detectedScreen,
                         inBattle = inBattle,
@@ -1612,21 +1664,27 @@ class CaptureService : Service() {
         val service = MowerAccessibilityService.instance
         if (service == null) {
             if (!effectiveDryRun) {
+                combatDriver?.onGestureCancelled()
                 onAccessibilityUnavailable("combat(${steps.size} steps)")
             }
             return
         }
-        service.dispatchCombatSteps(
+        val accepted = service.dispatchCombatSteps(
             steps = steps,
             meta = viewportMeta,
             dryRun = effectiveDryRun,
             logDryRun = state.combatLogDryRunGestures,
         )
+        // 若主动接管手势被执行器拒绝（冷却/坐标/忙冲突），立刻清零 Rust 侧子弹时间与相机回正锁，避免空等 ~700ms
+        if (!effectiveDryRun && !accepted) {
+            combatDriver?.onGestureCancelled()
+        }
     }
 
     /** 非致命手势取消（模式切换、离战边沿、后端热重建）：只取消在途手势，绝不锁存 FAIL_SAFE。 */
     private fun handleCombatCancelGesturesOnly(reason: String) {
         MowerAccessibilityService.instance?.cancelPendingGestures(reason)
+        combatDriver?.onGestureCancelled()
         Log.i(TAG, "Combat gestures cancelled (non-fatal): $reason")
     }
 
@@ -1908,6 +1966,55 @@ class CaptureService : Service() {
                         Log.i(TAG, "Combat squad OCR returned 0 matched ops (lines=${batch.lines.size}): $preview")
                     }
                 }
+                "combat_hud" -> {
+                    var parsedDp: Float? = null
+                    var parsedKills: Int? = null
+                    var parsedTotal: Int? = null
+                    var parsedLife: Int? = null
+                    for (line in batch.lines) {
+                        val txt = line.text.trim()
+                        if (txt.isEmpty()) continue
+                        when (line.tag) {
+                            "dp" -> {
+                                if (line.score >= 0.85f && txt.matches(COMBAT_DP_REGEX)) {
+                                    val dp = txt.toIntOrNull()
+                                    if (dp != null && dp in 0..99) {
+                                        parsedDp = dp.toFloat()
+                                    }
+                                }
+                            }
+                            "kills" -> {
+                                if (line.score >= 0.70f) {
+                                    val m = COMBAT_KILLS_REGEX.find(txt)
+                                    val k = m?.groupValues?.getOrNull(1)?.toIntOrNull()
+                                    val tot = m?.groupValues?.getOrNull(2)?.toIntOrNull()
+                                    if (k != null && tot != null && tot in 1..999 && k in 0..tot) {
+                                        parsedKills = k
+                                        parsedTotal = tot
+                                    }
+                                }
+                            }
+                            "life" -> {
+                                if (line.score >= 0.75f) {
+                                    val m = COMBAT_LIFE_REGEX.find(txt)
+                                    val lf = m?.groupValues?.getOrNull(1)?.toIntOrNull()
+                                    if (lf != null && lf in 0..99) {
+                                        parsedLife = lf
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (parsedDp != null || parsedKills != null || parsedLife != null) {
+                        combatDriver?.setOcrHudAt(
+                            dp = parsedDp,
+                            kills = parsedKills,
+                            totalEnemies = parsedTotal,
+                            life = parsedLife,
+                            capturedAtMs = batch.capturedAtMs.toLong(),
+                        )
+                    }
+                }
                 "combat_dp" -> {
                     val line = batch.lines.firstOrNull() ?: continue
                     if (line.score < 0.85f) continue
@@ -1954,6 +2061,7 @@ class CaptureService : Service() {
         rgba: ByteArray,
         width: Int,
         height: Int,
+        activeRect: ActiveRect,
         nowMonoMs: Long,
         detectedScreen: String?,
         inBattle: Boolean,
@@ -1964,7 +2072,7 @@ class CaptureService : Service() {
 
         // 1) 关卡详情页：每 epoch 1 次自动识别关卡号并热切关卡预设
         if (!inBattle && detectedScreen == "stage_detail" && epoch != lastCombatStageScanEpoch) {
-            val rois = buildStageCodeRois(width, height)
+            val rois = buildStageCodeRois(width, height, activeRect)
             if (dw.submitOcrBatch(rgba, width, height, "combat_stage", rois, nowMonoMs)) {
                 lastCombatStageScanEpoch = epoch
             }
@@ -2004,14 +2112,14 @@ class CaptureService : Service() {
         }
 
         // 3) 战斗开局 t=0（等战斗 HUD 亮起后按每局最多 4 次重试，避免切场过渡帧或单帧失焦吞掉 1-shot）：
-        //    批扫底栏 12 卡右上角真实 DP 数字用于高精度二分图绑定
+        //    批扫底栏 12 卡右上角真实 DP 数字用于高精度二分图绑定（自动扣除信箱/挖孔黑边）
         val hudReady = combatDriver?.isLastBattleHudPresent() == true
         if (inBattle && hudReady && !gestureBusy && !combatDockCostsDone &&
             combatDockCostsAttempts < 4 &&
             nowMonoMs - lastCombatDockCostsMonoMs >= 1_500L &&
             detectedScreen == "battle_running"
         ) {
-            val dockRois = buildBattleDockCostRois(width, height)
+            val dockRois = buildBattleDockCostRois(width, height, activeRect)
             if (dockRois.isNotEmpty() &&
                 dw.submitOcrBatch(rgba, width, height, "combat_dock_costs", dockRois, nowMonoMs)
             ) {
@@ -2021,13 +2129,164 @@ class CaptureService : Service() {
             }
         }
 
-        // 4) 战斗中（非手势子弹时间）：1 Hz 轻量单 ROI 识别右下角纯 DP 数字（避开 ◆ 图标）
+        // 4) 战斗中（非手势子弹时间）：1 Hz 单批合并识别 DP + 顶栏击杀(XX/YY) + 目标生命(N)，
+        //    严格遵守 OcrWorker MAX_IN_FLIGHT=2 预算且全部 ROI 均按非黑边有效视口 activeRect 投影。
         if (inBattle && !gestureBusy && nowMonoMs - lastCombatDpOcrMonoMs >= COMBAT_DP_OCR_INTERVAL_MS) {
-            val dpRoi = buildBattleDpRoi(width, height)
-            if (dw.submitOcrBatch(rgba, width, height, "combat_dp", listOf(dpRoi), nowMonoMs)) {
+            val hudRois = buildBattleHudRois(width, height, activeRect)
+            if (hudRois.isNotEmpty() &&
+                dw.submitOcrBatch(rgba, width, height, "combat_hud", hudRois, nowMonoMs)
+            ) {
                 lastCombatDpOcrMonoMs = nowMonoMs
             }
         }
+    }
+
+    /** 帧内去除四周纯黑信箱/刘海黑边后的有效游戏视口矩形（与 Rust `detect_active_viewport` 算法同构）。 */
+    private data class ActiveRect(val x0: Int, val y0: Int, val w: Int, val h: Int)
+
+    /** 零分配探测 RGBA 帧四周纯黑信箱黑边，避免 Waydroid/挖孔屏把战斗 OCR 裁切偏移进黑边内。 */
+    private fun detectActiveViewport(rgba: ByteArray, w: Int, h: Int): ActiveRect {
+        if (w < 64 || h < 64) return ActiveRect(0, 0, w, h)
+        val stride = w * 4
+        if (rgba.size < h * stride) return ActiveRect(0, 0, w, h)
+
+        fun isBlackRow(y: Int): Boolean {
+            val rowOff = y * stride
+            val margin = w / 16
+            val span = (w - 2 * margin).coerceAtLeast(1)
+            for (i in 0 until 16) {
+                val x = (margin + (i * span) / 16).coerceAtMost(w - 1)
+                val off = rowOff + x * 4
+                if ((rgba[off].toInt() and 0xFF) > 4 ||
+                    (rgba[off + 1].toInt() and 0xFF) > 4 ||
+                    (rgba[off + 2].toInt() and 0xFF) > 4
+                ) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        fun isBlackCol(x: Int, yLo: Int, yHi: Int): Boolean {
+            val span = (yHi - yLo).coerceAtLeast(1)
+            for (i in 0 until 12) {
+                val y = (yLo + (i * span) / 12).coerceAtMost(h - 1)
+                val off = y * stride + x * 4
+                if ((rgba[off].toInt() and 0xFF) > 4 ||
+                    (rgba[off + 1].toInt() and 0xFF) > 4 ||
+                    (rgba[off + 2].toInt() and 0xFF) > 4
+                ) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        val maxCropY = (h * 35) / 100
+        var top = 0
+        while (top < maxCropY && isBlackRow(top)) top++
+        var bot = h
+        val minBot = (h - maxCropY).coerceAtLeast(0)
+        while (bot > minBot && bot > top + 1 && isBlackRow(bot - 1)) bot--
+
+        val maxCropX = (w * 35) / 100
+        var left = 0
+        while (left < maxCropX && isBlackCol(left, top, bot)) left++
+        var right = w
+        val minRight = (w - maxCropX).coerceAtLeast(0)
+        while (right > minRight && right > left + 1 && isBlackCol(right - 1, top, bot)) right--
+
+        val aw = (right - left).coerceAtLeast(0)
+        val ah = (bot - top).coerceAtLeast(0)
+        val cropped = left + (w - right) + top + (h - bot)
+        return if (cropped >= 4 && aw * 100 >= w * 60 && ah * 100 >= h * 60) {
+            ActiveRect(left, top, aw, ah)
+        } else {
+            ActiveRect(0, 0, w, h)
+        }
+    }
+
+    /** 轻量 4×4 采样画面中心区域亮度 `[0.0, 1.0]`（与 Rust `estimator.rs` 黑屏切场门控同源）。 */
+    private fun sampleCenterFrameLuma(rgba: ByteArray, w: Int, h: Int): Float {
+        if (w < 8 || h < 8) return 0f
+        val stride = w * 4
+        if (rgba.size < h * stride) return 0f
+        val x0 = (w * 0.15f).toInt().coerceIn(0, w - 1)
+        val x1 = (w * 0.85f).toInt().coerceIn(x0 + 1, w)
+        val y0 = (h * 0.20f).toInt().coerceIn(0, h - 1)
+        val y1 = (h * 0.80f).toInt().coerceIn(y0 + 1, h)
+        val sx = x1 - x0
+        val sy = y1 - y0
+        var sum = 0f
+        val n = 4
+        for (iy in 0 until n) {
+            val py = (y0 + (iy * sy + sy / 2) / n).coerceAtMost(y1 - 1)
+            val rowOff = py * stride
+            for (ix in 0 until n) {
+                val px = (x0 + (ix * sx + sx / 2) / n).coerceAtMost(x1 - 1)
+                val off = rowOff + px * 4
+                val r = (rgba[off].toInt() and 0xFF) / 255f
+                val g = (rgba[off + 1].toInt() and 0xFF) / 255f
+                val b = (rgba[off + 2].toInt() and 0xFF) / 255f
+                sum += 0.299f * r + 0.587f * g + 0.114f * b
+            }
+        }
+        return sum / (n * n)
+    }
+
+    /** 零拷贝轻量战斗 HUD 像素探针（与 Rust `probe_battle_hud` 同构：校验右上角 `[1X/2X]`/`[||]` 与右下角 DP 徽章）。 */
+    private fun probeBattleHudLite(rgba: ByteArray, w: Int, h: Int, act: ActiveRect): Boolean {
+        if (w < 64 || h < 64 || act.w <= 0 || act.h <= 0) return false
+        val stride = w * 4
+        if (rgba.size < h * stride) return false
+        val s = kotlin.math.min(act.h.toFloat(), act.w.toFloat() * (9f / 16f))
+        if (s <= 0f) return false
+        val actRight = (act.x0 + act.w).toFloat()
+        val actTop = act.y0.toFloat()
+        val actBottom = (act.y0 + act.h).toFloat()
+
+        fun hasWhiteHudGlyph(px0: Float, py0: Float, px1: Float, py1: Float): Boolean {
+            val ix0 = px0.toInt().coerceIn(0, w - 1)
+            val iy0 = py0.toInt().coerceIn(0, h - 1)
+            val ix1 = px1.toInt().coerceIn(ix0 + 1, w)
+            val iy1 = py1.toInt().coerceIn(iy0 + 1, h)
+            val sx = ix1 - ix0
+            val sy = iy1 - iy0
+            var whiteHits = 0
+            val n = 8
+            for (iy in 0 until n) {
+                val py = (iy0 + (iy * sy + sy / 2) / n).coerceAtMost(iy1 - 1)
+                val rowOff = py * stride
+                for (ix in 0 until n) {
+                    val px = (ix0 + (ix * sx + sx / 2) / n).coerceAtMost(ix1 - 1)
+                    val off = rowOff + px * 4
+                    val r = (rgba[off].toInt() and 0xFF) / 255f
+                    val g = (rgba[off + 1].toInt() and 0xFF) / 255f
+                    val b = (rgba[off + 2].toInt() and 0xFF) / 255f
+                    val luma = 0.299f * r + 0.587f * g + 0.114f * b
+                    val maxC = maxOf(r, g, b)
+                    val minC = minOf(r, g, b)
+                    if (luma >= 0.78f && (maxC - minC) <= 0.22f) {
+                        whiteHits++
+                    }
+                }
+            }
+            return whiteHits in 2..52
+        }
+
+        val hasSpeed = hasWhiteHudGlyph(
+            actRight - 0.215f * s, actTop + 0.018f * s,
+            actRight - 0.115f * s, actTop + 0.098f * s,
+        )
+        val hasPause = hasWhiteHudGlyph(
+            actRight - 0.105f * s, actTop + 0.018f * s,
+            actRight - 0.018f * s, actTop + 0.098f * s,
+        )
+        val hasDp = hasWhiteHudGlyph(
+            actRight - 0.160f * s, actBottom - 0.270f * s,
+            actRight - 0.015f * s, actBottom - 0.185f * s,
+        )
+        return hasSpeed && hasPause && hasDp
     }
 
     /** Unity 16:9 居中画布坐标 -> 当前全帧归一化 X 坐标（自适应 16:9 / 19.5:9 / 20:9 / 21:9）。 */
@@ -2077,23 +2336,34 @@ class CaptureService : Service() {
         return cardBoxes to nameRois
     }
 
-    /** 构造关卡详情页右侧标题区关卡代号 ROI（覆盖主线与资源/活动关右上角 `OPERATION X-Y`）。 */
-    private fun buildStageCodeRois(width: Int, height: Int): List<NamedOcrRoi> {
+    /** 构造关卡详情页右侧标题区关卡代号 ROI（覆盖主线与资源/活动关右上角 `OPERATION X-Y`，自动扣除黑边）。 */
+    private fun buildStageCodeRois(width: Int, height: Int, act: ActiveRect): List<NamedOcrRoi> {
         val w = width.toFloat().coerceAtLeast(1f)
         val h = height.toFloat().coerceAtLeast(1f)
-        val x0 = (1f - 0.62f * (h / w)).coerceIn(0.45f, 0.78f)
-        val x1 = (1f - 0.12f * (h / w)).coerceIn(0.80f, 0.96f)
+        val actRight = (act.x0 + act.w).toFloat()
+        val actY0 = act.y0.toFloat()
+        val actH = act.h.toFloat().coerceAtLeast(1f)
+        val s = kotlin.math.min(actH, act.w.toFloat() * (9f / 16f))
+        val x0 = ((actRight - 0.62f * s) / w).coerceIn(0f, 1f)
+        val x1 = ((actRight - 0.12f * s) / w).coerceIn(x0 + 0.02f, 1f)
+        val y0a = ((actY0 + 0.095f * actH) / h).coerceIn(0f, 1f)
+        val y1a = ((actY0 + 0.185f * actH) / h).coerceIn(y0a + 0.01f, 1f)
+        val y0b = ((actY0 + 0.180f * actH) / h).coerceIn(0f, 1f)
+        val y1b = ((actY0 + 0.280f * actH) / h).coerceIn(y0b + 0.01f, 1f)
         return listOf(
-            NamedOcrRoi(tag = "s0", x0 = x0, y0 = 0.095f, x1 = x1, y1 = 0.185f),
-            NamedOcrRoi(tag = "s1", x0 = x0, y0 = 0.18f, x1 = x1, y1 = 0.28f),
+            NamedOcrRoi(tag = "s0", x0 = x0, y0 = y0a, x1 = x1, y1 = y1a),
+            NamedOcrRoi(tag = "s1", x0 = x0, y0 = y0b, x1 = x1, y1 = y1b),
         )
     }
 
-    /** 构造战斗底栏 12 张物理卡槽（p=0..11 右对齐）右上角 DP 数字区 ROI，与 `DockSpec::default()` 同构。 */
-    private fun buildBattleDockCostRois(width: Int, height: Int): List<NamedOcrRoi> {
+    /** 构造战斗底栏 12 张物理卡槽（p=0..11 右对齐）右上角 DP 数字区 ROI，基于有效非黑边视口与 `DockSpec::default()` 同构。 */
+    private fun buildBattleDockCostRois(width: Int, height: Int, act: ActiveRect): List<NamedOcrRoi> {
         val w = width.toFloat().coerceAtLeast(1f)
         val h = height.toFloat().coerceAtLeast(1f)
-        val s = kotlin.math.min(h, w * (9f / 16f))
+        val actLeft = act.x0.toFloat()
+        val actRight = (act.x0 + act.w).toFloat()
+        val actBottom = (act.y0 + act.h).toFloat()
+        val s = kotlin.math.min(act.h.toFloat(), act.w.toFloat() * (9f / 16f))
         val rightMarginS = 0.002f
         val bottomCenterS = 0.088f
         val slotW = 0.162f
@@ -2101,10 +2371,10 @@ class CaptureService : Service() {
         val stepS = slotW + 0.002f
         val out = ArrayList<NamedOcrRoi>(12)
         for (p in 0 until 12) {
-            val rPx = w - (rightMarginS + p * stepS) * s
+            val rPx = actRight - (rightMarginS + p * stepS) * s
             val lPx = rPx - slotW * s
-            if (lPx < -1f) break
-            val cy = h - bottomCenterS * s
+            if (lPx < actLeft - 1f) break
+            val cy = actBottom - bottomCenterS * s
             val y0 = cy - 0.5f * slotH * s
             val y1 = cy + 0.5f * slotH * s
             // 精测实机 2400×1080（半分辨率 1200×540）：x ∈ [40%..98%] 完整包住贴右边的两位数字（如 27/18/15）
@@ -2119,13 +2389,45 @@ class CaptureService : Service() {
         return out
     }
 
-    /** 构造战斗右下角纯 DP 数字框 ROI（严格避开左侧 ◆ 图标，按 rb 锚点自适应任意宽高比）。 */
-    private fun buildBattleDpRoi(width: Int, height: Int): NamedOcrRoi {
+    /** 构造战斗右下角纯 DP 数字框 ROI（避开左侧 ◆ 图标，按非黑边有效视口右下角锚定）。 */
+    private fun buildBattleDpRoi(width: Int, height: Int, act: ActiveRect): NamedOcrRoi {
         val w = width.toFloat().coerceAtLeast(1f)
         val h = height.toFloat().coerceAtLeast(1f)
-        val x0 = (1f - 0.105f * (h / w)).coerceIn(0.82f, 0.97f)
-        val x1 = (1f - 0.012f * (h / w)).coerceIn(0.92f, 0.998f)
-        return NamedOcrRoi(tag = "dp", x0 = x0, y0 = 0.682f, x1 = x1, y1 = 0.752f)
+        val actRight = (act.x0 + act.w).toFloat()
+        val actY0 = act.y0.toFloat()
+        val actH = act.h.toFloat().coerceAtLeast(1f)
+        val s = kotlin.math.min(actH, act.w.toFloat() * (9f / 16f))
+        val x0 = ((actRight - 0.105f * s) / w).coerceIn(0f, 0.98f)
+        val x1 = ((actRight - 0.012f * s) / w).coerceIn((x0 + 0.01f).coerceAtMost(1f), 1f)
+        val y0 = ((actY0 + 0.682f * actH) / h).coerceIn(0f, 0.98f)
+        val y1 = ((actY0 + 0.752f * actH) / h).coerceIn((y0 + 0.01f).coerceAtMost(1f), 1f)
+        return NamedOcrRoi(tag = "dp", x0 = x0, y0 = y0, x1 = x1, y1 = y1)
+    }
+
+    /** 将右下角 DP、顶中击杀计数（`XX/YY`）与顶中目标生命点（`N`）打包进单一 `combat_hud` 批 OCR（满足 MAX_IN_FLIGHT=2）。 */
+    private fun buildBattleHudRois(width: Int, height: Int, act: ActiveRect): List<NamedOcrRoi> {
+        val w = width.toFloat().coerceAtLeast(1f)
+        val h = height.toFloat().coerceAtLeast(1f)
+        val actCenterX = act.x0.toFloat() + act.w.toFloat() * 0.5f
+        val actTop = act.y0.toFloat()
+        val s = kotlin.math.min(act.h.toFloat(), act.w.toFloat() * (9f / 16f))
+        if (s <= 0f) return emptyList()
+
+        val dpRoi = buildBattleDpRoi(width, height, act)
+        val topY0 = ((actTop + 0.010f * s) / h).coerceIn(0f, 0.98f)
+        val topY1 = ((actTop + 0.072f * s) / h).coerceIn((topY0 + 0.01f).coerceAtMost(1f), 1f)
+
+        // 顶中战况栏左侧击杀数 XX/YY（居中偏左，避开左侧骷髅图标）
+        val killsX0 = ((actCenterX - 0.132f * s) / w).coerceIn(0f, 0.98f)
+        val killsX1 = ((actCenterX - 0.005f * s) / w).coerceIn((killsX0 + 0.01f).coerceAtMost(1f), 1f)
+        val killsRoi = NamedOcrRoi(tag = "kills", x0 = killsX0, y0 = topY0, x1 = killsX1, y1 = topY1)
+
+        // 顶中战况栏右侧目标生命点 N（居中偏右，避开蓝盾图标）
+        val lifeX0 = ((actCenterX + 0.065f * s) / w).coerceIn(0f, 0.98f)
+        val lifeX1 = ((actCenterX + 0.168f * s) / w).coerceIn((lifeX0 + 0.01f).coerceAtMost(1f), 1f)
+        val lifeRoi = NamedOcrRoi(tag = "life", x0 = lifeX0, y0 = topY0, x1 = lifeX1, y1 = topY1)
+
+        return listOf(dpRoi, killsRoi, lifeRoi)
     }
 
     /** 防呆：面板忘收 10 分钟自动恢复（plan §4.2）。 */
@@ -2182,16 +2484,21 @@ class CaptureService : Service() {
         private const val ORIENTATION_SETTLE_MS = 1500L  // 等待游戏完成横屏切换
         private const val AUTO_RESUME_MS = 10 * 60 * 1000L
         private const val COMBAT_DP_OCR_INTERVAL_MS = 1_000L
+        private const val COMBAT_BLACK_FRAME_LUMA = 0.06f
         private val COMBAT_DP_REGEX = Regex("""^\d{1,2}$""")
-        /** 明确终结/非战斗页集合：命中任意一个立刻 1 帧退场，结算页零盲点。 */
+        private val COMBAT_KILLS_REGEX = Regex("""(\d{1,3})\s*/\s*(\d{1,3})""")
+        private val COMBAT_LIFE_REGEX = Regex("""(\d{1,2})""")
+        /** 明确终结/放弃/重开非战斗页集合：命中任意一个立刻 1 帧退场并触发下一局 resync(true)（不含 battle_pause）。 */
         private val COMBAT_DEFINITIVE_EXIT_SCREENS = setOf(
             "battle_result_win",
             "battle_result_fail",
             "battle_failed",
-            "battle_pause",
             "squad",
             "stage_detail",
             "stage_map",
+            "home",
+            "dialog_confirm",
+            "loading",
             "level_up",
         )
         const val EXTRA_RESULT_CODE = "result_code"
@@ -2277,6 +2584,13 @@ class CaptureService : Service() {
         fun resumeFromInteractive() {
             val svc = activeService ?: return
             svc.captureHandler.post { svc.resumeFromInteractiveInternal() }
+        }
+
+        /** 手势被执行器拒绝或取消时立即通知作战会话清零子弹时间与相机回正锁。 */
+        fun onCombatGestureCancelled(reason: String) {
+            val svc = activeService ?: return
+            svc.combatDriver?.onGestureCancelled()
+            Log.d(TAG, "onCombatGestureCancelled: $reason")
         }
 
         /** 人工触屏让权打断：立刻同步取消在途手势，并切入 INTERACTIVE 暂停态（永不自动恢复抢控）。 */

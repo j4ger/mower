@@ -29,6 +29,7 @@ class GestureExecutor(
     private val service: AccessibilityService,
     private val injectHandler: Handler,
     private val onHumanInterrupt: (reason: String) -> Unit,
+    private val onGestureCancelledOrRejected: (reason: String) -> Unit = {},
 ) {
     /** 不可变在途连续笔画快照：严格仅在 `injectHandler` 单线程内读写，杜绝跨线程撕裂。 */
     private data class OpenStroke(
@@ -73,6 +74,7 @@ class GestureExecutor(
         }
         if (wasBusy) {
             RuntimeBus.update { it.copy(lastGestureStatus = "已取消($reason)") }
+            onGestureCancelledOrRejected(reason)
         }
         // 严格回到 injectHandler 单线程检查并释放 openStroke，避免跨线程读写竞态且绝不被 removeCallbacks 抹掉
         injectHandler.post {
@@ -258,6 +260,7 @@ class GestureExecutor(
                 busy.set(false)
                 Log.w(TAG, "GestureExecutor stroke cancelled by system/human at step $index")
                 RuntimeBus.update { it.copy(lastGestureStatus = "手势被系统/人工触控打断") }
+                onGestureCancelledOrRejected("gesture_cancelled_by_touch")
                 onHumanInterrupt("gesture_cancelled_by_touch")
             }
         }
@@ -281,6 +284,7 @@ class GestureExecutor(
                         message = "手势注入被拒绝（无障碍通道异常）",
                     )
                 }
+                onGestureCancelledOrRejected("dispatch_rejected")
             }
             Log.w(TAG, "GestureExecutor dispatchGesture rejected at step $index")
         }

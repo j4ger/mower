@@ -65,6 +65,9 @@ class CombatDriver(
     private var wasInBattle: Boolean = false
 
     @Volatile
+    private var wasBattlePaused: Boolean = false
+
+    @Volatile
     private var hasEnteredBattleOnce: Boolean = false
 
     @Volatile
@@ -80,6 +83,8 @@ class CombatDriver(
     private var lastSquadSummary: String = ""
 
     fun isLastBattleHudPresent(): Boolean = lastBattleHudPresent
+
+    fun isInActiveBattle(): Boolean = wasInBattle
 
     fun currentLoadedStageCode(): String = loadedStageCode
 
@@ -118,6 +123,42 @@ class CombatDriver(
         }
     }
 
+    /** 回填同帧打包 OCR 读到的实时战斗 HUD（DP、击杀/总数、目标生命点）。 */
+    fun setOcrHudAt(
+        dp: Float?,
+        kills: Int?,
+        totalEnemies: Int?,
+        life: Int?,
+        capturedAtMs: Long,
+    ) {
+        rwLock.readLock().withLock {
+            if (closed) return
+            session?.setOcrHudAt(
+                dp = dp,
+                kills = kills?.coerceAtLeast(0)?.toUInt(),
+                totalEnemies = totalEnemies?.coerceAtLeast(0)?.toUInt(),
+                life = life?.coerceAtLeast(0)?.toUInt(),
+                capturedAtMs = capturedAtMs.coerceAtLeast(0L).toULong(),
+            )
+        }
+    }
+
+    /** 手势被执行器拒绝或取消时立即解除 Rust 侧子弹时间与相机回正尾保护，防感知/时钟空等 700ms。 */
+    fun onGestureCancelled() {
+        rwLock.readLock().withLock {
+            if (closed) return
+            session?.onGestureCancelled()
+        }
+    }
+
+    /** 战斗暂停保态冻结：仅重置帧间时钟锚点与差分前置帧，完整保留已部署站位、耗时与空地基线。 */
+    fun onBattlePause() {
+        rwLock.readLock().withLock {
+            if (closed) return
+            session?.onBattlePause()
+        }
+    }
+
     /** 注入开局 `t=0` 底栏 12 张物理卡槽实测 DP 数字（`-1` 表示未识别），触发 Rust 侧高精度二分图绑定。 */
     fun setDockCostsAt(physCosts: List<Int>, capturedAtMs: Long) {
         rwLock.readLock().withLock {
@@ -144,6 +185,7 @@ class CombatDriver(
             val prevExec = currentExecMode
             closeSessionWriteLocked()
             wasInBattle = false
+            wasBattlePaused = false
             hasEnteredBattleOnce = false
 
             val probe = CombatModelStore.probe(context)
@@ -366,6 +408,7 @@ class CombatDriver(
             if (closed) return
             if (resetMemory) {
                 wasInBattle = false
+                wasBattlePaused = false
                 hasEnteredBattleOnce = false
             }
             session?.resync(resetMemory)
@@ -390,9 +433,12 @@ class CombatDriver(
         detectedScreen: String? = null,
         gestureBusy: Boolean = false,
         allowGestures: Boolean = inBattle,
+        battlePaused: Boolean = false,
+        definitiveExit: Boolean = false,
     ) {
         if (externalDanger) {
             lastBattleHudPresent = false
+            wasBattlePaused = false
             onFatalFailSafe("检测到高危/付费页面，1 帧熔断")
             return
         }
@@ -400,11 +446,40 @@ class CombatDriver(
         val stateSnapshot = RuntimeBus.state.value
         val isDryRunUi = stateSnapshot.combatExecMode != CombatExecMode.TAKEOVER
 
+        // 战斗暂停保态冻结：不推进游戏时钟、不跑推理、不发手势、不调用 resync，完整保留站位与基线
+        if (battlePaused) {
+            if (!wasBattlePaused) {
+                wasBattlePaused = true
+                onCancelGesturesOnly("battle_paused")
+                onBattlePause()
+                Log.i(TAG, "CombatDriver battle paused (state preserved, clock & inference frozen)")
+            }
+            RuntimeBus.updateCombatHud { cur ->
+                CombatHudState(
+                    active = true,
+                    dryRun = isDryRunUi,
+                    backendTag = backendTag,
+                    fps = cur.fps,
+                    latencyMs = 0f,
+                    trialIdx = cur.trialIdx.coerceAtLeast(1),
+                    badgeText = "战斗暂停中（状态已冻结）",
+                    confidence = 0f,
+                    timestampMs = System.currentTimeMillis(),
+                )
+            }
+            return
+        }
+
         // 无论 DRY_RUN 还是 TAKEOVER，非 battle_running 界面均不步进 GRU、不画菜单幽灵框
         if (!inBattle) {
             lastBattleHudPresent = false
+            wasBattlePaused = false
             val leftBattleEdge = wasInBattle
             wasInBattle = false
+            // 明确退场/结算/放弃/重启/连续黑屏：强制清零首入标记，确保下一局 battle_running 干净调用 resync(true)
+            if (definitiveExit) {
+                hasEnteredBattleOnce = false
+            }
             if (leftBattleEdge) {
                 onCancelGesturesOnly("left_battle")
                 val diag = rwLock.readLock().withLock {
@@ -431,6 +506,8 @@ class CombatDriver(
             }
             return
         }
+
+        wasBattlePaused = false
 
         var decision: CombatDecision? = null
         var fatalReason: String? = null
