@@ -1,0 +1,109 @@
+V11 ROUTE-DAG: precomputed pair_bias_table (1973, 140, 140, 4) (torch.float16, 309.37MB, klein4=1, real=173 + remix=320) in 4.39s
+V11 INIT: v11_85m_l4_appo (preset=full) | Profile=l4 (T=256, C=32, mb=16x4=64, Envs=8x12=96, total_chunks=768) | Total=84.92M (Combat+APC+Aux=71.25M, Draft=13.67M) | Stages=157 real + 320 remix (p=0.35) / 16 unseen | Ops=391 train / 24 unseen | PBRS=1.00->0.40 LvlTierDR=0.35 OpStatDR=1 ExIt=15 CoTrainDraft=True | Device=cuda AMP=torch.bfloat16
+V11 HOT-START (--init-weights): loaded strict=True from /content/v11_init_upd40.pt | start_upd=41 warmstart_critic_upds=3 (skipping Stage 1A BC)
+V11 COMPILE: torch.compile(dynamic=True, mode=default) armed on backbone + eval_chunk!
+V11 HOT-START READY: upd 41..240 | WARM=41..43 (3 upds) -> PPO actor LR ramp (0.25 -> 0.60 -> 1.00 over 3 upds)
+V11 ASYNC APPO: enabled (1-step overlap + V-trace rho_bar=1.00 c_bar=1.00 sub_bs=32 shadow_dtype=torch.bfloat16)
+W1230 13:21:02.549000 8160 torch/_inductor/utils.py:1806] [0/0_1] Not enough SMs to use max_autotune_gemm mode
+[v11_85m_l4_appo|WARM] upd  41/240 diff=0.89 pbrs=1.00 | sps= 109 (sim=39.1s wait=39.1s vt=0.0s opt=187.1s) | win= 25.0% 3*= 10.9% kill= 40.7% ret= -3.17 slowM=  73% | R[p01/50/99]=-9.9/+0.6/+12.8 out=0.0% | Vp(EV=+0.83,R=2.80) Vo(EV=+0.68,std=0.31,gap=-0.09) | vl=2.82 kl=0.0000 beh_kl=0.0000 rho_clip=0.0% ta=0.86 oa=0.25 kbc=0.017 kema=0.000 sil=145(bc=0%)
+[v11_85m_l4_appo|WARM] upd  42/240 diff=0.89 pbrs=1.00 | sps= 102 (sim=176.8s wait=0.0s vt=211.4s opt=240.5s) | win= 31.2% 3*= 14.1% kill= 56.9% ret= -1.70 slowM=  68% | R[p01/50/99]=-9.9/+1.4/+12.4 out=0.0% | Vp(EV=+0.77,R=3.02) Vo(EV=+0.60,std=0.32,gap=-0.25) | vl=2.92 kl=0.0000 beh_kl=0.0000 rho_clip=28.3% ta=0.87 oa=0.23 kbc=0.016 kema=0.000 sil=259(bc=0%)
+  >>> HOT-START CRITIC WARMUP DONE at upd 43 (V_priv EV=+0.786 RMSE=2.97 | V_obs EV=+0.624) -> Entering Stage 1C PPO!
+[v11_85m_l4_appo|WARM] upd  43/240 diff=0.89 pbrs=1.00 | sps= 601 (sim=240.7s wait=0.2s vt=10.3s opt=40.7s) | win= 32.8% 3*= 20.3% kill= 64.7% ret= -0.76 slowM=  67% | R[p01/50/99]=-10.0/+2.1/+13.2 out=0.0% | Vp(EV=+0.79,R=2.97) Vo(EV=+0.62,std=0.40,gap=+0.41) | vl=2.89 kl=0.0000 beh_kl=0.0000 rho_clip=26.0% ta=0.84 oa=0.22 kbc=0.015 kema=0.000 sil=437(bc=0%)
+[v11_85m_l4_appo|PPO ] upd  44/240 diff=0.89 pbrs=0.93 | sps=  14 (sim=66.2s wait=25.4s vt=166.5s opt=1676.6s) | win= 39.1% 3*= 20.3% kill= 57.5% ret= -0.15 slowM=  69% | R[p01/50/99]=-9.7/+0.4/+12.5 out=0.0% | Vp(EV=+0.81,R=2.66) Vo(EV=+0.67,std=0.43,gap=-0.19) | vl=2.82 kl=0.0005 beh_kl=0.0000 rho_clip=27.4% ta=0.84 oa=0.22 kbc=0.014 kema=0.000 lr_r=0.25 sil=605(bc=0%)
+[v11_85m_l4_appo|PPO ] upd  45/240 diff=0.89 pbrs=0.92 | sps= 125 (sim=350.6s wait=0.0s vt=10.3s opt=139.5s) | win= 26.6% 3*= 10.9% kill= 49.7% ret= -2.99 slowM=  67% | R[p01/50/99]=-9.5/+0.1/+12.6 out=0.0% | Vp(EV=+0.81,R=2.50) Vo(EV=+0.67,std=0.35,gap=-0.60) | vl=2.76 kl=0.0008 beh_kl=0.0007 rho_clip=30.2% ta=0.84 oa=0.23 kbc=0.013 kema=0.000 lr_r=0.60 sil=776(bc=0%) ExIt(+11w/+70c)
+[v11_85m_l4_appo|PPO ] upd  50/240 diff=0.90 pbrs=0.91 | sps= 194 (sim=126.5s wait=9.2s vt=10.3s opt=117.8s) | win= 43.8% 3*= 25.0% kill= 60.0% ret= +1.32 slowM=  69% | R[p01/50/99]=-9.6/+2.2/+13.1 out=0.0% | Vp(EV=+0.85,R=2.32) Vo(EV=+0.74,std=0.24,gap=-0.31) | vl=2.68 kl=0.0018 beh_kl=0.0019 rho_clip=73.4% ta=0.84 oa=0.22 kbc=0.009 kema=0.000 sil=1588(bc=0%)
+[v11_85m_l4_appo|PPO ] upd  60/240 diff=0.92 pbrs=0.88 | sps=  29 (sim=126.7s wait=7.8s vt=10.4s opt=827.9s) | win= 42.2% 3*= 28.1% kill= 71.0% ret= +1.18 slowM=  65% | R[p01/50/99]=-9.7/+2.3/+12.5 out=0.0% | Vp(EV=+0.87,R=2.16) Vo(EV=+0.75,std=0.27,gap=+0.54) | vl=2.52 kl=0.0037 beh_kl=0.0056 rho_clip=75.7% ta=0.84 oa=0.22 kbc=0.000 kema=0.004 sil=2400(bc=0%) ExIt(+9w/+81c)
+  [CKPT] Saved latest_ckpt.pt at upd 60 (elapsed=5027.5s)
+[v11_85m_l4_appo|PPO ] upd  70/240 diff=0.94 pbrs=0.86 | sps= 192 (sim=128.1s wait=8.9s vt=10.4s opt=119.0s) | win= 40.6% 3*= 23.4% kill= 64.5% ret= +0.18 slowM=  70% | R[p01/50/99]=-9.4/+2.1/+13.0 out=0.0% | Vp(EV=+0.86,R=2.21) Vo(EV=+0.76,std=0.29,gap=-0.74) | vl=2.50 kl=0.0026 beh_kl=0.0027 rho_clip=21.1% ta=0.82 oa=0.22 kbc=0.000 kema=0.004 sil=2400(bc=0%)
+[v11_85m_l4_appo|PPO ] upd  75/240 diff=0.94 pbrs=0.84 | sps= 181 (sim=128.6s wait=8.8s vt=10.4s opt=119.2s) | win= 39.1% 3*= 17.2% kill= 55.4% ret= -0.32 slowM=  68% | R[p01/50/99]=-11.0/+1.8/+12.7 out=0.3% | Vp(EV=+0.89,R=2.21) Vo(EV=+0.80,std=0.28,gap=+0.27) | vl=2.49 kl=0.0041 beh_kl=0.0043 rho_clip=33.3% ta=0.83 oa=0.24 kbc=0.000 kema=0.004 sil=2400(bc=0%) ExIt(+1w/+38c)
+[v11_85m_l4_appo|PPO ] upd  80/240 diff=0.95 pbrs=0.83 | sps= 191 (sim=127.8s wait=9.1s vt=10.4s opt=119.6s) | win= 39.1% 3*= 18.8% kill= 60.2% ret= -1.12 slowM=  69% | R[p01/50/99]=-10.4/+2.4/+12.2 out=0.0% | Vp(EV=+0.86,R=2.43) Vo(EV=+0.74,std=0.29,gap=+0.21) | vl=2.53 kl=0.0053 beh_kl=0.0047 rho_clip=75.2% ta=0.86 oa=0.24 kbc=0.000 kema=0.004 sil=2400(bc=0%)
+  >>> [EVAL v11_85m_l4_appo upd 80 in 91.3s] SEEN16: win=62% 3*=56% ret=+10.28 | U-V4: win=12% 3*=12% | U-NEW: win=50% kr=59.7% | 2x0-16: T1=19%(-3.48) -> LCB-K4=19%(-3.06,gain=+1.098,std=0.198) | TRY2(16): t1=+0.64 t2=+6.39(50%) | VC-UV4: win=0%
+[v11_85m_l4_appo|PPO ] upd  90/240 diff=0.97 pbrs=0.80 | sps= 180 (sim=128.6s wait=8.7s vt=10.4s opt=119.1s) | win= 42.2% 3*= 20.3% kill= 61.0% ret= -0.32 slowM=  68% | R[p01/50/99]=-9.6/-0.3/+12.1 out=0.0% | Vp(EV=+0.89,R=2.00) Vo(EV=+0.81,std=0.25,gap=+0.45) | vl=2.44 kl=0.0033 beh_kl=0.0040 rho_clip=62.1% ta=0.82 oa=0.23 kbc=0.000 kema=0.004 sil=2400(bc=0%) ExIt(+6w/+52c)
+[v11_85m_l4_appo|PPO ] upd 100/240 diff=0.99 pbrs=0.78 | sps= 192 (sim=129.0s wait=9.1s vt=10.4s opt=119.2s) | win= 28.1% 3*= 10.9% kill= 45.3% ret= -3.47 slowM=  69% | R[p01/50/99]=-10.2/+0.5/+12.1 out=0.1% | Vp(EV=+0.91,R=2.03) Vo(EV=+0.82,std=0.26,gap=+0.72) | vl=2.38 kl=0.0049 beh_kl=0.0076 rho_clip=50.9% ta=0.82 oa=0.24 kbc=0.000 kema=0.004 sil=2400(bc=0%)
+  [CKPT] Saved latest_ckpt.pt at upd 100 (elapsed=10288.3s)
+[v11_85m_l4_appo|PPO ] upd 105/240 diff=0.99 pbrs=0.76 | sps= 181 (sim=128.4s wait=8.9s vt=10.5s opt=119.1s) | win= 21.9% 3*= 15.6% kill= 47.9% ret= -4.27 slowM=  72% | R[p01/50/99]=-11.4/-1.6/+12.3 out=0.1% | Vp(EV=+0.92,R=1.85) Vo(EV=+0.85,std=0.23,gap=+0.31) | vl=2.30 kl=0.0042 beh_kl=0.0064 rho_clip=41.4% ta=0.81 oa=0.24 kbc=0.000 kema=0.004 sil=2400(bc=0%) ExIt(+5w/+33c)
+[v11_85m_l4_appo|PPO ] upd 110/240 diff=1.00 pbrs=0.75 | sps= 193 (sim=128.0s wait=8.1s vt=10.4s opt=119.0s) | win= 32.8% 3*= 12.5% kill= 48.8% ret= -3.40 slowM=  67% | R[p01/50/99]=-11.2/-0.4/+12.2 out=0.2% | Vp(EV=+0.91,R=1.91) Vo(EV=+0.78,std=0.32,gap=+0.40) | vl=2.36 kl=0.0040 beh_kl=0.0036 rho_clip=59.7% ta=0.81 oa=0.26 kbc=0.000 kema=0.004 sil=2400(bc=0%)
+[v11_85m_l4_appo|PPO ] upd 120/240 diff=1.00 pbrs=0.72 | sps= 179 (sim=128.6s wait=8.6s vt=10.4s opt=119.8s) | win= 34.4% 3*= 25.0% kill= 57.5% ret= -0.82 slowM=  70% | R[p01/50/99]=-9.8/-0.3/+12.0 out=0.1% | Vp(EV=+0.88,R=2.16) Vo(EV=+0.78,std=0.25,gap=+0.49) | vl=2.45 kl=0.0032 beh_kl=0.0030 rho_clip=45.8% ta=0.82 oa=0.26 kbc=0.000 kema=0.004 sil=2400(bc=0%) ExIt(+6w/+70c)
+  >>> [EVAL v11_85m_l4_appo upd 120 in 70.3s] SEEN16: win=56% 3*=38% ret=+6.39 | U-V4: win=12% 3*=0% | U-NEW: win=38% kr=48.7% | 2x0-16: T1=6%(-5.86) -> LCB-K4=6%(-5.68,gain=+0.903,std=0.311) | TRY2(16): t1=-1.71 t2=+0.54(31%) | VC-UV4: win=12%
+[v11_85m_l4_appo|PPO ] upd 130/240 diff=1.00 pbrs=0.70 | sps= 189 (sim=129.3s wait=9.9s vt=10.5s opt=119.9s) | win= 39.1% 3*= 17.2% kill= 66.3% ret= -1.12 slowM=  69% | R[p01/50/99]=-9.4/-0.3/+11.9 out=0.0% | Vp(EV=+0.86,R=2.19) Vo(EV=+0.76,std=0.26,gap=-0.87) | vl=2.41 kl=0.0034 beh_kl=0.0031 rho_clip=61.7% ta=0.80 oa=0.27 kbc=0.000 kema=0.004 sil=2400(bc=0%)
+[v11_85m_l4_appo|PPO ] upd 135/240 diff=1.00 pbrs=0.68 | sps= 177 (sim=129.4s wait=9.4s vt=10.4s opt=119.4s) | win= 46.9% 3*= 23.4% kill= 60.9% ret= -0.13 slowM=  69% | R[p01/50/99]=-9.8/+0.9/+12.0 out=0.0% | Vp(EV=+0.90,R=1.96) Vo(EV=+0.84,std=0.27,gap=+1.24) | vl=2.27 kl=0.0023 beh_kl=0.0041 rho_clip=33.2% ta=0.81 oa=0.27 kbc=0.000 kema=0.004 sil=2400(bc=0%) ExIt(+8w/+74c)
+[v11_85m_l4_appo|PPO ] upd 140/240 diff=1.00 pbrs=0.67 | sps= 191 (sim=128.5s wait=8.9s vt=10.5s opt=119.7s) | win= 40.6% 3*= 18.8% kill= 60.6% ret= -1.05 slowM=  68% | R[p01/50/99]=-9.6/+0.9/+11.9 out=0.0% | Vp(EV=+0.89,R=2.09) Vo(EV=+0.81,std=0.20,gap=+0.65) | vl=2.35 kl=0.0026 beh_kl=0.0026 rho_clip=63.7% ta=0.80 oa=0.29 kbc=0.000 kema=0.004 sil=2400(bc=0%)
+  [CKPT] Saved latest_ckpt.pt at upd 140 (elapsed=15541.4s)
+[v11_85m_l4_appo|PPO ] upd 150/240 diff=1.00 pbrs=0.64 | sps= 178 (sim=129.2s wait=9.6s vt=10.4s opt=119.8s) | win= 50.0% 3*= 26.6% kill= 73.3% ret= +1.33 slowM=  65% | R[p01/50/99]=-9.7/+0.1/+12.1 out=0.0% | Vp(EV=+0.89,R=1.97) Vo(EV=+0.82,std=0.26,gap=-0.08) | vl=2.32 kl=0.0029 beh_kl=0.0042 rho_clip=36.9% ta=0.84 oa=0.27 kbc=0.000 kema=0.004 sil=2400(bc=0%) ExIt(+2w/+38c)
+[v11_85m_l4_appo|PPO ] upd 160/240 diff=1.00 pbrs=0.62 | sps= 190 (sim=128.7s wait=9.2s vt=10.5s opt=120.1s) | win= 31.2% 3*= 17.2% kill= 62.4% ret= -2.87 slowM=  68% | R[p01/50/99]=-9.9/-2.4/+11.8 out=0.0% | Vp(EV=+0.92,R=1.72) Vo(EV=+0.87,std=0.25,gap=+0.30) | vl=2.25 kl=0.0031 beh_kl=0.0036 rho_clip=40.3% ta=0.80 oa=0.28 kbc=0.000 kema=0.004 sil=2400(bc=0%)
+  >>> [EVAL v11_85m_l4_appo upd 160 in 75.5s] SEEN16: win=50% 3*=38% ret=+5.22 | U-V4: win=38% 3*=0% | U-NEW: win=50% kr=70.2% | 2x0-16: T1=6%(-6.01) -> LCB-K4=6%(-5.93,gain=+1.156,std=0.283) | TRY2(16): t1=+1.41 t2=-2.42(19%) | VC-UV4: win=12%
+[v11_85m_l4_appo|PPO ] upd 165/240 diff=1.00 pbrs=0.60 | sps= 174 (sim=129.6s wait=9.9s vt=10.4s opt=119.8s) | win= 34.4% 3*= 20.3% kill= 58.4% ret= -1.68 slowM=  69% | R[p01/50/99]=-10.2/-0.6/+12.0 out=0.1% | Vp(EV=+0.91,R=1.78) Vo(EV=+0.82,std=0.27,gap=+0.10) | vl=2.23 kl=0.0033 beh_kl=0.0033 rho_clip=54.3% ta=0.83 oa=0.28 kbc=0.000 kema=0.004 sil=2400(bc=0%) ExIt(+2w/+38c)
+[v11_85m_l4_appo|PPO ] upd 170/240 diff=1.00 pbrs=0.59 | sps= 191 (sim=128.8s wait=8.7s vt=10.5s opt=119.7s) | win= 29.7% 3*= 14.1% kill= 60.5% ret= -3.33 slowM=  66% | R[p01/50/99]=-13.7/-2.2/+11.8 out=0.6% | Vp(EV=+0.91,R=1.86) Vo(EV=+0.84,std=0.22,gap=+0.26) | vl=2.21 kl=0.0028 beh_kl=0.0033 rho_clip=54.0% ta=0.83 oa=0.30 kbc=0.000 kema=0.004 sil=2400(bc=0%)
+[v11_85m_l4_appo|PPO ] upd 180/240 diff=1.00 pbrs=0.56 | sps= 180 (sim=129.5s wait=9.2s vt=10.4s opt=119.5s) | win= 31.2% 3*= 15.6% kill= 54.5% ret= -3.35 slowM=  68% | R[p01/50/99]=-10.1/-0.9/+12.0 out=0.0% | Vp(EV=+0.89,R=1.97) Vo(EV=+0.81,std=0.24,gap=+0.30) | vl=2.25 kl=0.0017 beh_kl=0.0022 rho_clip=54.0% ta=0.80 oa=0.27 kbc=0.000 kema=0.004 sil=2400(bc=0%) ExIt(+5w/+54c)
+  [CKPT] Saved latest_ckpt.pt at upd 180 (elapsed=20806.4s)
+[v11_85m_l4_appo|PPO ] upd 190/240 diff=1.00 pbrs=0.54 | sps= 191 (sim=129.4s wait=9.7s vt=10.3s opt=119.2s) | win= 34.4% 3*= 21.9% kill= 66.5% ret= -2.08 slowM=  64% | R[p01/50/99]=-14.4/-1.1/+12.0 out=0.5% | Vp(EV=+0.91,R=1.85) Vo(EV=+0.79,std=0.25,gap=+0.26) | vl=2.22 kl=0.0017 beh_kl=0.0020 rho_clip=42.5% ta=0.78 oa=0.26 kbc=0.000 kema=0.004 sil=2400(bc=0%)
+[v11_85m_l4_appo|PPO ] upd 195/240 diff=1.00 pbrs=0.52 | sps= 180 (sim=128.9s wait=9.6s vt=10.5s opt=119.8s) | win= 25.0% 3*= 14.1% kill= 62.0% ret= -3.83 slowM=  69% | R[p01/50/99]=-12.4/-2.6/+11.8 out=0.4% | Vp(EV=+0.91,R=1.70) Vo(EV=+0.80,std=0.27,gap=-0.19) | vl=2.17 kl=0.0016 beh_kl=0.0030 rho_clip=70.0% ta=0.78 oa=0.29 kbc=0.000 kema=0.004 sil=2400(bc=0%) ExIt(+6w/+37c)
+[v11_85m_l4_appo|PPO ] upd 200/240 diff=1.00 pbrs=0.51 | sps= 190 (sim=128.3s wait=8.8s vt=10.4s opt=120.9s) | win= 34.4% 3*= 23.4% kill= 64.9% ret= -1.93 slowM=  70% | R[p01/50/99]=-9.9/-1.6/+11.9 out=0.1% | Vp(EV=+0.91,R=1.80) Vo(EV=+0.82,std=0.27,gap=+0.70) | vl=2.21 kl=0.0017 beh_kl=0.0021 rho_clip=37.4% ta=0.80 oa=0.30 kbc=0.000 kema=0.004 sil=2400(bc=0%)
+  >>> [EVAL v11_85m_l4_appo upd 200 in 63.9s] SEEN16: win=50% 3*=31% ret=+4.88 | U-V4: win=12% 3*=0% | U-NEW: win=12% kr=48.8% | 2x0-16: T1=6%(-6.31) -> LCB-K4=6%(-6.27,gain=+1.074,std=0.179) | TRY2(16): t1=-4.43 t2=-1.89(19%) | VC-UV4: win=0%
+[v11_85m_l4_appo|PPO ] upd 210/240 diff=1.00 pbrs=0.48 | sps= 180 (sim=129.7s wait=9.6s vt=10.4s opt=119.4s) | win= 34.4% 3*= 20.3% kill= 60.7% ret= -2.44 slowM=  69% | R[p01/50/99]=-10.0/-1.3/+11.9 out=0.2% | Vp(EV=+0.90,R=1.90) Vo(EV=+0.82,std=0.25,gap=+0.04) | vl=2.21 kl=0.0013 beh_kl=0.0018 rho_clip=50.8% ta=0.79 oa=0.31 kbc=0.000 kema=0.004 sil=2400(bc=0%) ExIt(+5w/+45c)
+[v11_85m_l4_appo|PPO ] upd 220/240 diff=1.00 pbrs=0.46 | sps= 191 (sim=128.8s wait=9.3s vt=10.5s opt=119.2s) | win= 32.8% 3*= 15.6% kill= 57.9% ret= -3.54 slowM=  66% | R[p01/50/99]=-14.3/-2.1/+11.7 out=0.4% | Vp(EV=+0.92,R=1.77) Vo(EV=+0.81,std=0.30,gap=-0.02) | vl=2.21 kl=0.0012 beh_kl=0.0019 rho_clip=54.7% ta=0.78 oa=0.28 kbc=0.000 kema=0.004 sil=2400(bc=0%)
+  [CKPT] Saved latest_ckpt.pt at upd 220 (elapsed=26053.3s)
+[v11_85m_l4_appo|PPO ] upd 225/240 diff=1.00 pbrs=0.44 | sps= 175 (sim=129.2s wait=10.0s vt=10.5s opt=119.7s) | win= 48.4% 3*= 26.6% kill= 65.3% ret= +0.05 slowM=  64% | R[p01/50/99]=-9.7/-0.1/+12.0 out=0.1% | Vp(EV=+0.90,R=1.78) Vo(EV=+0.82,std=0.26,gap=+0.27) | vl=2.24 kl=0.0015 beh_kl=0.0016 rho_clip=48.8% ta=0.78 oa=0.27 kbc=0.000 kema=0.004 sil=2400(bc=0%) ExIt(+2w/+37c)
+[v11_85m_l4_appo|PPO ] upd 230/240 diff=1.00 pbrs=0.43 | sps= 192 (sim=129.1s wait=8.6s vt=10.5s opt=119.4s) | win= 20.3% 3*=  7.8% kill= 39.4% ret= -6.36 slowM=  68% | R[p01/50/99]=-13.3/-3.8/+11.5 out=0.1% | Vp(EV=+0.91,R=1.66) Vo(EV=+0.84,std=0.23,gap=+0.15) | vl=2.16 kl=0.0011 beh_kl=0.0014 rho_clip=76.7% ta=0.79 oa=0.31 kbc=0.000 kema=0.004 sil=2400(bc=0%)
+[v11_85m_l4_appo|PPO ] upd 240/240 diff=1.00 pbrs=0.40 | sps= 198 (sim=130.1s wait=10.7s vt=9.2s opt=105.5s) | win= 39.1% 3*= 23.4% kill= 66.0% ret= -2.06 slowM=  68% | R[p01/50/99]=-10.7/-2.2/+11.9 out=0.0% | Vp(EV=+0.91,R=1.77) Vo(EV=+0.84,std=0.26,gap=+0.38) | vl=2.14 kl=0.0014 beh_kl=0.0019 rho_clip=63.0% ta=0.77 oa=0.30 kbc=0.000 kema=0.004 sil=2400(bc=0%) ExIt(+3w/+31c)
+  >>> [EVAL v11_85m_l4_appo upd 240 in 71.4s] SEEN16: win=69% 3*=44% ret=+8.73 | U-V4: win=12% 3*=0% | U-NEW: win=38% kr=58.4% | 2x0-16: T1=19%(-2.46) -> LCB-K4=19%(-2.70,gain=+0.800,std=0.165) | TRY2(16): t1=+0.26 t2=+1.81(31%) | VC-UV4: win=0%
+
+=== STAGE 2: DRAFTSKILL V11 BC(15ep) + PER-SLOT GRPO (20 updates | B=96, K=4, kl_bc=0.03, klein4=1) ===
+  [DRAFT-BC WARMSTART] 15 epochs (lr=5.0e-04, klein4=1) on 331 verified copilot squads (0.85/0.15 skill smoothing)...
+  [DRAFT-BC ep  1/15] n=331 op_ce=5.406 sk_ce=0.504 | op_acc= 5.1% sk_acc=79.7%
+  [DRAFT-BC ep  5/15] n=331 op_ce=4.553 sk_ce=0.458 | op_acc= 7.2% sk_acc=84.4%
+  [DRAFT-BC ep 10/15] n=331 op_ce=4.254 sk_ce=0.439 | op_acc= 8.7% sk_acc=87.6%
+  [DRAFT-BC ep 15/15] n=331 op_ce=4.123 sk_ce=0.430 | op_acc=10.3% sk_acc=88.8%
+  [DRAFT-PROBE upd  0] n=16 win=50.0% 3*=37.5% ret=+6.32
+  [DRAFT-GRPO  1/20] ret=+7.53 win=59.4% 3*=46.9% t2(9g)=47.2% | ent_op=3.12 ent_sk=0.56 kl=0.0144 kl_bc=0.0285 (68.4s)
+  [DRAFT-PROBE upd  5] n=16 win=81.2% 3*=56.2% ret=+12.53
+  [DRAFT-GRPO  5/20] ret=+9.37 win=68.8% 3*=50.0% t2(8g)=56.2% | ent_op=2.90 ent_sk=0.54 kl=0.0163 kl_bc=0.4901 (59.3s)
+  [DRAFT-PROBE upd 10] n=16 win=87.5% 3*=68.8% ret=+14.74
+  [DRAFT-GRPO 10/20] ret=+15.75 win=89.6% 3*=80.2% t2(4g)=100.0% | ent_op=2.43 ent_sk=0.50 kl=0.0110 kl_bc=0.8089 (59.4s)
+  [DRAFT-PROBE upd 15] n=16 win=87.5% 3*=68.8% ret=+15.05
+  [DRAFT-GRPO 15/20] ret=+11.05 win=76.0% 3*=56.2% t2(8g)=81.2% | ent_op=2.35 ent_sk=0.42 kl=0.0112 kl_bc=0.9367 (63.5s)
+  [DRAFT-PROBE upd 20] n=16 win=81.2% 3*=68.8% ret=+14.42
+  [DRAFT-GRPO 20/20] ret=+12.47 win=83.3% 3*=60.4% t2(9g)=58.3% | ent_op=2.43 ent_sk=0.38 kl=0.0152 kl_bc=1.3428 (63.0s)
+
+=== STAGE 3: CO-EVOLUTION COMBAT FINE-TUNE (50 updates | 50% Drafted (48) + 50% Random (48) | lr=3.5e-05->1.0e-05) ===
+  [STAGE3-COEV  1/50] lr=3.5e-05 win=44.8% 3*=36.6% kl=0.0023 redraft=48 (126.4s)
+  [STAGE3-COEV  5/50] lr=3.5e-05 win=48.2% 3*=35.9% kl=0.0018 redraft=47 (125.9s)
+  [STAGE3-COEV 10/50] lr=3.3e-05 win=39.4% 3*=27.6% kl=0.0018 redraft=47 (113.8s)
+  [STAGE3-COEV 15/50] lr=3.0e-05 win=55.6% 3*=43.7% kl=0.0009 redraft=46 (115.2s)
+  [STAGE3-COEV 20/50] lr=2.7e-05 win=50.6% 3*=36.9% kl=0.0035 redraft=46 (113.3s)
+  [STAGE3-COEV 25/50] lr=2.3e-05 win=43.4% 3*=32.1% kl=0.0010 redraft=47 (113.2s)
+  [STAGE3-COEV 30/50] lr=1.9e-05 win=44.9% 3*=32.3% kl=0.0006 redraft=47 (116.5s)
+  [STAGE3-COEV 35/50] lr=1.5e-05 win=53.6% 3*=36.6% kl=0.0008 redraft=44 (117.1s)
+  [STAGE3-COEV 40/50] lr=1.2e-05 win=46.6% 3*=32.9% kl=0.0004 redraft=45 (116.5s)
+  [STAGE3-COEV 45/50] lr=1.1e-05 win=42.9% 3*=34.2% kl=0.0006 redraft=44 (114.1s)
+  [STAGE3-COEV 50/50] lr=1.0e-05 win=37.6% 3*=30.6% kl=0.0003 redraft=46 (113.0s)
+  >>> [STAGE3 FINAL EVAL v11_85m_l4_appo in 70.7s] SEEN16: win=62% 3*=31% ret=+6.75 | U-V4: win=12% 3*=0% | U-NEW: win=25% kr=59.7% | 2x0-16: T1=12%(-4.02) -> LCB-K4=12%(-4.19)
+[v11_85m_l4_appo] COMPLETE in 36232.7s | Peak VRAM: alloc=14.18GB reserved=14.65GB!
+Loaded checkpoint: /content/v11_out/stage3_policy.pt
+/content/v11/rl_lab_v11/export_v11_int8.py:802: DeprecationWarning: You are using the legacy TorchScript-based ONNX export. Starting in PyTorch 2.9, the new torch.export-based ONNX exporter has become the default. Learn more about the new export logic: https://docs.pytorch.org/docs/stable/onnx_export.html. For exporting control flow: https://pytorch.org/tutorials/beginner/onnx/export_control_flow_model_to_onnx_tutorial.html
+  torch.onnx.export(
+/content/v11/rl_lab_v11/model_v11.py:976: TracerWarning: Converting a tensor to a Python boolean might cause the trace to be incorrect. We can't record the data flow of Python values, so this value will be treated as a constant in the future. This means that the trace might not generalize to other inputs!
+  if H == self.default_H and W == self.default_W:
+/content/v11/rl_lab_v11/model_v11.py:1702: TracerWarning: Converting a tensor to a Python boolean might cause the trace to be incorrect. We can't record the data flow of Python values, so this value will be treated as a constant in the future. This means that the trace might not generalize to other inputs!
+  if dir_bias.shape[0] == 1:
+WARNING:root:Please consider to run pre-processing before quantization. Refer to example: https://github.com/microsoft/onnxruntime-inference-examples/blob/main/quantization/image_classification/cpu/ReadMe.md 
+Traceback (most recent call last):
+  File "/content/v11/rl_lab_v11/export_v11_int8.py", line 990, in <module>
+    main()
+    ~~~~^^
+  File "/content/v11/rl_lab_v11/export_v11_int8.py", line 981, in main
+    stats = export_v11_int8(
+        policy, args.out_dir, H=args.H, W=args.W, M=args.M,
+        n_parity_frames=args.parity_frames, export_draft=not args.skip_draft,
+        export_v_obs=args.export_v_obs,
+    )
+  File "/content/v11/rl_lab_v11/export_v11_int8.py", line 854, in export_v11_int8
+    parity = run_combat_parity_gate(
+        c_fp32, c_int8, d_model=policy.d_model, n_frames=n_parity_frames, H=H, W=W,
+        pair_bias_pool=pair_bias_pool, export_v_obs=export_v_obs,
+    )
+  File "/content/v11/rl_lab_v11/export_v11_int8.py", line 652, in run_combat_parity_gate
+    assert td_top1 >= min_top1, f"Combat parity gate FAILED: td_top1={td_top1:.3f} < {min_top1}"
+           ^^^^^^^^^^^^^^^^^^^
+AssertionError: Combat parity gate FAILED: td_top1=0.938 < 0.95
+[COLAB-DETACH] Training process exited with code 1

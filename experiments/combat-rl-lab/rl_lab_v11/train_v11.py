@@ -31,6 +31,10 @@ import shutil
 import signal
 import sys
 import time
+
+# Reduce CUDA allocator fragmentation on 8GB/24GB GPUs before importing torch
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -63,6 +67,13 @@ from model_v11 import CommanderV11Policy, build_v11_policy
 from route_dag_v9 import build_pair_bias_table
 from sil_buffer_v11 import DualKeySILBufferV11
 from vec_env_v11 import AueVecEnvV11, BCReplayStreamerV11
+from async_appo_v11 import (
+    AsyncRolloutPipeline,
+    compute_vtrace_gae_risk_and_slow_aux_gpu,
+    eval_current_policy_logp_val,
+    resolve_vtrace_sub_bs,
+    strip_orig_mod_prefix,
+)
 
 try:
     from symmetry_v11 import (
@@ -117,6 +128,18 @@ SQ_BLOCK_LOAD_IDX = OP_STATIC_DIM + 10   # 55
 OP_STAT_DR_CONT_COLS = (0, 7, 8, 9, 10, 11, 14, 15, 22, 23, 24, 26, 27, 28, 36, 38, 39)
 
 
+def _same_file_as_stdout(primary, log_path: str) -> bool:
+    """Return True if `primary` (e.g. sys.stdout) already points to the exact same file inode as `log_path`."""
+    try:
+        if not os.path.exists(log_path):
+            return False
+        st_out = os.fstat(primary.fileno())
+        st_log = os.stat(log_path)
+        return (st_out.st_ino == st_log.st_ino) and (st_out.st_dev == st_log.st_dev)
+    except Exception:
+        return False
+
+
 class TeeStream:
     """Duplicate stdout to run_v11.log so Colab + GDrive sync always have full logs."""
 
@@ -137,6 +160,13 @@ class TeeStream:
             self.log_file.flush()
         except Exception:
             pass
+
+
+def _atomic_json_dump(obj, path: str) -> None:
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w") as f:
+        json.dump(obj, f, indent=2)
+    os.replace(tmp_path, path)
 
 
 def resolve_gpu_profile(profile: str, device: torch.device) -> str:
@@ -329,11 +359,20 @@ def _make_amp_anchor(
     MoE `router`, and `router_bias` strictly in FP32.
     """
     saved_pb = policy.pair_bias_table
+    saved_cb = getattr(policy, "_compiled_backbone_noaux", None)
+    saved_ce = getattr(policy, "_compiled_eval_chunk", None)
+    saved_ca = getattr(policy, "_compiled_anchor_chunk", None)
     policy.pair_bias_table = None
+    policy._compiled_backbone_noaux = None
+    policy._compiled_eval_chunk = None
+    policy._compiled_anchor_chunk = None
     try:
         anchor = copy.deepcopy(policy).eval()
     finally:
         policy.pair_bias_table = saved_pb
+        policy._compiled_backbone_noaux = saved_cb
+        policy._compiled_eval_chunk = saved_ce
+        policy._compiled_anchor_chunk = saved_ca
     if use_amp and amp_dtype == torch.bfloat16:
         anchor.to(dtype=amp_dtype)
         anchor.mem_gru.float()
@@ -364,11 +403,20 @@ def _make_fp32_ema_policy(
 ) -> CommanderV11Policy:
     """Create a strictly FP32 EMA self-anchor so small `(1-tau)` updates NEVER underflow BF16 ULP!"""
     saved_pb = policy.pair_bias_table
+    saved_cb = getattr(policy, "_compiled_backbone_noaux", None)
+    saved_ce = getattr(policy, "_compiled_eval_chunk", None)
+    saved_ca = getattr(policy, "_compiled_anchor_chunk", None)
     policy.pair_bias_table = None
+    policy._compiled_backbone_noaux = None
+    policy._compiled_eval_chunk = None
+    policy._compiled_anchor_chunk = None
     try:
         ema = copy.deepcopy(policy).float().eval()
     finally:
         policy.pair_bias_table = saved_pb
+        policy._compiled_backbone_noaux = saved_cb
+        policy._compiled_eval_chunk = saved_ce
+        policy._compiled_anchor_chunk = saved_ca
     ema.set_pair_bias_table(pair_bias_table)
     ema._compiled_backbone_noaux = None
     ema._compiled_eval_chunk = None
@@ -896,6 +944,8 @@ def sil_macro_batch_step_v11(
     separate actor/critic grad clipping, STRICTLY NO `aux_slow` and NO `update_moe_biases()`!
     """
     ga = grad_accum
+    if s_act_full.numel() == 0 or s_act_full.shape[1] < mb_chunks * ga:
+        return
     assert s_act_full.shape[1] == mb_chunks * ga
     w_seq_full = s_weight_full.view(1, -1)
     macro_sil_act_w = torch.where(s_act_full[:, :, 0] > 0, 2.0, 0.5) * w_seq_full
@@ -2864,6 +2914,12 @@ def main():
     p.add_argument("--save-every", type=int, default=20)
     p.add_argument("--gpu-profile", choices=["auto", "a100", "l4"], default="auto")
     p.add_argument("--init-from", default=None)
+    p.add_argument("--init-weights", type=str, default="", help="Hot-start policy state_dict (strict=True, strips _orig_mod., skips BC)")
+    p.add_argument("--start-upd", type=int, default=0, help="Starting update offset when hot-starting with --init-weights (loop starts at start_upd+1)")
+    p.add_argument("--warmstart-critic-upds", type=int, default=3, help="Critic-only WARM updates on --init-weights before PPO LR ramp")
+    p.add_argument("--async-appo", action="store_true", help="Enable 1-step asynchronous APPO + V-trace rollout overlap in Stage 1B/1C")
+    p.add_argument("--vtrace-rho-bar", type=float, default=1.0, help="V-trace IS truncation rho_bar (default 1.0)")
+    p.add_argument("--vtrace-c-bar", type=float, default=1.0, help="V-trace trace-cutting c_bar (default 1.0)")
     p.add_argument("--workers", type=int, default=0)
     p.add_argument("--envs-per-worker", type=int, default=0)
     p.add_argument("--eval-workers", type=int, default=0)
@@ -2891,7 +2947,7 @@ def main():
     p.add_argument("--vision-coarse-max", type=float, default=0.40)
     p.add_argument("--vision-coarse-start", type=int, default=-1)
     p.add_argument("--vision-coarse-ramp", type=int, default=-1)
-    p.add_argument("--critic-warmup-max", type=int, default=-1)
+    p.add_argument("--critic-warmup-max", "--critic-warmup-updates", dest="critic_warmup_max", type=int, default=-1)
     p.add_argument("--updates", type=int, default=-1)
     p.add_argument("--epochs", type=int, default=3)
     p.add_argument("--lr", type=float, default=-1.0)
@@ -2909,7 +2965,7 @@ def main():
     p.add_argument("--ping-pong", type=int, default=1)
     p.add_argument("--sil-steps", type=int, default=1)
     p.add_argument("--sil-pg-coef", type=float, default=0.2)
-    p.add_argument("--sil-max-chunks", type=int, default=2400)
+    p.add_argument("--sil-max-chunks", type=int, default=-1, help="Default: 1200 on mini, 2400 on full/full_xl")
     p.add_argument("--bc-evict-upd", type=int, default=-1)
     p.add_argument("--exit-every", type=int, default=-1)
     p.add_argument("--eval-every", type=int, default=-1)
@@ -2917,6 +2973,7 @@ def main():
     p.add_argument("--co-train-draft", action="store_true")
     p.add_argument("--draft-bc-epochs", type=int, default=15)
     p.add_argument("--draft-rl-updates", type=int, default=20)
+    p.add_argument("--stage2-updates", type=int, default=-1, help="Explicit Stage 2 Draft GRPO updates (>0 enables Stage 2; 0 disables)")
     p.add_argument("--draft-kl-bc", type=float, default=0.03)
     p.add_argument("--stage3-updates", type=int, default=-1)
     p.add_argument("--smoke-eval-cap", type=int, default=0)
@@ -2933,7 +2990,8 @@ def main():
 
     os.makedirs(args.out, exist_ok=True)
     log_path = os.path.join(args.out, "run_v11.log")
-    sys.stdout = TeeStream(sys.stdout, log_path)
+    if not _same_file_as_stdout(sys.stdout, log_path):
+        sys.stdout = TeeStream(sys.stdout, log_path)
 
     torch.set_num_threads(2)
     torch.manual_seed(args.seed)
@@ -2970,6 +3028,8 @@ def main():
         args.kl_bc_zero_upd = 20 if is_mini else (45 if is_a100_full else 60)
     if args.bc_evict_upd < 0:
         args.bc_evict_upd = 15 if is_mini else (30 if is_a100_full else 40)
+    if args.sil_max_chunks < 0:
+        args.sil_max_chunks = 1200 if is_mini else 2400
     if args.exit_every < 0:
         args.exit_every = 10 if is_mini else 15
     if args.eval_every < 0:
@@ -2986,6 +3046,12 @@ def main():
         args.eval_workers = 4 if is_mini else 8
     if args.eval_envs_per_worker <= 0:
         args.eval_envs_per_worker = 4 if is_mini else 2
+    if args.stage2_updates > 0:
+        args.co_train_draft = True
+        args.draft_rl_updates = args.stage2_updates
+    elif args.stage2_updates == 0:
+        args.co_train_draft = False
+        args.draft_rl_updates = 0
     if args.stage3_updates < 0:
         args.stage3_updates = (10 if is_mini else 60) if args.co_train_draft else 0
 
@@ -3115,10 +3181,36 @@ def main():
         flush=True,
     )
 
-    if args.init_from and os.path.exists(args.init_from):
+    bc_ckpt_local = os.path.join(args.out, "bc_pretrained.pt")
+    bc_ckpt_drive = os.path.join(args.gdrive_dir, "bc_pretrained.pt") if _gdrive_mount_ok(args.gdrive_dir) else ""
+    rl_ckpt_local = os.path.join(args.out, "latest_ckpt.pt")
+    resume_ckpt_path, resume_upd = (
+        pick_best_resume_checkpoint(args.out, args.gdrive_dir, "latest_ckpt.pt") if args.resume else (None, -1)
+    )
+    # Precedence rule: if --resume finds a valid latest_ckpt.pt with upd > start_upd, --resume ALWAYS wins!
+    if args.init_weights:
+        use_resume = bool(args.resume and resume_ckpt_path is not None and resume_upd > args.start_upd)
+    else:
+        use_resume = bool(args.resume and resume_ckpt_path is not None)
+    use_init_weights = (not use_resume) and bool(args.init_weights)
+
+    if use_init_weights:
+        if not os.path.exists(args.init_weights):
+            raise FileNotFoundError(f"--init-weights file not found: {args.init_weights}")
+        raw_iw = torch.load(args.init_weights, map_location=device, weights_only=False)
+        sd_iw = raw_iw["model"] if (isinstance(raw_iw, dict) and "model" in raw_iw and isinstance(raw_iw["model"], dict)) else raw_iw
+        sd_iw = strip_orig_mod_prefix(sd_iw)
+        policy.load_state_dict(sd_iw, strict=True)
+        policy.set_pair_bias_table(pair_bias_table)
+        print(
+            f"V11 HOT-START (--init-weights): loaded strict=True from {args.init_weights} | "
+            f"start_upd={args.start_upd + 1} warmstart_critic_upds={args.warmstart_critic_upds} (skipping Stage 1A BC)",
+            flush=True,
+        )
+    elif (not use_resume) and args.init_from and os.path.exists(args.init_from):
         raw_sd = torch.load(args.init_from, map_location=device, weights_only=False)
         sd = raw_sd["model"] if (isinstance(raw_sd, dict) and "model" in raw_sd) else raw_sd
-        policy.load_state_dict(sd, strict=False)
+        policy.load_state_dict(strip_orig_mod_prefix(sd), strict=False)
         print(f"V11 INIT_FROM: loaded weights from {args.init_from}", flush=True)
 
     if args.compile and use_amp:
@@ -3140,16 +3232,32 @@ def main():
         store_dtype=obs_buf_dtype if use_amp else torch.float32,
     )
 
-    bc_ckpt_local = os.path.join(args.out, "bc_pretrained.pt")
-    bc_ckpt_drive = os.path.join(args.gdrive_dir, "bc_pretrained.pt") if _gdrive_mount_ok(args.gdrive_dir) else ""
-    rl_ckpt_local = os.path.join(args.out, "latest_ckpt.pt")
-    resume_ckpt_path, resume_upd = (
-        pick_best_resume_checkpoint(args.out, args.gdrive_dir, "latest_ckpt.pt") if args.resume else (None, -1)
-    )
     bc_anchor = None
 
-    # --- STAGE 1A: SEQUENTIAL-TBPTT BC (100% Real Stages!) ---
-    if args.verified_copilots and os.path.exists(args.verified_copilots) and args.bc_rounds > 0:
+    # --- STAGE 1A: SEQUENTIAL-TBPTT BC (100% Real Stages; skipped on --resume or --init-weights!) ---
+    if use_resume:
+        # Never re-run Stage 1A BC on resume; restore bc_anchor only if KL-to-BC is still active.
+        if (resume_upd + 1) < args.kl_bc_zero_upd:
+            anc_src = None
+            if os.path.exists(bc_ckpt_local):
+                anc_src = bc_ckpt_local
+            elif bc_ckpt_drive and os.path.exists(bc_ckpt_drive):
+                shutil.copy2(bc_ckpt_drive, bc_ckpt_local)
+                anc_src = bc_ckpt_local
+            elif args.init_weights and os.path.exists(args.init_weights):
+                anc_src = args.init_weights
+            if anc_src is not None:
+                raw_anc = torch.load(anc_src, map_location=device, weights_only=False)
+                sd_anc = raw_anc["model"] if (isinstance(raw_anc, dict) and "model" in raw_anc and isinstance(raw_anc["model"], dict)) else raw_anc
+                policy.load_state_dict(strip_orig_mod_prefix(sd_anc), strict=False)
+                policy.set_pair_bias_table(pair_bias_table)
+                bc_anchor = _make_amp_anchor(policy, pair_bias_table, amp_dtype, use_amp, args.compile, compile_mode=compile_mode)
+                print(f"V11 RESUME: restored bc_anchor from {anc_src} (skipping Stage 1A BC)", flush=True)
+        else:
+            print(f"V11 RESUME: upd={resume_upd} >= kl_bc_zero_upd={args.kl_bc_zero_upd}, skipping Stage 1A BC & bc_anchor", flush=True)
+    elif use_init_weights:
+        bc_anchor = _make_amp_anchor(policy, pair_bias_table, amp_dtype, use_amp, args.compile, compile_mode=compile_mode)
+    elif args.verified_copilots and os.path.exists(args.verified_copilots) and args.bc_rounds > 0:
         cached_bc = None
         if os.path.exists(bc_ckpt_local):
             cached_bc = bc_ckpt_local
@@ -3157,8 +3265,8 @@ def main():
             cached_bc = bc_ckpt_drive
             shutil.copy2(bc_ckpt_drive, bc_ckpt_local)
 
-        if cached_bc is not None and (args.resume or resume_ckpt_path is not None):
-            policy.load_state_dict(torch.load(cached_bc, map_location=device, weights_only=True), strict=False)
+        if cached_bc is not None and args.resume:
+            policy.load_state_dict(strip_orig_mod_prefix(torch.load(cached_bc, map_location=device, weights_only=True)), strict=False)
             print(f"V11 STAGE 1A: loaded cached BC checkpoint {cached_bc}", flush=True)
         else:
             streamer = BCReplayStreamerV11(
@@ -3279,18 +3387,27 @@ def main():
     start_upd = 1
     prior_elapsed = 0.0
     warmup_done = (bc_anchor is None) or (args.critic_warmup_max <= 0)
+    hotstart_warm_end_upd = 0
+    hotstart_lr_ramp_active = False
+    hotstart_ppo_step = 0
+    HOTSTART_LR_RAMP = (0.25, 0.60, 1.00)
 
-    if args.resume and resume_ckpt_path is not None:
+    if use_resume:
         ck = torch.load(resume_ckpt_path, map_location=device, weights_only=False)
-        policy.load_state_dict(ck["model"])
+        policy.load_state_dict(strip_orig_mod_prefix(ck["model"]), strict=True)
         policy.set_pair_bias_table(pair_bias_table)
         if "ema_model" in ck:
-            ema_policy.load_state_dict(ck["ema_model"])
+            ema_policy.load_state_dict(strip_orig_mod_prefix(ck["ema_model"]), strict=True)
             ema_policy.set_pair_bias_table(pair_bias_table)
         else:
             ema_policy.load_state_dict(policy.state_dict())
             ema_policy.set_pair_bias_table(pair_bias_table)
         optimizer.load_state_dict(ck["optimizer"])
+        if "critic_warm_opt" in ck:
+            try:
+                critic_warm_opt.load_state_dict(ck["critic_warm_opt"])
+            except Exception:
+                pass
         start_upd = int(ck["upd"]) + 1
         stage_win_ema = np.array(ck.get("stage_win_ema", ck["stage_3s_ema"]), dtype=np.float32)
         stage_3s_ema = np.array(ck["stage_3s_ema"], dtype=np.float32)
@@ -3299,7 +3416,26 @@ def main():
         best_seen_val_score = float(ck.get("best_seen_val_score", -1e9))
         prior_elapsed = float(ck.get("elapsed_s", 0.0))
         warmup_done = bool(ck.get("warmup_done", True))
-        print(f"V11 RESUME: loaded {resume_ckpt_path} (upd={resume_upd}) -> continuing from upd {start_upd}..{args.updates}", flush=True)
+        hotstart_warm_end_upd = int(ck.get("hotstart_warm_end_upd", 0))
+        hotstart_lr_ramp_active = bool(ck.get("hotstart_lr_ramp_active", False))
+        hotstart_ppo_step = int(ck.get("hotstart_ppo_step", 0))
+        print(
+            f"V11 RESUME: loaded {resume_ckpt_path} (upd={resume_upd}, warmup_done={warmup_done}) "
+            f"-> continuing from upd {start_upd}..{args.updates}",
+            flush=True,
+        )
+    elif use_init_weights:
+        start_upd = args.start_upd + 1
+        hotstart_warm_end_upd = args.start_upd + max(0, args.warmstart_critic_upds)
+        warmup_done = (args.warmstart_critic_upds <= 0)
+        hotstart_lr_ramp_active = True
+        hotstart_ppo_step = 0
+        print(
+            f"V11 HOT-START READY: upd {start_upd}..{args.updates} | "
+            f"WARM={start_upd}..{hotstart_warm_end_upd} ({args.warmstart_critic_upds} upds) -> "
+            f"PPO actor LR ramp (0.25 -> 0.60 -> 1.00 over 3 upds)",
+            flush=True,
+        )
     elif bc_anchor is not None and not args.skip_bc_eval:
         e_seen, _ = eval_suite_v11(eval_seen_env, policy, device, amp_dtype, probe_seen)
         e_unseen_merged, _ = eval_suite_v11(eval_unseen_seenops, policy, device, amp_dtype, unseen_all)
@@ -3318,7 +3454,7 @@ def main():
             "eval_seen_probe16": e_seen, "eval_unseen_v4_8": e_uv4, "eval_unseen_new_8": e_unew,
             "eval_double_unseen_16": e_2x0,
         })
-        json.dump(history, open(os.path.join(args.out, "metrics.json"), "w"), indent=2)
+        _atomic_json_dump(history, os.path.join(args.out, "metrics.json"))
         atomic_sync_to_gdrive(args.out, args.gdrive_dir, ["metrics.json", "run_v11.log"])
 
     T, C = args.rollout_steps, args.chunk_len
@@ -3339,6 +3475,7 @@ def main():
             "model": policy.state_dict(),
             "ema_model": ema_policy.state_dict(),
             "optimizer": optimizer.state_dict(),
+            "critic_warm_opt": critic_warm_opt.state_dict(),
             "upd": upd_num,
             "preset": args.preset,
             "stage_win_ema": stage_win_ema.tolist(),
@@ -3348,26 +3485,43 @@ def main():
             "best_seen_val_score": best_seen_val_score,
             "elapsed_s": elapsed_tot,
             "warmup_done": warmup_done,
+            "hotstart_warm_end_upd": hotstart_warm_end_upd,
+            "hotstart_lr_ramp_active": hotstart_lr_ramp_active,
+            "hotstart_ppo_step": hotstart_ppo_step,
         }, tmp_ck)
         os.replace(tmp_ck, rl_ckpt_local)
-        json.dump(history, open(os.path.join(args.out, "metrics.json"), "w"), indent=2)
+        _atomic_json_dump(history, os.path.join(args.out, "metrics.json"))
         if sync_drive:
             atomic_sync_to_gdrive(args.out, args.gdrive_dir, ["latest_ckpt.pt", "best_policy.pt", "metrics.json", "run_v11.log"])
 
-    diff_now = difficulty_schedule(start_upd, max(1, args.updates), args.start_diff)
-    env.set_config(
-        difficulty_scale=diff_now,
-        enable_try2=bool(args.enable_try2),
-        multi_trial_k=args.multi_trial_k,
-        biased_squad_prob=args.biased_squad_prob,
-        vision_coarse_prob=0.0,
-        random_skill_prob=args.random_skill_prob,
-        mini_roster_prob=args.mini_roster_prob,
-        three_star_bonus=args.three_star_bonus,
-        pbrs_scale=args.pbrs_start,
-        level_tier_dr_prob=args.level_tier_dr_prob,
-        remix_prob=remix_prob_eff,
-    )
+    def _build_env_cfg(u: int, u_in_warmup: bool) -> tuple[dict, float, float, float, float]:
+        d_now = difficulty_schedule(u, max(1, args.updates), args.start_diff)
+        vc_n = 0.0
+        if args.vision_coarse_max > 0 and u > args.vision_coarse_start:
+            vc_n = min(
+                args.vision_coarse_max,
+                args.vision_coarse_max * (u - args.vision_coarse_start) / max(1, args.vision_coarse_ramp),
+            )
+        fr = min(1.0, max(0.0, (u - 1 - args.critic_warmup_max)) / max(1, args.updates - args.critic_warmup_max))
+        pb_n = args.pbrs_start if u_in_warmup else round(args.pbrs_start + (args.pbrs_end - args.pbrs_start) * fr, 4)
+        cfg = dict(
+            difficulty_scale=d_now,
+            enable_try2=bool(args.enable_try2),
+            multi_trial_k=args.multi_trial_k,
+            biased_squad_prob=args.biased_squad_prob,
+            vision_coarse_prob=vc_n,
+            random_skill_prob=args.random_skill_prob,
+            mini_roster_prob=args.mini_roster_prob,
+            three_star_bonus=args.three_star_bonus,
+            low_rarity_sim_prob=args.low_rarity_sim_prob,
+            pbrs_scale=pb_n,
+            level_tier_dr_prob=args.level_tier_dr_prob,
+            remix_prob=remix_prob_eff,
+        )
+        return cfg, d_now, vc_n, pb_n, fr
+
+    init_env_cfg, _, _, _, _ = _build_env_cfg(start_upd, not warmup_done)
+    env.set_config(**init_env_cfg)
     obs = env.reset(domain_rand=True)
     cur_vc = env.last_vision_coarse.copy()
     op_stat_dr = OpStatDR(N, device=device, jitter=0.12, drop_prob=0.05, enabled=bool(args.op_stat_dr))
@@ -3386,530 +3540,738 @@ def main():
     recent_wins, recent_3s, recent_kr, recent_rets, recent_t2_wins = [], [], [], [], []
     t_start = time.time()
 
-    buf_obs_gpu = {
-        "grid": torch.empty((T, N, GRID_CH, H_PAD, W_PAD), device=device, dtype=obs_buf_dtype),
-        "squad": torch.empty((T, N, N_SLOTS, SQUAD_DIM), device=device, dtype=obs_buf_dtype),
-        "global": torch.empty((T, N, GLOBAL_DIM), device=device, dtype=obs_buf_dtype),
-        "entities": torch.empty((T, N, N_ENTITIES, ENTITY_DIM), device=device, dtype=obs_buf_dtype),
-        "entity_tiles": torch.empty((T, N, N_ENTITIES), device=device, dtype=torch.int16),
-        "events": torch.empty((T, N, N_EVENTS, EVENT_DIM), device=device, dtype=obs_buf_dtype),
-        "event_tiles": torch.empty((T, N, N_EVENTS), device=device, dtype=torch.int16),
-        "squad_tiles": torch.empty((T, N, N_SLOTS), device=device, dtype=torch.int16),
-        "mask_type": torch.empty((T, N, 4), device=device, dtype=obs_buf_dtype),
-        "mask_slot": torch.empty((T, N, 4, N_SLOTS), device=device, dtype=obs_buf_dtype),
-        "mask_tile": torch.empty((T, N, N_SLOTS, TILES_PAD), device=device, dtype=obs_buf_dtype),
-        "dir_bias": torch.empty((T, N, TILES_PAD, 4, DIR_GEOM_DIMS), device=device, dtype=torch.uint8),
-        "priv_obs": torch.empty((T, N, PRIV_DIM), device=device, dtype=obs_buf_dtype),
-        "stage_idx": torch.empty((T, N), device=device, dtype=torch.int32),
-    }
-    buf_clean_squad_gpu = torch.empty((T, N, N_SLOTS, SQUAD_DIM), device=device, dtype=obs_buf_dtype)
-    buf_h_all_gpu = torch.empty((T, N, policy.n_latents, policy.d_model), device=device, dtype=obs_buf_dtype if use_amp else torch.float32)
-    buf_act_gpu = torch.empty((T, N, 4), device=device, dtype=torch.long)
-    buf_logp_gpu = torch.empty((T, N), device=device, dtype=torch.float32)
-    buf_val_gpu = torch.empty((T, N), device=device, dtype=torch.float32)
-    buf_vobs_mean_gpu = torch.empty((T, N), device=device, dtype=torch.float32)
-    buf_vobs_std_gpu = torch.empty((T, N), device=device, dtype=torch.float32)
-    gpu_env_arange = torch.arange(N, device=device)
+    use_async_appo = bool(args.async_appo)
+    vtrace_sub_bs = resolve_vtrace_sub_bs(N, mb_chunks, device)
+    async_pipe: AsyncRolloutPipeline | None = None
+    buf_obs_gpu = None
+    buf_clean_squad_gpu = None
+    buf_h_all_gpu = None
 
-    buf_rew_np = np.empty((T, N), dtype=np.float32)
-    buf_done_np = np.empty((T, N), dtype=np.float32)
-    buf_op_died_np = np.empty((T, N), dtype=np.float32)
-    buf_leaked_np = np.empty((T, N), dtype=np.float32)
-    buf_ep_win_np = np.zeros((T, N), dtype=np.float32)
-    buf_ep_leaked_np = np.zeros((T, N), dtype=np.float32)
-    buf_ep_kr_np = np.zeros((T, N), dtype=np.float32)
-    buf_stage_idx_np = np.zeros((T, N), dtype=np.int32)
-    buf_is_try2_np = np.zeros((T, N), dtype=np.int32)
-    buf_3s_done_np = np.zeros((T, N), dtype=np.float32)
-    buf_vc_np = np.zeros((T, N), dtype=np.float32)
+    if use_async_appo:
+        print(
+            f"V11 ASYNC APPO: enabled (1-step overlap + V-trace rho_bar={args.vtrace_rho_bar:.2f} "
+            f"c_bar={args.vtrace_c_bar:.2f} sub_bs={vtrace_sub_bs} "
+            f"shadow_dtype={amp_dtype if (use_amp and amp_dtype == torch.bfloat16) else torch.float32})",
+            flush=True,
+        )
+        if start_upd <= args.updates:
+            async_pipe = AsyncRolloutPipeline(
+                policy=policy,
+                env=env,
+                pair_bias_table=pair_bias_table,
+                T=T,
+                device=device,
+                amp_dtype=amp_dtype,
+                obs_buf_dtype=obs_buf_dtype,
+                use_amp=use_amp,
+                op_stat_dr=op_stat_dr,
+                use_klein4=use_klein4,
+                klein4_meta_gpu=klein4_meta_gpu,
+                use_ping_pong=use_ping_pong,
+                n_train_stages=len(train_stages),
+                stage_win_ema=stage_win_ema,
+                stage_3s_ema=stage_3s_ema,
+                stage_kr_ema=stage_kr_ema,
+                frontier_weights_fn=compute_frontier_stage_weights,
+                initial_obs=obs,
+                initial_cur_vc=cur_vc,
+            )
+    else:
+        buf_obs_gpu = {
+            "grid": torch.empty((T, N, GRID_CH, H_PAD, W_PAD), device=device, dtype=obs_buf_dtype),
+            "squad": torch.empty((T, N, N_SLOTS, SQUAD_DIM), device=device, dtype=obs_buf_dtype),
+            "global": torch.empty((T, N, GLOBAL_DIM), device=device, dtype=obs_buf_dtype),
+            "entities": torch.empty((T, N, N_ENTITIES, ENTITY_DIM), device=device, dtype=obs_buf_dtype),
+            "entity_tiles": torch.empty((T, N, N_ENTITIES), device=device, dtype=torch.int16),
+            "events": torch.empty((T, N, N_EVENTS, EVENT_DIM), device=device, dtype=obs_buf_dtype),
+            "event_tiles": torch.empty((T, N, N_EVENTS), device=device, dtype=torch.int16),
+            "squad_tiles": torch.empty((T, N, N_SLOTS), device=device, dtype=torch.int16),
+            "mask_type": torch.empty((T, N, 4), device=device, dtype=obs_buf_dtype),
+            "mask_slot": torch.empty((T, N, 4, N_SLOTS), device=device, dtype=obs_buf_dtype),
+            "mask_tile": torch.empty((T, N, N_SLOTS, TILES_PAD), device=device, dtype=obs_buf_dtype),
+            "dir_bias": torch.empty((T, N, TILES_PAD, 4, DIR_GEOM_DIMS), device=device, dtype=torch.uint8),
+            "priv_obs": torch.empty((T, N, PRIV_DIM), device=device, dtype=obs_buf_dtype),
+            "stage_idx": torch.empty((T, N), device=device, dtype=torch.int32),
+        }
+        buf_clean_squad_gpu = torch.empty((T, N, N_SLOTS, SQUAD_DIM), device=device, dtype=obs_buf_dtype)
+        buf_h_all_gpu = torch.empty((T, N, policy.n_latents, policy.d_model), device=device, dtype=obs_buf_dtype if use_amp else torch.float32)
+        buf_act_gpu = torch.empty((T, N, 4), device=device, dtype=torch.long)
+        buf_logp_gpu = torch.empty((T, N), device=device, dtype=torch.float32)
+        buf_val_gpu = torch.empty((T, N), device=device, dtype=torch.float32)
+        buf_vobs_mean_gpu = torch.empty((T, N), device=device, dtype=torch.float32)
+        buf_vobs_std_gpu = torch.empty((T, N), device=device, dtype=torch.float32)
+        gpu_env_arange = torch.arange(N, device=device)
+
+        buf_rew_np = np.empty((T, N), dtype=np.float32)
+        buf_done_np = np.empty((T, N), dtype=np.float32)
+        buf_op_died_np = np.empty((T, N), dtype=np.float32)
+        buf_leaked_np = np.empty((T, N), dtype=np.float32)
+        buf_ep_win_np = np.zeros((T, N), dtype=np.float32)
+        buf_ep_leaked_np = np.zeros((T, N), dtype=np.float32)
+        buf_ep_kr_np = np.zeros((T, N), dtype=np.float32)
+        buf_stage_idx_np = np.zeros((T, N), dtype=np.int32)
+        buf_is_try2_np = np.zeros((T, N), dtype=np.int32)
+        buf_3s_done_np = np.zeros((T, N), dtype=np.float32)
+        buf_vc_np = np.zeros((T, N), dtype=np.float32)
 
     lr_floor = 0.30 if is_mini else 0.15
     last_upd_done = start_upd - 1
-    for upd in range(start_upd, args.updates + 1):
-        in_warmup = not warmup_done
-        diff_now = difficulty_schedule(upd, args.updates, args.start_diff)
-        vc_now = 0.0
-        if args.vision_coarse_max > 0 and upd > args.vision_coarse_start:
-            vc_now = min(args.vision_coarse_max, args.vision_coarse_max * (upd - args.vision_coarse_start) / max(1, args.vision_coarse_ramp))
+    policy_ver = 0
 
-        frac = min(1.0, max(0.0, (upd - 1 - args.critic_warmup_max)) / max(1, args.updates - args.critic_warmup_max))
-        pbrs_now = args.pbrs_start if in_warmup else round(args.pbrs_start + (args.pbrs_end - args.pbrs_start) * frac, 4)
+    def to_chunks_gpu(x: torch.Tensor) -> torch.Tensor:
+        sh = x.shape
+        return x.reshape(n_chunks_per_env, C, N, *sh[2:]).transpose(0, 1).reshape(C, total_chunks, *sh[2:]).contiguous()
 
-        cur_env_cfg = dict(
-            difficulty_scale=diff_now,
-            enable_try2=bool(args.enable_try2),
-            multi_trial_k=args.multi_trial_k,
-            biased_squad_prob=args.biased_squad_prob,
-            vision_coarse_prob=vc_now,
-            random_skill_prob=args.random_skill_prob,
-            mini_roster_prob=args.mini_roster_prob,
-            three_star_bonus=args.three_star_bonus,
-            low_rarity_sim_prob=args.low_rarity_sim_prob,
-            pbrs_scale=pbrs_now,
-            level_tier_dr_prob=args.level_tier_dr_prob,
-            remix_prob=remix_prob_eff,
-        )
-        env.set_config(**cur_env_cfg)
+    try:
+        if async_pipe is not None:
+            async_pipe.start_prefetch(
+                start_upd,
+                policy_ver,
+                init_env_cfg,
+                use_frontier_weights=(start_upd >= 3 and (use_resume or float(stage_win_ema.max()) > 0.0)),
+            )
 
-        lr_scale = lr_floor + (1.0 - lr_floor) * 0.5 * (1.0 + np.cos(np.pi * frac))
-        if not in_warmup:
-            optimizer.param_groups[0]["lr"] = args.lr * 1.5 * lr_scale
-            optimizer.param_groups[1]["lr"] = args.lr * lr_scale
-            optimizer.param_groups[2]["lr"] = args.lr * 0.5 * lr_scale
-            optimizer.param_groups[3]["lr"] = args.lr * 2.0 * lr_scale
+        for upd in range(start_upd, args.updates + 1):
+            t_upd0 = time.perf_counter()
+            in_warmup = not warmup_done
+            cur_env_cfg, diff_now, vc_now, pbrs_now, frac = _build_env_cfg(upd, in_warmup)
 
-        ent_coef = 0.008 + (0.002 - 0.008) * frac
-        fw_coef = 0.15 if upd <= 80 else 0.05
-        aux_coef = 0.08 + (0.02 - 0.08) * frac
-        tile_aux_coef = 0.05 + (0.01 - 0.05) * frac
-        op_aux_coef = 0.05 + (0.01 - 0.05) * frac
+            lr_scale = lr_floor + (1.0 - lr_floor) * 0.5 * (1.0 + np.cos(np.pi * frac))
+            actor_lr_ramp = 1.0
+            if not in_warmup:
+                if hotstart_lr_ramp_active:
+                    actor_lr_ramp = HOTSTART_LR_RAMP[min(hotstart_ppo_step, len(HOTSTART_LR_RAMP) - 1)]
+                optimizer.param_groups[0]["lr"] = args.lr * 1.5 * lr_scale
+                optimizer.param_groups[1]["lr"] = args.lr * lr_scale * actor_lr_ramp
+                optimizer.param_groups[2]["lr"] = args.lr * 0.5 * lr_scale * actor_lr_ramp
+                optimizer.param_groups[3]["lr"] = args.lr * 2.0 * lr_scale * actor_lr_ramp
 
-        if bc_anchor is not None and upd < args.kl_bc_zero_upd:
-            bc_frac = max(0.0, min(1.0, (upd - args.critic_warmup_max) / max(1, args.kl_bc_zero_upd - args.critic_warmup_max)))
-            kl_bc_coef = args.kl_bc_start * (1.0 - bc_frac)
-            kl_ema_coef = 0.0
-        else:
-            kl_bc_coef = 0.0
-            kl_ema_coef = args.kl_ema
-            if bc_anchor is not None and upd >= args.kl_bc_zero_upd:
-                bc_anchor = None
-                h_anc = None
-                h_ema.zero_()
-                if device.type == "cuda":
-                    torch.cuda.empty_cache()
+            ent_coef = 0.008 + (0.002 - 0.008) * frac
+            fw_coef = 0.15 if upd <= 80 else 0.05
+            aux_coef = 0.08 + (0.02 - 0.08) * frac
+            tile_aux_coef = 0.05 + (0.01 - 0.05) * frac
+            op_aux_coef = 0.05 + (0.01 - 0.05) * frac
 
-        buf_3s_done_np.fill(0.0)
-        buf_ep_win_np.fill(0.0)
-        buf_ep_leaked_np.fill(0.0)
-        buf_ep_kr_np.fill(0.0)
-
-        def _process_step_results(t_idx: int, s_lo: int, s_hi: int, rew_s, dones_s, infos_s, h_next_s: torch.Tensor):
-            cur_vc[s_lo:s_hi] = infos_s["vision_coarse"]
-            buf_rew_np[t_idx, s_lo:s_hi] = rew_s
-            buf_done_np[t_idx, s_lo:s_hi] = dones_s.astype(np.float32)
-            buf_op_died_np[t_idx, s_lo:s_hi] = (infos_s["op_died"] > 0.5).astype(np.float32)
-            buf_leaked_np[t_idx, s_lo:s_hi] = (infos_s["leaked"] > 0.5).astype(np.float32)
-            buf_stage_idx_np[t_idx, s_lo:s_hi] = infos_s["stage_idx"]
-            buf_is_try2_np[t_idx, s_lo:s_hi] = infos_s["is_try2"].astype(np.int32)
-
-            done_t_gpu = torch.from_numpy(buf_done_np[t_idx, s_lo:s_hi]).to(device=device, dtype=torch.float32, non_blocking=True)
-            h_mem[s_lo:s_hi].copy_(h_next_s * (1.0 - done_t_gpu).view(s_hi - s_lo, 1, 1))
-            d_local = torch.nonzero(done_t_gpu > 0.5, as_tuple=False).squeeze(-1)
-            if d_local.numel() > 0:
-                d_global = d_local + s_lo
-                op_stat_dr.reset_env_indices(d_global)
-                if use_klein4:
-                    env_sym.index_copy_(0, d_global, torch.randint(0, 4, (d_global.numel(),), device=device, dtype=torch.long))
-
-            ep_rets[s_lo:s_hi] += rew_s
-            for li_d in np.flatnonzero(dones_s):
-                g_i = s_lo + int(li_d)
-                si = int(infos_s["stage_idx"][li_d])
-                w_i = float(infos_s["win"][li_d])
-                ts = float(infos_s["three_star"][li_d])
-                kr_i = float(infos_s["kills_ratio"][li_d])
-                leaks_i = float(infos_s["leaks"][li_d])
-                is_t2 = bool(infos_s["is_try2"][li_d])
-                is_bal = bool(infos_s["is_balanced"][li_d])
-                buf_3s_done_np[t_idx, g_i] = ts
-                buf_ep_win_np[t_idx, g_i] = w_i
-                buf_ep_leaked_np[t_idx, g_i] = 1.0 if leaks_i > 0.5 else 0.0
-                buf_ep_kr_np[t_idx, g_i] = kr_i
-                if is_bal and (not is_t2) and 0 <= si < len(stage_3s_ema):
-                    stage_win_ema[si] = 0.85 * stage_win_ema[si] + 0.15 * w_i
-                    stage_3s_ema[si] = 0.85 * stage_3s_ema[si] + 0.15 * ts
-                    stage_kr_ema[si] = 0.85 * stage_kr_ema[si] + 0.15 * kr_i
-                recent_wins.append(w_i)
-                recent_3s.append(ts)
-                recent_kr.append(kr_i)
-                recent_rets.append(float(ep_rets[g_i]))
-                if is_t2:
-                    recent_t2_wins.append(w_i)
-                ep_rets[g_i] = 0.0
-
-        def _infer_slice(t_idx: int, obs_slice: dict, s_lo: int, s_hi: int, env_idx_t: torch.Tensor | None, ar_t: torch.Tensor):
-            buf_h_all_gpu[t_idx, s_lo:s_hi].copy_(h_mem[s_lo:s_hi])
-            obs_t = obs_to_torch(obs_slice, device, float_dtype=obs_buf_dtype)
-            raw_si = obs_t["stage_idx"]
-            if use_klein4:
-                sym_s = env_sym[s_lo:s_hi]
-                obs_t = apply_klein4_obs_torch(obs_t, sym_s, klein4_meta_gpu[0], klein4_meta_gpu[1], klein4_meta_gpu[2])
-            buf_clean_squad_gpu[t_idx, s_lo:s_hi].copy_(obs_t["squad"])
-            obs_t["squad"] = op_stat_dr.apply(obs_t["squad"], env_indices=env_idx_t)
-            act, logp, val, h_next_s, vobs_m, vobs_s = policy.act_step(obs_t, h_mem=h_mem[s_lo:s_hi], return_v_obs=True)
-
-            for k, v in obs_t.items():
-                if k == "dir_bias":
-                    chosen_db = v[ar_t, act[:, 1].clamp(0, N_SLOTS - 1)]
-                    buf_obs_gpu[k][t_idx, s_lo:s_hi].copy_(chosen_db)
-                else:
-                    buf_obs_gpu[k][t_idx, s_lo:s_hi].copy_(v)
-            buf_act_gpu[t_idx, s_lo:s_hi].copy_(act)
-            buf_logp_gpu[t_idx, s_lo:s_hi].copy_(logp)
-            buf_val_gpu[t_idx, s_lo:s_hi].copy_(val)
-            buf_vobs_mean_gpu[t_idx, s_lo:s_hi].copy_(vobs_m)
-            buf_vobs_std_gpu[t_idx, s_lo:s_hi].copy_(vobs_s)
-            buf_vc_np[t_idx, s_lo:s_hi] = cur_vc[s_lo:s_hi]
-
-            act_env = apply_klein4_act_torch(act, env_sym[s_lo:s_hi], klein4_meta_gpu[1], klein4_meta_gpu[2], stage_idx=raw_si) if use_klein4 else act
-            return act_env.cpu().numpy(), h_next_s
-
-        t_r0 = time.time()
-        policy.eval()
-        with torch.inference_mode(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-            if use_ping_pong:
-                obs_h0 = env.get_obs_half(0)
-                obs_h1 = env.get_obs_half(1)
-                act_h0_np, h_next_0 = _infer_slice(0, obs_h0, 0, half_n0, half_idx0, half_ar0)
-                env.step_half_async(0, act_h0_np, auto_reset=True, domain_rand=True)
-                act_h1_np, h_next_1 = _infer_slice(0, obs_h1, half_n0, N, half_idx1, half_ar1)
-                obs_h0, rew_h0, dones_h0, infos_h0 = env.step_half_wait(0)
-                env.step_half_async(1, act_h1_np, auto_reset=True, domain_rand=True)
-                _process_step_results(0, 0, half_n0, rew_h0, dones_h0, infos_h0, h_next_0)
-
-                for t in range(1, T):
-                    act_h0_np, h_next_0 = _infer_slice(t, obs_h0, 0, half_n0, half_idx0, half_ar0)
-                    obs_h1, rew_h1, dones_h1, infos_h1 = env.step_half_wait(1)
-                    env.step_half_async(0, act_h0_np, auto_reset=True, domain_rand=True)
-                    _process_step_results(t - 1, half_n0, N, rew_h1, dones_h1, infos_h1, h_next_1)
-
-                    act_h1_np, h_next_1 = _infer_slice(t, obs_h1, half_n0, N, half_idx1, half_ar1)
-                    obs_h0, rew_h0, dones_h0, infos_h0 = env.step_half_wait(0)
-                    env.step_half_async(1, act_h1_np, auto_reset=True, domain_rand=True)
-                    _process_step_results(t, 0, half_n0, rew_h0, dones_h0, infos_h0, h_next_0)
-
-                obs_h1, rew_h1, dones_h1, infos_h1 = env.step_half_wait(1)
-                _process_step_results(T - 1, half_n0, N, rew_h1, dones_h1, infos_h1, h_next_1)
-                obs = env._obs_bufs
+            if bc_anchor is not None and upd < args.kl_bc_zero_upd:
+                bc_frac = max(0.0, min(1.0, (upd - args.critic_warmup_max) / max(1, args.kl_bc_zero_upd - args.critic_warmup_max)))
+                kl_bc_coef = args.kl_bc_start * (1.0 - bc_frac)
+                kl_ema_coef = 0.0
             else:
-                for t in range(T):
-                    act_np, h_next = _infer_slice(t, obs, 0, N, None, gpu_env_arange)
-                    obs, rew, dones, infos = env.step(act_np, auto_reset=True, domain_rand=True)
-                    _process_step_results(t, 0, N, rew, dones, infos, h_next)
+                kl_bc_coef = 0.0
+                kl_ema_coef = args.kl_ema
+                if bc_anchor is not None and upd >= args.kl_bc_zero_upd:
+                    bc_anchor = None
+                    h_anc = None
+                    h_ema.zero_()
+                    if device.type == "cuda":
+                        torch.cuda.empty_cache()
 
-            next_obs_t = obs_to_torch(obs, device, float_dtype=obs_buf_dtype)
-            if use_klein4:
-                next_obs_t = apply_klein4_obs_torch(next_obs_t, env_sym, klein4_meta_gpu[0], klein4_meta_gpu[1], klein4_meta_gpu[2])
-            next_obs_t["squad"] = op_stat_dr.apply(next_obs_t["squad"])
-            next_val_gpu = policy.act_step(next_obs_t, h_mem=h_mem)[2].float()
-        t_roll = time.time() - t_r0
+            overlap_wait_s = 0.0
+            t_vtrace = 0.0
+            vtrace_stats = {"beh_kl": 0.0, "beh_kl_schulman": 0.0, "clip_rho_frac": 0.0, "ratio_mean": 1.0}
+            exit_info = None
 
-        if upd >= 3:
-            frontier_w = compute_frontier_stage_weights(stage_win_ema, stage_3s_ema, stage_kr_ema)
-            env.set_stage_weights(frontier_w.tolist())
+            if use_async_appo:
+                # 1. Wait for current rollout slot; background collector thread is now PARKED!
+                slot, overlap_wait_s = async_pipe.acquire_ready_slot()
+                t_roll = slot.t_roll
+                if slot.stage_win_ema_snap is not None:
+                    stage_win_ema[:] = slot.stage_win_ema_snap
+                    stage_3s_ema[:] = slot.stage_3s_ema_snap
+                    stage_kr_ema[:] = slot.stage_kr_ema_snap
+                for w_i, ts_i, kr_i, ret_i, is_t2_i in slot.ep_records:
+                    recent_wins.append(w_i)
+                    recent_3s.append(ts_i)
+                    recent_kr.append(kr_i)
+                    recent_rets.append(ret_i)
+                    if is_t2_i:
+                        recent_t2_wins.append(w_i)
 
-        buf_rew_gpu = torch.from_numpy(buf_rew_np).to(device=device, non_blocking=True)
-        buf_done_gpu = torch.from_numpy(buf_done_np).to(device=device, non_blocking=True)
-        buf_op_died_gpu = torch.from_numpy(buf_op_died_np).to(device=device, non_blocking=True)
-        buf_leaked_gpu = torch.from_numpy(buf_leaked_np).to(device=device, non_blocking=True)
-        buf_ep_win_gpu = torch.from_numpy(buf_ep_win_np).to(device=device, non_blocking=True)
-        buf_ep_leaked_gpu = torch.from_numpy(buf_ep_leaked_np).to(device=device, non_blocking=True)
-        buf_ep_kr_gpu = torch.from_numpy(buf_ep_kr_np).to(device=device, non_blocking=True)
-        buf_vc_gpu = torch.from_numpy(buf_vc_np).to(device=device, non_blocking=True)
-
-        adv_gpu, returns_gpu, risk_tgt_gpu, risk_mask_gpu, aux_slow_tgt_gpu, aux_slow_mask_gpu = (
-            compute_gae_risk_and_slow_aux_gpu(
-                buf_rew_gpu, buf_val_gpu, buf_done_gpu, buf_op_died_gpu, buf_leaked_gpu,
-                buf_ep_win_gpu, buf_ep_leaked_gpu, buf_ep_kr_gpu, next_val_gpu,
-                gamma=args.gamma, gae_lambda=args.gae_lambda, horizon_tail=10,
-            )
-        )
-        tile_tgt_gpu, tile_mask_gpu, op_tgt_gpu, op_mask_gpu = compute_tile_and_op_aux_targets_gpu(
-            buf_obs_gpu["grid"], buf_obs_gpu["squad"], buf_act_gpu, buf_done_gpu, risk_mask_gpu,
-            horizon=10, vision_coarse_seq=buf_vc_gpu,
-        )
-
-        # Harvest online 3* wins into DualKeySILBufferV11 with CLEAN un-jittered squad + clean Try-1 h_mem!
-        if diff_now >= 0.85:
-            win_t_arr, win_i_arr = np.nonzero(buf_3s_done_np > 0.5)
-            for t_end, i in zip(win_t_arr.tolist(), win_i_arr.tolist()):
-                prev_d = np.flatnonzero(buf_done_np[:t_end, i] > 0.5)
-                t0_ep = int(prev_d[-1] + 1) if len(prev_d) else 0
-                if t_end - t0_ep + 1 >= C:
-                    si = int(buf_stage_idx_np[t_end, i])
-                    si_key = (500 + (si % 48)) if si >= len(train_stages) else si
-                    gsi = int(buf_obs_gpu["stage_idx"][t_end, i].item())
-                    t2_flag = int(buf_is_try2_np[t_end, i])
-                    ep_obs = {k: v[t0_ep : t_end + 1, i] for k, v in buf_obs_gpu.items() if k != "stage_idx"}
-                    ep_obs["squad"] = buf_clean_squad_gpu[t0_ep : t_end + 1, i]
-                    ep_act = buf_act_gpu[t0_ep : t_end + 1, i]
-                    ep_done = buf_done_gpu[t0_ep : t_end + 1, i]
-                    ep_ret = returns_gpu[t0_ep : t_end + 1, i]
-                    ep_h = buf_h_all_gpu[t0_ep : t_end + 1, i]
-                    sil_buf.add_episode_chunks(
-                        si_key, t2_flag, ep_obs, ep_act, ep_done, ep_ret, ep_h,
-                        global_stage_idx=gsi, is_bc=False, sample_weight=1.0,
+                # 2. Run ExIt (if scheduled) while collector is parked (zero GPU contention!)
+                if (not in_warmup) and args.exit_every > 0 and (upd % args.exit_every == 0) and slot.diff_now >= 0.85:
+                    exit_info = run_online_frontier_exit_to_sil(
+                        eval_seen_env, policy, sil_buf, train_stages, stage_3s_ema, stage_kr_ema,
+                        stage_to_global_sym0, device, amp_dtype, chunk_len=C, gamma=args.gamma,
+                        k_rollouts=4, temperature=0.45, seed_offset=upd,
                     )
-                    if t2_flag == 1 and (len(prev_d) > 0 or float(ep_obs["global"][0, 5].item()) < 0.05):
-                        hs_obs = make_hindsight_try1_obs(ep_obs)
-                        hs_h = recompute_clean_h_mem(policy, hs_obs, gsi, device, amp_dtype)
+
+                # 3. Sync shadow actor <- current policy & launch NEXT rollout into the other slot!
+                if upd < args.updates and not stop_requested:
+                    if in_warmup:
+                        nxt_in_warmup = not (
+                            (hotstart_warm_end_upd > 0 and upd >= hotstart_warm_end_upd)
+                            or (hotstart_warm_end_upd == 0 and upd >= args.critic_warmup_max)
+                        )
+                    else:
+                        nxt_in_warmup = False
+                    nxt_env_cfg, _, _, _, _ = _build_env_cfg(upd + 1, nxt_in_warmup)
+                    async_pipe.start_prefetch(
+                        upd + 1,
+                        policy_ver,
+                        nxt_env_cfg,
+                        use_frontier_weights=(upd + 1 >= 3),
+                    )
+
+                cur_buf_obs = slot.buf_obs
+                cur_buf_clean_squad = slot.buf_clean_squad
+                cur_buf_h_all = slot.buf_h_all
+                cur_buf_act = slot.buf_act
+                cur_buf_logp = slot.buf_logp
+                cur_buf_val = slot.buf_val
+                cur_buf_vobs_mean = slot.buf_vobs_mean
+                cur_buf_vobs_std = slot.buf_vobs_std
+                cur_next_val = slot.next_val
+                cur_rew_np = slot.buf_rew_np
+                cur_done_np = slot.buf_done_np
+                cur_op_died_np = slot.buf_op_died_np
+                cur_leaked_np = slot.buf_leaked_np
+                cur_ep_win_np = slot.buf_ep_win_np
+                cur_ep_leaked_np = slot.buf_ep_leaked_np
+                cur_ep_kr_np = slot.buf_ep_kr_np
+                cur_stage_idx_np = slot.buf_stage_idx_np
+                cur_is_try2_np = slot.buf_is_try2_np
+                cur_3s_done_np = slot.buf_3s_done_np
+                cur_vc_np = slot.buf_vc_np
+                slot_diff_now = slot.diff_now
+                lag_steps = policy_ver - slot.policy_ver
+            else:
+                env.set_config(**cur_env_cfg)
+                buf_3s_done_np.fill(0.0)
+                buf_ep_win_np.fill(0.0)
+                buf_ep_leaked_np.fill(0.0)
+                buf_ep_kr_np.fill(0.0)
+
+                def _process_step_results(t_idx: int, s_lo: int, s_hi: int, rew_s, dones_s, infos_s, h_next_s: torch.Tensor):
+                    cur_vc[s_lo:s_hi] = infos_s["vision_coarse"]
+                    buf_rew_np[t_idx, s_lo:s_hi] = rew_s
+                    buf_done_np[t_idx, s_lo:s_hi] = dones_s.astype(np.float32)
+                    buf_op_died_np[t_idx, s_lo:s_hi] = (infos_s["op_died"] > 0.5).astype(np.float32)
+                    buf_leaked_np[t_idx, s_lo:s_hi] = (infos_s["leaked"] > 0.5).astype(np.float32)
+                    buf_stage_idx_np[t_idx, s_lo:s_hi] = infos_s["stage_idx"]
+                    buf_is_try2_np[t_idx, s_lo:s_hi] = infos_s["is_try2"].astype(np.int32)
+
+                    done_t_gpu = torch.from_numpy(buf_done_np[t_idx, s_lo:s_hi]).to(device=device, dtype=torch.float32, non_blocking=True)
+                    h_mem[s_lo:s_hi].copy_(h_next_s * (1.0 - done_t_gpu).view(s_hi - s_lo, 1, 1))
+                    d_local = torch.nonzero(done_t_gpu > 0.5, as_tuple=False).squeeze(-1)
+                    if d_local.numel() > 0:
+                        d_global = d_local + s_lo
+                        op_stat_dr.reset_env_indices(d_global)
+                        if use_klein4:
+                            env_sym.index_copy_(0, d_global, torch.randint(0, 4, (d_global.numel(),), device=device, dtype=torch.long))
+
+                    ep_rets[s_lo:s_hi] += rew_s
+                    for li_d in np.flatnonzero(dones_s):
+                        g_i = s_lo + int(li_d)
+                        si = int(infos_s["stage_idx"][li_d])
+                        w_i = float(infos_s["win"][li_d])
+                        ts = float(infos_s["three_star"][li_d])
+                        kr_i = float(infos_s["kills_ratio"][li_d])
+                        leaks_i = float(infos_s["leaks"][li_d])
+                        is_t2 = bool(infos_s["is_try2"][li_d])
+                        is_bal = bool(infos_s["is_balanced"][li_d])
+                        buf_3s_done_np[t_idx, g_i] = ts
+                        buf_ep_win_np[t_idx, g_i] = w_i
+                        buf_ep_leaked_np[t_idx, g_i] = 1.0 if leaks_i > 0.5 else 0.0
+                        buf_ep_kr_np[t_idx, g_i] = kr_i
+                        if is_bal and (not is_t2) and 0 <= si < len(stage_3s_ema):
+                            stage_win_ema[si] = 0.85 * stage_win_ema[si] + 0.15 * w_i
+                            stage_3s_ema[si] = 0.85 * stage_3s_ema[si] + 0.15 * ts
+                            stage_kr_ema[si] = 0.85 * stage_kr_ema[si] + 0.15 * kr_i
+                        recent_wins.append(w_i)
+                        recent_3s.append(ts)
+                        recent_kr.append(kr_i)
+                        recent_rets.append(float(ep_rets[g_i]))
+                        if is_t2:
+                            recent_t2_wins.append(w_i)
+                        ep_rets[g_i] = 0.0
+
+                def _infer_slice(t_idx: int, obs_slice: dict, s_lo: int, s_hi: int, env_idx_t: torch.Tensor | None, ar_t: torch.Tensor):
+                    buf_h_all_gpu[t_idx, s_lo:s_hi].copy_(h_mem[s_lo:s_hi])
+                    obs_t = obs_to_torch(obs_slice, device, float_dtype=obs_buf_dtype)
+                    raw_si = obs_t["stage_idx"]
+                    if use_klein4:
+                        sym_s = env_sym[s_lo:s_hi]
+                        obs_t = apply_klein4_obs_torch(obs_t, sym_s, klein4_meta_gpu[0], klein4_meta_gpu[1], klein4_meta_gpu[2])
+                    buf_clean_squad_gpu[t_idx, s_lo:s_hi].copy_(obs_t["squad"])
+                    obs_t["squad"] = op_stat_dr.apply(obs_t["squad"], env_indices=env_idx_t)
+                    act, logp, val, h_next_s, vobs_m, vobs_s = policy.act_step(obs_t, h_mem=h_mem[s_lo:s_hi], return_v_obs=True)
+
+                    for k, v in obs_t.items():
+                        if k == "dir_bias":
+                            chosen_db = v[ar_t, act[:, 1].clamp(0, N_SLOTS - 1)]
+                            buf_obs_gpu[k][t_idx, s_lo:s_hi].copy_(chosen_db)
+                        else:
+                            buf_obs_gpu[k][t_idx, s_lo:s_hi].copy_(v)
+                    buf_act_gpu[t_idx, s_lo:s_hi].copy_(act)
+                    buf_logp_gpu[t_idx, s_lo:s_hi].copy_(logp)
+                    buf_val_gpu[t_idx, s_lo:s_hi].copy_(val)
+                    buf_vobs_mean_gpu[t_idx, s_lo:s_hi].copy_(vobs_m)
+                    buf_vobs_std_gpu[t_idx, s_lo:s_hi].copy_(vobs_s)
+                    buf_vc_np[t_idx, s_lo:s_hi] = cur_vc[s_lo:s_hi]
+
+                    act_env = apply_klein4_act_torch(act, env_sym[s_lo:s_hi], klein4_meta_gpu[1], klein4_meta_gpu[2], stage_idx=raw_si) if use_klein4 else act
+                    return act_env.cpu().numpy(), h_next_s
+
+                t_r0 = time.time()
+                policy.eval()
+                with torch.inference_mode(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    if use_ping_pong:
+                        obs_h0 = env.get_obs_half(0)
+                        obs_h1 = env.get_obs_half(1)
+                        act_h0_np, h_next_0 = _infer_slice(0, obs_h0, 0, half_n0, half_idx0, half_ar0)
+                        env.step_half_async(0, act_h0_np, auto_reset=True, domain_rand=True)
+                        act_h1_np, h_next_1 = _infer_slice(0, obs_h1, half_n0, N, half_idx1, half_ar1)
+                        obs_h0, rew_h0, dones_h0, infos_h0 = env.step_half_wait(0)
+                        env.step_half_async(1, act_h1_np, auto_reset=True, domain_rand=True)
+                        _process_step_results(0, 0, half_n0, rew_h0, dones_h0, infos_h0, h_next_0)
+
+                        for t in range(1, T):
+                            act_h0_np, h_next_0 = _infer_slice(t, obs_h0, 0, half_n0, half_idx0, half_ar0)
+                            obs_h1, rew_h1, dones_h1, infos_h1 = env.step_half_wait(1)
+                            env.step_half_async(0, act_h0_np, auto_reset=True, domain_rand=True)
+                            _process_step_results(t - 1, half_n0, N, rew_h1, dones_h1, infos_h1, h_next_1)
+
+                            act_h1_np, h_next_1 = _infer_slice(t, obs_h1, half_n0, N, half_idx1, half_ar1)
+                            obs_h0, rew_h0, dones_h0, infos_h0 = env.step_half_wait(0)
+                            env.step_half_async(1, act_h1_np, auto_reset=True, domain_rand=True)
+                            _process_step_results(t, 0, half_n0, rew_h0, dones_h0, infos_h0, h_next_0)
+
+                        obs_h1, rew_h1, dones_h1, infos_h1 = env.step_half_wait(1)
+                        _process_step_results(T - 1, half_n0, N, rew_h1, dones_h1, infos_h1, h_next_1)
+                        obs = env._obs_bufs
+                    else:
+                        for t in range(T):
+                            act_np, h_next = _infer_slice(t, obs, 0, N, None, gpu_env_arange)
+                            obs, rew, dones, infos = env.step(act_np, auto_reset=True, domain_rand=True)
+                            _process_step_results(t, 0, N, rew, dones, infos, h_next)
+
+                    next_obs_t = obs_to_torch(obs, device, float_dtype=obs_buf_dtype)
+                    if use_klein4:
+                        next_obs_t = apply_klein4_obs_torch(next_obs_t, env_sym, klein4_meta_gpu[0], klein4_meta_gpu[1], klein4_meta_gpu[2])
+                    next_obs_t["squad"] = op_stat_dr.apply(next_obs_t["squad"])
+                    next_val_gpu = policy.act_step(next_obs_t, h_mem=h_mem)[2].float()
+                t_roll = time.time() - t_r0
+
+                if upd >= 3:
+                    frontier_w = compute_frontier_stage_weights(stage_win_ema, stage_3s_ema, stage_kr_ema)
+                    env.set_stage_weights(frontier_w.tolist())
+
+                cur_buf_obs = buf_obs_gpu
+                cur_buf_clean_squad = buf_clean_squad_gpu
+                cur_buf_h_all = buf_h_all_gpu
+                cur_buf_act = buf_act_gpu
+                cur_buf_logp = buf_logp_gpu
+                cur_buf_val = buf_val_gpu
+                cur_buf_vobs_mean = buf_vobs_mean_gpu
+                cur_buf_vobs_std = buf_vobs_std_gpu
+                cur_next_val = next_val_gpu
+                cur_rew_np = buf_rew_np
+                cur_done_np = buf_done_np
+                cur_op_died_np = buf_op_died_np
+                cur_leaked_np = buf_leaked_np
+                cur_ep_win_np = buf_ep_win_np
+                cur_ep_leaked_np = buf_ep_leaked_np
+                cur_ep_kr_np = buf_ep_kr_np
+                cur_stage_idx_np = buf_stage_idx_np
+                cur_is_try2_np = buf_is_try2_np
+                cur_3s_done_np = buf_3s_done_np
+                cur_vc_np = buf_vc_np
+                slot_diff_now = diff_now
+                lag_steps = 0
+
+            t_o0 = time.perf_counter()
+            buf_rew_gpu = torch.from_numpy(cur_rew_np).to(device=device, non_blocking=True)
+            buf_done_gpu = torch.from_numpy(cur_done_np).to(device=device, non_blocking=True)
+            buf_op_died_gpu = torch.from_numpy(cur_op_died_np).to(device=device, non_blocking=True)
+            buf_leaked_gpu = torch.from_numpy(cur_leaked_np).to(device=device, non_blocking=True)
+            buf_ep_win_gpu = torch.from_numpy(cur_ep_win_np).to(device=device, non_blocking=True)
+            buf_ep_leaked_gpu = torch.from_numpy(cur_ep_leaked_np).to(device=device, non_blocking=True)
+            buf_ep_kr_gpu = torch.from_numpy(cur_ep_kr_np).to(device=device, non_blocking=True)
+            buf_vc_gpu = torch.from_numpy(cur_vc_np).to(device=device, non_blocking=True)
+
+            chk_obs = {k: to_chunks_gpu(v) for k, v in cur_buf_obs.items()}
+            chk_act = to_chunks_gpu(cur_buf_act)
+            chk_done = to_chunks_gpu(buf_done_gpu)
+            chk_h_init = cur_buf_h_all[0::C].reshape(total_chunks, policy.n_latents, policy.d_model).float().contiguous()
+
+            if use_async_appo and lag_steps > 0:
+                t_vt0 = time.perf_counter()
+                logp_cur_gpu, v_cur_gpu, next_val_cur_gpu = eval_current_policy_logp_val(
+                    policy=policy,
+                    chk_obs=chk_obs,
+                    chk_act=chk_act,
+                    chk_done=chk_done,
+                    chk_h_init=chk_h_init,
+                    next_obs=slot.next_obs,
+                    next_h_mem=slot.next_h_mem,
+                    n_chunks_per_env=n_chunks_per_env,
+                    N=N,
+                    sub_bs=vtrace_sub_bs,
+                    amp_dtype=amp_dtype,
+                    use_amp=use_amp,
+                )
+                adv_gpu, returns_gpu, risk_tgt_gpu, risk_mask_gpu, aux_slow_tgt_gpu, aux_slow_mask_gpu, vtrace_stats = (
+                    compute_vtrace_gae_risk_and_slow_aux_gpu(
+                        buf_rew_gpu, v_cur_gpu, buf_done_gpu, buf_op_died_gpu, buf_leaked_gpu,
+                        buf_ep_win_gpu, buf_ep_leaked_gpu, buf_ep_kr_gpu, next_val_cur_gpu,
+                        logp_cur=logp_cur_gpu, buf_logp_beh=cur_buf_logp,
+                        gamma=args.gamma, gae_lambda=args.gae_lambda, horizon_tail=10,
+                        rho_bar=args.vtrace_rho_bar, c_bar=args.vtrace_c_bar,
+                    )
+                )
+                # CRITICAL: PPO proximal reference MUST be `logp_cur` (IS rho_t already applied in V-trace -> zero double-counting!)
+                chk_logp = to_chunks_gpu(logp_cur_gpu)
+                val_for_ev = v_cur_gpu
+                t_vtrace = time.perf_counter() - t_vt0
+            else:
+                adv_gpu, returns_gpu, risk_tgt_gpu, risk_mask_gpu, aux_slow_tgt_gpu, aux_slow_mask_gpu = (
+                    compute_gae_risk_and_slow_aux_gpu(
+                        buf_rew_gpu, cur_buf_val, buf_done_gpu, buf_op_died_gpu, buf_leaked_gpu,
+                        buf_ep_win_gpu, buf_ep_leaked_gpu, buf_ep_kr_gpu, cur_next_val,
+                        gamma=args.gamma, gae_lambda=args.gae_lambda, horizon_tail=10,
+                    )
+                )
+                chk_logp = to_chunks_gpu(cur_buf_logp)
+                val_for_ev = cur_buf_val
+
+            tile_tgt_gpu, tile_mask_gpu, op_tgt_gpu, op_mask_gpu = compute_tile_and_op_aux_targets_gpu(
+                cur_buf_obs["grid"], cur_buf_obs["squad"], cur_buf_act, buf_done_gpu, risk_mask_gpu,
+                horizon=10, vision_coarse_seq=buf_vc_gpu,
+            )
+
+            # Harvest online 3* wins into DualKeySILBufferV11 with CLEAN un-jittered squad + clean Try-1 h_mem!
+            if slot_diff_now >= 0.85:
+                win_t_arr, win_i_arr = np.nonzero(cur_3s_done_np > 0.5)
+                for t_end, i in zip(win_t_arr.tolist(), win_i_arr.tolist()):
+                    prev_d = np.flatnonzero(cur_done_np[:t_end, i] > 0.5)
+                    t0_ep = int(prev_d[-1] + 1) if len(prev_d) else 0
+                    if t_end - t0_ep + 1 >= C:
+                        si = int(cur_stage_idx_np[t_end, i])
+                        si_key = (500 + (si % 48)) if si >= len(train_stages) else si
+                        gsi = int(cur_buf_obs["stage_idx"][t_end, i].item())
+                        t2_flag = int(cur_is_try2_np[t_end, i])
+                        ep_obs = {k: v[t0_ep : t_end + 1, i] for k, v in cur_buf_obs.items() if k != "stage_idx"}
+                        ep_obs["squad"] = cur_buf_clean_squad[t0_ep : t_end + 1, i]
+                        ep_act = cur_buf_act[t0_ep : t_end + 1, i]
+                        ep_done = buf_done_gpu[t0_ep : t_end + 1, i]
+                        ep_ret = returns_gpu[t0_ep : t_end + 1, i]
+                        ep_h = cur_buf_h_all[t0_ep : t_end + 1, i]
                         sil_buf.add_episode_chunks(
-                            si_key, 0, hs_obs, ep_act, ep_done, ep_ret, hs_h,
-                            global_stage_idx=gsi, is_bc=False, sample_weight=0.5,
+                            si_key, t2_flag, ep_obs, ep_act, ep_done, ep_ret, ep_h,
+                            global_stage_idx=gsi, is_bc=False, sample_weight=1.0,
                         )
+                        if t2_flag == 1 and (len(prev_d) > 0 or float(ep_obs["global"][0, 5].item()) < 0.05):
+                            hs_obs = make_hindsight_try1_obs(ep_obs)
+                            hs_h = recompute_clean_h_mem(policy, hs_obs, gsi, device, amp_dtype)
+                            sil_buf.add_episode_chunks(
+                                si_key, 0, hs_obs, ep_act, ep_done, ep_ret, hs_h,
+                                global_stage_idx=gsi, is_bc=False, sample_weight=0.5,
+                            )
 
-        exit_info = None
-        if (not in_warmup) and args.exit_every > 0 and (upd % args.exit_every == 0) and diff_now >= 0.85:
-            exit_info = run_online_frontier_exit_to_sil(
-                eval_seen_env, policy, sil_buf, train_stages, stage_3s_ema, stage_kr_ema,
-                stage_to_global_sym0, device, amp_dtype, chunk_len=C, gamma=args.gamma,
-                k_rollouts=4, temperature=0.45, seed_offset=upd,
+            if (not use_async_appo) and (not in_warmup) and args.exit_every > 0 and (upd % args.exit_every == 0) and diff_now >= 0.85:
+                exit_info = run_online_frontier_exit_to_sil(
+                    eval_seen_env, policy, sil_buf, train_stages, stage_3s_ema, stage_kr_ema,
+                    stage_to_global_sym0, device, amp_dtype, chunk_len=C, gamma=args.gamma,
+                    k_rollouts=4, temperature=0.45, seed_offset=upd,
+                )
+
+            if upd >= args.bc_evict_upd:
+                sil_buf.evict_bc_excess(max_bc_frac=0.20)
+
+            chk_adv = to_chunks_gpu(adv_gpu)
+            chk_ret = to_chunks_gpu(returns_gpu)
+            chk_risk = to_chunks_gpu(risk_tgt_gpu)
+            chk_risk_mask = to_chunks_gpu(risk_mask_gpu)
+            chk_aux_slow_tgt = to_chunks_gpu(aux_slow_tgt_gpu)
+            chk_aux_slow_mask = to_chunks_gpu(aux_slow_mask_gpu)
+            chk_tile_tgt = to_chunks_gpu(tile_tgt_gpu)
+            chk_tile_mask = to_chunks_gpu(tile_mask_gpu)
+            chk_op_tgt = to_chunks_gpu(op_tgt_gpu)
+            chk_op_mask = to_chunks_gpu(op_mask_gpu)
+
+            def _compute_anchor_logits(anchor_model: CommanderV11Policy, h_state: torch.Tensor):
+                a5_l_all, sl_l_all, td_l_all = [], [], []
+                sub_bs = vtrace_sub_bs
+                with torch.inference_mode(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    for ci in range(n_chunks_per_env):
+                        s_c = ci * N
+                        a5_p, sl_p, td_p, hn_p = [], [], [], []
+                        for off_e in range(0, N, sub_bs):
+                            end_e = min(N, off_e + sub_bs)
+                            mo = {k: v[:, s_c + off_e : s_c + end_e] for k, v in chk_obs.items()}
+                            a5_l, sl_l, td_l, h_sub = anchor_model.anchor_logits_chunk(
+                                mo, chk_act[:, s_c + off_e : s_c + end_e], chk_done[:, s_c + off_e : s_c + end_e],
+                                h_state[off_e:end_e],
+                            )
+                            a5_p.append(a5_l.float())
+                            sl_p.append(sl_l.float())
+                            td_p.append(td_l.float())
+                            hn_p.append(h_sub)
+                        h_state = torch.cat(hn_p, dim=0)
+                        a5_l_all.append(torch.cat(a5_p, dim=1))
+                        sl_l_all.append(torch.cat(sl_p, dim=1))
+                        td_l_all.append(torch.cat(td_p, dim=1))
+                return torch.cat(a5_l_all, dim=1), torch.cat(sl_l_all, dim=1), torch.cat(td_l_all, dim=1), h_state
+
+            chk_anc_a5 = chk_anc_sl = chk_anc_td = None
+            if not in_warmup and bc_anchor is not None and kl_bc_coef > 1e-6:
+                chk_anc_a5, chk_anc_sl, chk_anc_td, h_anc = _compute_anchor_logits(bc_anchor, h_anc)
+
+            chk_ema_a5 = chk_ema_sl = chk_ema_td = None
+            if not in_warmup and kl_ema_coef > 1e-6:
+                chk_ema_a5, chk_ema_sl, chk_ema_td, h_ema = _compute_anchor_logits(ema_policy, h_ema)
+
+            for p_ar in actor_side_params:
+                p_ar.requires_grad_(not in_warmup)
+            active_opt = critic_warm_opt if in_warmup else optimizer
+
+            policy.train()
+            vl_sum = torch.zeros((), device=device)
+            vobs_sum = torch.zeros((), device=device)
+            kl_sum = torch.zeros((), device=device)
+            af_sum = torch.zeros((), device=device)
+            as_sum = torch.zeros((), device=device)
+            ta_sum = torch.zeros((), device=device)
+            oa_sum = torch.zeros((), device=device)
+            n_macro_done = 0
+            stop_early = False
+
+            for _ in range(args.epochs):
+                if stop_early:
+                    break
+                perm_gpu = torch.randperm(total_chunks, device=device)
+                ep_kl_sum = torch.zeros((), device=device)
+                ep_macro_cnt = 0
+                for start in range(0, total_chunks, macro_chunks):
+                    macro_mb = perm_gpu[start : start + macro_chunks]
+                    m_out = ppo_macro_batch_step_v11(
+                        policy=policy, active_opt=active_opt, scaler=scaler,
+                        actor_clip_params=actor_side_params, critic_clip_params=critic_params,
+                        chk_obs=chk_obs, chk_act=chk_act, chk_logp=chk_logp, chk_adv=chk_adv,
+                        chk_ret=chk_ret, chk_done=chk_done, chk_risk=chk_risk, chk_risk_mask=chk_risk_mask,
+                        chk_aux_slow_tgt=chk_aux_slow_tgt, chk_aux_slow_mask=chk_aux_slow_mask,
+                        chk_tile_tgt=chk_tile_tgt, chk_tile_mask=chk_tile_mask,
+                        chk_op_tgt=chk_op_tgt, chk_op_mask=chk_op_mask,
+                        chk_h_init=chk_h_init, macro_mb=macro_mb, mb_chunks=mb_chunks, grad_accum=grad_accum,
+                        in_warmup=in_warmup, clip_coef=clip_coef, ent_coef=ent_coef,
+                        fw_coef=fw_coef, aux_coef=aux_coef, tile_aux_coef=tile_aux_coef, op_aux_coef=op_aux_coef,
+                        kl_bc_coef=kl_bc_coef, kl_ema_coef=kl_ema_coef, moe_bias_rate=args.moe_bias_rate,
+                        chk_anc_a5=chk_anc_a5, chk_anc_sl=chk_anc_sl, chk_anc_td=chk_anc_td,
+                        chk_ema_a5=chk_ema_a5, chk_ema_sl=chk_ema_sl, chk_ema_td=chk_ema_td,
+                        use_amp=use_amp, amp_dtype=amp_dtype, klein4_div=4 if use_klein4 else 1,
+                    )
+                    with torch.no_grad():
+                        vl_sum += m_out["v_loss"]
+                        vobs_sum += m_out["v_obs_loss"]
+                        kl_sum += m_out["kl"]
+                        ep_kl_sum += m_out["kl"]
+                        af_sum += m_out["aux_fast"]
+                        as_sum += m_out["aux_slow"]
+                        ta_sum += m_out["tile_aux"]
+                        oa_sum += m_out["op_aux"]
+                        n_macro_done += 1
+                        ep_macro_cnt += 1
+
+                if not in_warmup and args.target_kl > 0 and ep_macro_cnt > 0:
+                    if (ep_kl_sum / ep_macro_cnt).item() > args.target_kl * 1.5:
+                        stop_early = True
+
+            if not in_warmup:
+                update_ema_policy(ema_policy, policy, tau=args.ema_tau)
+
+            del chk_obs, chk_anc_a5, chk_anc_sl, chk_anc_td, chk_ema_a5, chk_ema_sl, chk_ema_td
+            del chk_act, chk_logp, chk_adv, chk_ret, chk_done, chk_risk, chk_risk_mask
+            del chk_aux_slow_tgt, chk_aux_slow_mask, chk_tile_tgt, chk_tile_mask, chk_op_tgt, chk_op_mask, chk_h_init
+
+            if not in_warmup and not stop_early and args.sil_steps > 0 and sil_buf.can_sample(min_chunks=max(16, macro_chunks)):
+                for _ in range(args.sil_steps):
+                    s_obs, s_act, s_done, s_ret, s_h, s_w = sil_buf.sample_batch(macro_chunks, device, obs_dtype=obs_buf_dtype)
+                    sil_macro_batch_step_v11(
+                        policy=policy, optimizer=optimizer, scaler=scaler,
+                        actor_clip_params=actor_side_params, critic_clip_params=critic_params,
+                        s_obs_full=s_obs, s_act_full=s_act, s_done_full=s_done, s_ret_full=s_ret, s_h_full=s_h,
+                        s_weight_full=s_w, mb_chunks=mb_chunks, grad_accum=grad_accum,
+                        use_amp=use_amp, amp_dtype=amp_dtype, sil_pg_coef=args.sil_pg_coef,
+                    )
+
+            policy_ver += 1
+            if (not in_warmup) and hotstart_lr_ramp_active:
+                hotstart_ppo_step += 1
+                if hotstart_ppo_step >= len(HOTSTART_LR_RAMP):
+                    hotstart_lr_ramp_active = False
+
+            if device.type == "cuda":
+                torch.cuda.current_stream(device).synchronize()
+            t_opt = time.perf_counter() - t_o0
+            wall_upd_s = time.perf_counter() - t_upd0
+            last_upd_done = upd
+
+            with torch.no_grad():
+                y_var = returns_gpu.var().item()
+                ev_priv = float(1.0 - (returns_gpu - val_for_ev).var().item() / (y_var + 1e-8)) if y_var > 1e-8 else 0.0
+                rmse_priv = float(torch.sqrt(((returns_gpu - val_for_ev) ** 2).mean()).item())
+                ev_obs = float(1.0 - (returns_gpu - cur_buf_vobs_mean).var().item() / (y_var + 1e-8)) if y_var > 1e-8 else 0.0
+                vobs_lcb = cur_buf_vobs_mean - args.lcb_beta * cur_buf_vobs_std
+                lcb_gap = float((val_for_ev - vobs_lcb).mean().item())
+                vobs_std_mean = float(cur_buf_vobs_std.mean().item())
+                slow_cov = float(aux_slow_mask_gpu.mean().item())
+
+                r_np = returns_gpu.detach().float().cpu().numpy().ravel()
+                r_p01, r_p50, r_p99 = float(np.percentile(r_np, 1)), float(np.percentile(r_np, 50)), float(np.percentile(r_np, 99))
+                pct_out = float(np.mean((r_np < -16.0) | (r_np > 20.0)) * 100.0)
+
+                md = max(1, n_macro_done)
+                mean_vl = (vl_sum / md).item()
+                mean_kl = (kl_sum / md).item()
+                mean_ta = (ta_sum / md).item()
+                mean_oa = (oa_sum / md).item()
+
+            if in_warmup:
+                if hotstart_warm_end_upd > 0:
+                    warm_finished_now = (upd >= hotstart_warm_end_upd)
+                else:
+                    warm_finished_now = (ev_priv >= 0.78 or upd >= args.critic_warmup_max)
+                if warm_finished_now:
+                    warmup_done = True
+                    for p_ar in actor_params + router_params + ev_gate_params:
+                        p_ar.requires_grad_(True)
+                    if h_anc is not None:
+                        h_anc.zero_()
+                    h_ema.zero_()
+                    ema_policy.load_state_dict(policy.state_dict())
+                    ema_policy.set_pair_bias_table(pair_bias_table)
+                    warm_tag = "HOT-START CRITIC WARMUP" if hotstart_warm_end_upd > 0 else "STAGE 1B CRITIC WARMUP"
+                    print(
+                        f"  >>> {warm_tag} DONE at upd {upd} (V_priv EV={ev_priv:+.3f} RMSE={rmse_priv:.2f} | "
+                        f"V_obs EV={ev_obs:+.3f}) -> Entering Stage 1C PPO!",
+                        flush=True,
+                    )
+
+            should_log = (
+                upd % 10 == 0
+                or upd == start_upd
+                or (in_warmup and upd <= start_upd + 4)
+                or (args.updates - start_upd) <= 10
+                or exit_info is not None
+                or actor_lr_ramp < 1.0
             )
+            if should_log:
+                rw = float(np.mean(recent_wins[-64:])) if recent_wins else 0.0
+                r3 = float(np.mean(recent_3s[-64:])) if recent_3s else 0.0
+                rk = float(np.mean(recent_kr[-64:])) if recent_kr else 0.0
+                rr = float(np.mean(recent_rets[-64:])) if recent_rets else 0.0
+                sps = (T * N) / max(1e-3, wall_upd_s if use_async_appo else (t_roll + t_opt))
+                ph = "WARM" if in_warmup else "PPO "
+                ex_s = f" ExIt(+{exit_info['wins_3s']}w/+{exit_info['chunks_added']}c)" if exit_info else ""
+                lr_s = f" lr_r={actor_lr_ramp:.2f}" if actor_lr_ramp < 1.0 else ""
+                sil_st = sil_buf.stats()
+                if use_async_appo:
+                    time_s = f"sim={t_roll:.1f}s wait={overlap_wait_s:.1f}s vt={t_vtrace:.1f}s opt={t_opt:.1f}s"
+                    vt_s = f" beh_kl={vtrace_stats['beh_kl_schulman']:.4f} rho_clip={vtrace_stats['clip_rho_frac']*100:.1f}%"
+                else:
+                    time_s = f"sim={t_roll:.1f}s opt={t_opt:.1f}s"
+                    vt_s = ""
+                print(
+                    f"[{args.tag}|{ph}] upd {upd:3d}/{args.updates} diff={diff_now:.2f} pbrs={pbrs_now:.2f} | "
+                    f"sps={sps:4.0f} ({time_s}) | "
+                    f"win={rw*100:5.1f}% 3*={r3*100:5.1f}% kill={rk*100:5.1f}% ret={rr:+6.2f} slowM={slow_cov*100:4.0f}% | "
+                    f"R[p01/50/99]={r_p01:+.1f}/{r_p50:+.1f}/{r_p99:+.1f} out={pct_out:.1f}% | "
+                    f"Vp(EV={ev_priv:+.2f},R={rmse_priv:.2f}) Vo(EV={ev_obs:+.2f},std={vobs_std_mean:.2f},gap={lcb_gap:+.2f}) | "
+                    f"vl={mean_vl:.2f} kl={mean_kl:.4f}{vt_s} ta={mean_ta:.2f} oa={mean_oa:.2f} "
+                    f"kbc={kl_bc_coef:.3f} kema={kl_ema_coef:.3f}{lr_s} sil={sil_st['total']}(bc={sil_st['bc_frac']*100:.0f}%){ex_s}",
+                    flush=True,
+                )
 
-        if upd >= args.bc_evict_upd:
-            sil_buf.evict_bc_excess(max_bc_frac=0.20)
+            did_eval = False
+            if args.eval_every > 0 and (upd % args.eval_every == 0 or upd == args.updates):
+                if async_pipe is not None:
+                    async_pipe.pause()
+                did_eval = True
+                is_final = (upd == args.updates)
+                t_ev0 = time.time()
+                e_seen, _ = eval_suite_v11(eval_seen_env, policy, device, amp_dtype, probe_seen)
+                e_unseen_merged, _ = eval_suite_v11(eval_unseen_seenops, policy, device, amp_dtype, unseen_all)
+                e_uv4 = split_eval_suite_metrics(e_unseen_merged, unseen_v4)
+                e_unew = split_eval_suite_metrics(e_unseen_merged, unseen_new)
+                e_2x0, _ = eval_suite_v11(eval_double_unseen, policy, device, amp_dtype, unseen_all)
+                e_2x0_lcb = eval_v_obs_lcb_rerank_v11(
+                    eval_double_unseen, policy, device, amp_dtype, unseen_all, k_candidates=4, beta=args.lcb_beta
+                )
+                e_low = eval_suite_v11(eval_low_rarity, policy, device, amp_dtype, unseen_v4)[0] if eval_low_rarity else None
+                e_t2_abl = eval_try2_ablation_v11(eval_unseen_seenops, policy, device, amp_dtype, unseen_all) if args.enable_try2 else None
+                e_vc = eval_suite_v11(eval_unseen_seenops, policy, device, amp_dtype, unseen_v4, vision_coarse=True)[0] if args.vision_coarse_max > 0 else None
+                t_ev = time.time() - t_ev0
 
-        def to_chunks_gpu(x: torch.Tensor) -> torch.Tensor:
-            sh = x.shape
-            return x.reshape(n_chunks_per_env, C, N, *sh[2:]).transpose(0, 1).reshape(C, total_chunks, *sh[2:]).contiguous()
+                val_score = e_seen["avg_return"] + 4.0 * e_seen["win_rate"] + 4.0 * e_seen["three_star_rate"]
+                if val_score > best_seen_val_score:
+                    best_seen_val_score = val_score
+                    _atomic_torch_save(policy.state_dict(), os.path.join(args.out, "best_policy.pt"))
 
-        chk_obs = {k: to_chunks_gpu(v) for k, v in buf_obs_gpu.items()}
-        chk_act = to_chunks_gpu(buf_act_gpu)
-        chk_logp = to_chunks_gpu(buf_logp_gpu)
-        chk_adv = to_chunks_gpu(adv_gpu)
-        chk_ret = to_chunks_gpu(returns_gpu)
-        chk_done = to_chunks_gpu(buf_done_gpu)
-        chk_risk = to_chunks_gpu(risk_tgt_gpu)
-        chk_risk_mask = to_chunks_gpu(risk_mask_gpu)
-        chk_aux_slow_tgt = to_chunks_gpu(aux_slow_tgt_gpu)
-        chk_aux_slow_mask = to_chunks_gpu(aux_slow_mask_gpu)
-        chk_tile_tgt = to_chunks_gpu(tile_tgt_gpu)
-        chk_tile_mask = to_chunks_gpu(tile_mask_gpu)
-        chk_op_tgt = to_chunks_gpu(op_tgt_gpu)
-        chk_op_mask = to_chunks_gpu(op_mask_gpu)
-        chk_h_init = buf_h_all_gpu[0::C].reshape(total_chunks, policy.n_latents, policy.d_model).float().contiguous()
+                elapsed_total = round(prior_elapsed + (time.time() - t_start), 1)
+                hist_rec = {
+                    "tag": args.tag, "update": upd, "phase": "rl", "diff_scale": diff_now,
+                    "pbrs_scale": pbrs_now, "vc_prob": round(vc_now, 3),
+                    "slow_mask_cov": round(slow_cov, 3),
+                    "steps": upd * T * N, "elapsed_s": elapsed_total, "eval_s": round(t_ev, 1),
+                    "vloss": round(mean_vl, 4),
+                    "v_priv_ev": round(ev_priv, 3), "v_priv_rmse": round(rmse_priv, 3),
+                    "v_obs_ev": round(ev_obs, 3), "v_obs_std": round(vobs_std_mean, 3), "lcb_gap": round(lcb_gap, 3),
+                    "ret_quantiles": {"p01": round(r_p01, 2), "p50": round(r_p50, 2), "p99": round(r_p99, 2), "pct_outside": round(pct_out, 2)},
+                    "sil_stats": sil_buf.stats(),
+                    "eval_seen_probe16": e_seen, "eval_unseen_v4_8": e_uv4, "eval_unseen_new_8": e_unew,
+                    "eval_double_unseen_16_t1": e_2x0, "eval_double_unseen_16_lcb_k4": e_2x0_lcb,
+                    "eval_low_rarity_v4_8": e_low, "eval_try2_ablation_16": e_t2_abl, "eval_vision_coarse_uv4": e_vc,
+                }
+                if use_async_appo:
+                    hist_rec["async_appo"] = {
+                        "beh_kl": round(vtrace_stats["beh_kl"], 5),
+                        "beh_kl_schulman": round(vtrace_stats["beh_kl_schulman"], 5),
+                        "clip_rho_frac": round(vtrace_stats["clip_rho_frac"], 4),
+                        "overlap_wait_s": round(overlap_wait_s, 3),
+                        "vtrace_s": round(t_vtrace, 3),
+                    }
+                history.append(hist_rec)
+                _save_latest_ckpt(upd, elapsed_total, sync_drive=True)
+                if is_final:
+                    _atomic_torch_save(policy.state_dict(), os.path.join(args.out, "final_policy.pt"))
+                    atomic_sync_to_gdrive(args.out, args.gdrive_dir, ["final_policy.pt", "best_policy.pt", "latest_ckpt.pt", "metrics.json", "run_v11.log"])
 
-        def _compute_anchor_logits(anchor_model: CommanderV11Policy, h_state: torch.Tensor):
-            a5_l_all, sl_l_all, td_l_all = [], [], []
-            _vram_gb = (torch.cuda.get_device_properties(device).total_memory / (1024.0 ** 3)) if device.type == "cuda" else 64.0
-            sub_bs = N if _vram_gb >= 40.0 else min(N, max(16, mb_chunks * 2))
-            with torch.inference_mode(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                for ci in range(n_chunks_per_env):
-                    s_c = ci * N
-                    a5_p, sl_p, td_p, hn_p = [], [], [], []
-                    for off_e in range(0, N, sub_bs):
-                        end_e = min(N, off_e + sub_bs)
-                        mo = {k: v[:, s_c + off_e : s_c + end_e] for k, v in chk_obs.items()}
-                        a5_l, sl_l, td_l, h_sub = anchor_model.anchor_logits_chunk(
-                            mo, chk_act[:, s_c + off_e : s_c + end_e], chk_done[:, s_c + off_e : s_c + end_e],
-                            h_state[off_e:end_e],
-                        )
-                        a5_p.append(a5_l.float())
-                        sl_p.append(sl_l.float())
-                        td_p.append(td_l.float())
-                        hn_p.append(h_sub)
-                    h_state = torch.cat(hn_p, dim=0)
-                    a5_l_all.append(torch.cat(a5_p, dim=1))
-                    sl_l_all.append(torch.cat(sl_p, dim=1))
-                    td_l_all.append(torch.cat(td_p, dim=1))
-            return torch.cat(a5_l_all, dim=1), torch.cat(sl_l_all, dim=1), torch.cat(td_l_all, dim=1), h_state
+                t2_s = f" | TRY2(16): t1={e_t2_abl['try1']['ret']:+.2f} t2={e_t2_abl['try2_real_ev']['ret']:+.2f}({e_t2_abl['try2_real_ev']['win']*100:.0f}%)" if e_t2_abl else ""
+                vc_s = f" | VC-UV4: win={e_vc['win_rate']*100:.0f}%" if e_vc else ""
+                print(
+                    f"  >>> [EVAL {args.tag} upd {upd} in {t_ev:.1f}s] "
+                    f"SEEN16: win={e_seen['win_rate']*100:.0f}% 3*={e_seen['three_star_rate']*100:.0f}% ret={e_seen['avg_return']:+.2f} | "
+                    f"U-V4: win={e_uv4['win_rate']*100:.0f}% 3*={e_uv4['three_star_rate']*100:.0f}% | "
+                    f"U-NEW: win={e_unew['win_rate']*100:.0f}% kr={e_unew['avg_kills_ratio']*100:.1f}% | "
+                    f"2x0-16: T1={e_2x0['win_rate']*100:.0f}%({e_2x0['avg_return']:+.2f}) -> "
+                    f"LCB-K4={e_2x0_lcb['win_rate']*100:.0f}%({e_2x0_lcb['avg_return']:+.2f},gain={e_2x0_lcb['mean_lcb_gain']:+.3f},std={e_2x0_lcb['mean_vobs_std']:.3f}){t2_s}{vc_s}",
+                    flush=True,
+                )
 
-        t_o0 = time.time()
-        chk_anc_a5 = chk_anc_sl = chk_anc_td = None
-        if not in_warmup and bc_anchor is not None and kl_bc_coef > 1e-6:
-            chk_anc_a5, chk_anc_sl, chk_anc_td, h_anc = _compute_anchor_logits(bc_anchor, h_anc)
+            if (not did_eval) and args.save_every > 0 and (upd % args.save_every == 0):
+                elapsed_total = round(prior_elapsed + (time.time() - t_start), 1)
+                _save_latest_ckpt(upd, elapsed_total, sync_drive=True)
+                print(f"  [CKPT] Saved latest_ckpt.pt at upd {upd} (elapsed={elapsed_total:.1f}s)", flush=True)
 
-        chk_ema_a5 = chk_ema_sl = chk_ema_td = None
-        if not in_warmup and kl_ema_coef > 1e-6:
-            chk_ema_a5, chk_ema_sl, chk_ema_td, h_ema = _compute_anchor_logits(ema_policy, h_ema)
-
-        for p_ar in actor_side_params:
-            p_ar.requires_grad_(not in_warmup)
-        active_opt = critic_warm_opt if in_warmup else optimizer
-
-        policy.train()
-        vl_sum = torch.zeros((), device=device)
-        vobs_sum = torch.zeros((), device=device)
-        kl_sum = torch.zeros((), device=device)
-        af_sum = torch.zeros((), device=device)
-        as_sum = torch.zeros((), device=device)
-        ta_sum = torch.zeros((), device=device)
-        oa_sum = torch.zeros((), device=device)
-        n_macro_done = 0
-        stop_early = False
-
-        for _ in range(args.epochs):
-            if stop_early:
+            if stop_requested:
+                if async_pipe is not None:
+                    async_pipe.shutdown(ignore_errors=True)
+                elapsed_total = round(prior_elapsed + (time.time() - t_start), 1)
+                _save_latest_ckpt(last_upd_done, elapsed_total, sync_drive=True)
+                print(f"[{args.tag}] Saved emergency checkpoint at upd {last_upd_done} and exiting cleanly.", flush=True)
                 break
-            perm_gpu = torch.randperm(total_chunks, device=device)
-            ep_kl_sum = torch.zeros((), device=device)
-            ep_macro_cnt = 0
-            for start in range(0, total_chunks, macro_chunks):
-                macro_mb = perm_gpu[start : start + macro_chunks]
-                m_out = ppo_macro_batch_step_v11(
-                    policy=policy, active_opt=active_opt, scaler=scaler,
-                    actor_clip_params=actor_side_params, critic_clip_params=critic_params,
-                    chk_obs=chk_obs, chk_act=chk_act, chk_logp=chk_logp, chk_adv=chk_adv,
-                    chk_ret=chk_ret, chk_done=chk_done, chk_risk=chk_risk, chk_risk_mask=chk_risk_mask,
-                    chk_aux_slow_tgt=chk_aux_slow_tgt, chk_aux_slow_mask=chk_aux_slow_mask,
-                    chk_tile_tgt=chk_tile_tgt, chk_tile_mask=chk_tile_mask,
-                    chk_op_tgt=chk_op_tgt, chk_op_mask=chk_op_mask,
-                    chk_h_init=chk_h_init, macro_mb=macro_mb, mb_chunks=mb_chunks, grad_accum=grad_accum,
-                    in_warmup=in_warmup, clip_coef=clip_coef, ent_coef=ent_coef,
-                    fw_coef=fw_coef, aux_coef=aux_coef, tile_aux_coef=tile_aux_coef, op_aux_coef=op_aux_coef,
-                    kl_bc_coef=kl_bc_coef, kl_ema_coef=kl_ema_coef, moe_bias_rate=args.moe_bias_rate,
-                    chk_anc_a5=chk_anc_a5, chk_anc_sl=chk_anc_sl, chk_anc_td=chk_anc_td,
-                    chk_ema_a5=chk_ema_a5, chk_ema_sl=chk_ema_sl, chk_ema_td=chk_ema_td,
-                    use_amp=use_amp, amp_dtype=amp_dtype, klein4_div=4 if use_klein4 else 1,
-                )
-                with torch.no_grad():
-                    vl_sum += m_out["v_loss"]
-                    vobs_sum += m_out["v_obs_loss"]
-                    kl_sum += m_out["kl"]
-                    ep_kl_sum += m_out["kl"]
-                    af_sum += m_out["aux_fast"]
-                    as_sum += m_out["aux_slow"]
-                    ta_sum += m_out["tile_aux"]
-                    oa_sum += m_out["op_aux"]
-                    n_macro_done += 1
-                    ep_macro_cnt += 1
+    finally:
+        if async_pipe is not None:
+            async_pipe.shutdown(ignore_errors=True)
+            del async_pipe
 
-            if not in_warmup and args.target_kl > 0 and ep_macro_cnt > 0:
-                if (ep_kl_sum / ep_macro_cnt).item() > args.target_kl * 1.5:
-                    stop_early = True
-
-        if not in_warmup:
-            update_ema_policy(ema_policy, policy, tau=args.ema_tau)
-
-        del chk_obs, chk_anc_a5, chk_anc_sl, chk_anc_td, chk_ema_a5, chk_ema_sl, chk_ema_td
-        del chk_act, chk_logp, chk_adv, chk_ret, chk_done, chk_risk, chk_risk_mask
-        del chk_aux_slow_tgt, chk_aux_slow_mask, chk_tile_tgt, chk_tile_mask, chk_op_tgt, chk_op_mask, chk_h_init
-
-        if not in_warmup and not stop_early and args.sil_steps > 0 and sil_buf.can_sample(min_chunks=max(16, macro_chunks)):
-            for _ in range(args.sil_steps):
-                s_obs, s_act, s_done, s_ret, s_h, s_w = sil_buf.sample_batch(macro_chunks, device, obs_dtype=obs_buf_dtype)
-                sil_macro_batch_step_v11(
-                    policy=policy, optimizer=optimizer, scaler=scaler,
-                    actor_clip_params=actor_side_params, critic_clip_params=critic_params,
-                    s_obs_full=s_obs, s_act_full=s_act, s_done_full=s_done, s_ret_full=s_ret, s_h_full=s_h,
-                    s_weight_full=s_w, mb_chunks=mb_chunks, grad_accum=grad_accum,
-                    use_amp=use_amp, amp_dtype=amp_dtype, sil_pg_coef=args.sil_pg_coef,
-                )
-
-        t_opt = time.time() - t_o0
-        last_upd_done = upd
-
-        with torch.no_grad():
-            y_var = returns_gpu.var().item()
-            ev_priv = float(1.0 - (returns_gpu - buf_val_gpu).var().item() / (y_var + 1e-8)) if y_var > 1e-8 else 0.0
-            rmse_priv = float(torch.sqrt(((returns_gpu - buf_val_gpu) ** 2).mean()).item())
-            ev_obs = float(1.0 - (returns_gpu - buf_vobs_mean_gpu).var().item() / (y_var + 1e-8)) if y_var > 1e-8 else 0.0
-            vobs_lcb = buf_vobs_mean_gpu - args.lcb_beta * buf_vobs_std_gpu
-            lcb_gap = float((buf_val_gpu - vobs_lcb).mean().item())
-            vobs_std_mean = float(buf_vobs_std_gpu.mean().item())
-            slow_cov = float(aux_slow_mask_gpu.mean().item())
-
-            r_np = returns_gpu.detach().float().cpu().numpy().ravel()
-            r_p01, r_p50, r_p99 = float(np.percentile(r_np, 1)), float(np.percentile(r_np, 50)), float(np.percentile(r_np, 99))
-            pct_out = float(np.mean((r_np < -16.0) | (r_np > 20.0)) * 100.0)
-
-            md = max(1, n_macro_done)
-            mean_vl = (vl_sum / md).item()
-            mean_kl = (kl_sum / md).item()
-            mean_ta = (ta_sum / md).item()
-            mean_oa = (oa_sum / md).item()
-
-        if in_warmup and (ev_priv >= 0.78 or upd >= args.critic_warmup_max):
-            warmup_done = True
-            for p_ar in actor_params + router_params + ev_gate_params:
-                p_ar.requires_grad_(True)
-            if h_anc is not None:
-                h_anc.zero_()
-            h_ema.zero_()
-            ema_policy.load_state_dict(policy.state_dict())
-            ema_policy.set_pair_bias_table(pair_bias_table)
-            print(
-                f"  >>> STAGE 1B CRITIC WARMUP DONE at upd {upd} (V_priv EV={ev_priv:+.3f} RMSE={rmse_priv:.2f} | "
-                f"V_obs EV={ev_obs:+.3f}) -> Entering Stage 1C PPO!",
-                flush=True,
-            )
-
-        if upd % 10 == 0 or upd == start_upd or (in_warmup and upd <= 5) or args.updates <= 10 or exit_info is not None:
-            rw = float(np.mean(recent_wins[-64:])) if recent_wins else 0.0
-            r3 = float(np.mean(recent_3s[-64:])) if recent_3s else 0.0
-            rk = float(np.mean(recent_kr[-64:])) if recent_kr else 0.0
-            rr = float(np.mean(recent_rets[-64:])) if recent_rets else 0.0
-            sps = (T * N) / max(1e-3, t_roll + t_opt)
-            ph = "WARM" if in_warmup else "PPO "
-            ex_s = f" ExIt(+{exit_info['wins_3s']}w/+{exit_info['chunks_added']}c)" if exit_info else ""
-            sil_st = sil_buf.stats()
-            print(
-                f"[{args.tag}|{ph}] upd {upd:3d}/{args.updates} diff={diff_now:.2f} pbrs={pbrs_now:.2f} | "
-                f"sps={sps:4.0f} (sim={t_roll:.1f}s opt={t_opt:.1f}s) | "
-                f"win={rw*100:5.1f}% 3*={r3*100:5.1f}% kill={rk*100:5.1f}% ret={rr:+6.2f} slowM={slow_cov*100:4.0f}% | "
-                f"R[p01/50/99]={r_p01:+.1f}/{r_p50:+.1f}/{r_p99:+.1f} out={pct_out:.1f}% | "
-                f"Vp(EV={ev_priv:+.2f},R={rmse_priv:.2f}) Vo(EV={ev_obs:+.2f},std={vobs_std_mean:.2f},gap={lcb_gap:+.2f}) | "
-                f"vl={mean_vl:.2f} kl={mean_kl:.4f} ta={mean_ta:.2f} oa={mean_oa:.2f} "
-                f"kbc={kl_bc_coef:.3f} kema={kl_ema_coef:.3f} sil={sil_st['total']}(bc={sil_st['bc_frac']*100:.0f}%){ex_s}",
-                flush=True,
-            )
-
-        did_eval = False
-        if args.eval_every > 0 and (upd % args.eval_every == 0 or upd == args.updates):
-            did_eval = True
-            is_final = (upd == args.updates)
-            t_ev0 = time.time()
-            e_seen, _ = eval_suite_v11(eval_seen_env, policy, device, amp_dtype, probe_seen)
-            e_unseen_merged, _ = eval_suite_v11(eval_unseen_seenops, policy, device, amp_dtype, unseen_all)
-            e_uv4 = split_eval_suite_metrics(e_unseen_merged, unseen_v4)
-            e_unew = split_eval_suite_metrics(e_unseen_merged, unseen_new)
-            e_2x0, _ = eval_suite_v11(eval_double_unseen, policy, device, amp_dtype, unseen_all)
-            e_2x0_lcb = eval_v_obs_lcb_rerank_v11(
-                eval_double_unseen, policy, device, amp_dtype, unseen_all, k_candidates=4, beta=args.lcb_beta
-            )
-            e_low = eval_suite_v11(eval_low_rarity, policy, device, amp_dtype, unseen_v4)[0] if eval_low_rarity else None
-            e_t2_abl = eval_try2_ablation_v11(eval_unseen_seenops, policy, device, amp_dtype, unseen_all) if args.enable_try2 else None
-            e_vc = eval_suite_v11(eval_unseen_seenops, policy, device, amp_dtype, unseen_v4, vision_coarse=True)[0] if args.vision_coarse_max > 0 else None
-            t_ev = time.time() - t_ev0
-
-            val_score = e_seen["avg_return"] + 4.0 * e_seen["win_rate"] + 4.0 * e_seen["three_star_rate"]
-            if val_score > best_seen_val_score:
-                best_seen_val_score = val_score
-                _atomic_torch_save(policy.state_dict(), os.path.join(args.out, "best_policy.pt"))
-
-            elapsed_total = round(prior_elapsed + (time.time() - t_start), 1)
-            history.append({
-                "tag": args.tag, "update": upd, "phase": "rl", "diff_scale": diff_now,
-                "pbrs_scale": pbrs_now, "vc_prob": round(vc_now, 3),
-                "slow_mask_cov": round(slow_cov, 3),
-                "steps": upd * T * N, "elapsed_s": elapsed_total, "eval_s": round(t_ev, 1),
-                "vloss": round(mean_vl, 4),
-                "v_priv_ev": round(ev_priv, 3), "v_priv_rmse": round(rmse_priv, 3),
-                "v_obs_ev": round(ev_obs, 3), "v_obs_std": round(vobs_std_mean, 3), "lcb_gap": round(lcb_gap, 3),
-                "ret_quantiles": {"p01": round(r_p01, 2), "p50": round(r_p50, 2), "p99": round(r_p99, 2), "pct_outside": round(pct_out, 2)},
-                "sil_stats": sil_buf.stats(),
-                "eval_seen_probe16": e_seen, "eval_unseen_v4_8": e_uv4, "eval_unseen_new_8": e_unew,
-                "eval_double_unseen_16_t1": e_2x0, "eval_double_unseen_16_lcb_k4": e_2x0_lcb,
-                "eval_low_rarity_v4_8": e_low, "eval_try2_ablation_16": e_t2_abl, "eval_vision_coarse_uv4": e_vc,
-            })
-            _save_latest_ckpt(upd, elapsed_total, sync_drive=True)
-            if is_final:
-                _atomic_torch_save(policy.state_dict(), os.path.join(args.out, "final_policy.pt"))
-                atomic_sync_to_gdrive(args.out, args.gdrive_dir, ["final_policy.pt", "best_policy.pt", "latest_ckpt.pt", "metrics.json", "run_v11.log"])
-
-            t2_s = f" | TRY2(16): t1={e_t2_abl['try1']['ret']:+.2f} t2={e_t2_abl['try2_real_ev']['ret']:+.2f}({e_t2_abl['try2_real_ev']['win']*100:.0f}%)" if e_t2_abl else ""
-            vc_s = f" | VC-UV4: win={e_vc['win_rate']*100:.0f}%" if e_vc else ""
-            print(
-                f"  >>> [EVAL {args.tag} upd {upd} in {t_ev:.1f}s] "
-                f"SEEN16: win={e_seen['win_rate']*100:.0f}% 3*={e_seen['three_star_rate']*100:.0f}% ret={e_seen['avg_return']:+.2f} | "
-                f"U-V4: win={e_uv4['win_rate']*100:.0f}% 3*={e_uv4['three_star_rate']*100:.0f}% | "
-                f"U-NEW: win={e_unew['win_rate']*100:.0f}% kr={e_unew['avg_kills_ratio']*100:.1f}% | "
-                f"2x0-16: T1={e_2x0['win_rate']*100:.0f}%({e_2x0['avg_return']:+.2f}) -> "
-                f"LCB-K4={e_2x0_lcb['win_rate']*100:.0f}%({e_2x0_lcb['avg_return']:+.2f},gain={e_2x0_lcb['mean_lcb_gain']:+.3f},std={e_2x0_lcb['mean_vobs_std']:.3f}){t2_s}{vc_s}",
-                flush=True,
-            )
-
-        if (not did_eval) and args.save_every > 0 and (upd % args.save_every == 0):
-            elapsed_total = round(prior_elapsed + (time.time() - t_start), 1)
-            _save_latest_ckpt(upd, elapsed_total, sync_drive=True)
-
-        if stop_requested:
-            elapsed_total = round(prior_elapsed + (time.time() - t_start), 1)
-            _save_latest_ckpt(last_upd_done, elapsed_total, sync_drive=True)
-            print(f"[{args.tag}] Saved emergency checkpoint at upd {last_upd_done} and exiting cleanly.", flush=True)
-            break
-
-    del buf_obs_gpu, buf_clean_squad_gpu, buf_h_all_gpu
+    # Release last Stage-1 rollout slot/buffer refs (~0.94 GB on L4) before Stage 2 & Stage 3
+    slot = None
+    cur_buf_obs = cur_buf_clean_squad = cur_buf_h_all = None
+    cur_buf_act = cur_buf_logp = cur_buf_val = None
+    cur_buf_vobs_mean = cur_buf_vobs_std = cur_next_val = None
+    if buf_obs_gpu is not None:
+        del buf_obs_gpu, buf_clean_squad_gpu, buf_h_all_gpu
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
@@ -3949,7 +4311,7 @@ def main():
             gdrive_dir=args.gdrive_dir,
         )
         history.append({"tag": args.tag, "phase": "stage2_draft_grpo", "logs": draft_logs})
-        json.dump(history, open(os.path.join(args.out, "metrics.json"), "w"), indent=2)
+        _atomic_json_dump(history, os.path.join(args.out, "metrics.json"))
         atomic_sync_to_gdrive(args.out, args.gdrive_dir, ["metrics.json", "draft_grpo_policy.pt", "run_v11.log"])
 
         # --- STAGE 3: CLOSED-LOOP CO-EVOLUTION COMBAT FINE-TUNE (50% Drafted + 50% Random) ---
@@ -4026,7 +4388,7 @@ def main():
                 "logs": s3_logs,
                 "final_eval": s3_final_eval,
             })
-            json.dump(history, open(os.path.join(args.out, "metrics.json"), "w"), indent=2)
+            _atomic_json_dump(history, os.path.join(args.out, "metrics.json"))
             atomic_sync_to_gdrive(args.out, args.gdrive_dir, ["metrics.json", "stage3_policy.pt", "run_v11.log"])
 
     env.close()

@@ -84,7 +84,7 @@ _fwd_term() {{
 }}
 trap _fwd_term TERM INT
 
-( {remote_cmd} ) &
+( {remote_cmd}; _rc=$?; exit $_rc ) &
 CHILD_PID=$!
 wait "$CHILD_PID"
 RC=$?
@@ -113,10 +113,48 @@ with open({remote_script_path!r}, "w") as f:
 os.chmod({remote_script_path!r}, 0o755)
 log_path = {log_path!r}
 start_offset = os.path.getsize(log_path) if os.path.exists(log_path) else 0
-subprocess.run(["bash", "-lc", {launch_shell!r}], check=True)
+subprocess.run(["bash", "-lc", {launch_shell!r}], check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
 time.sleep(0.5)
 pid = open({pid_path!r}).read().strip() if os.path.exists({pid_path!r}) else ""
 print({POLL_MARKER!r} + json.dumps({{"pid": pid, "log_offset": start_offset}}), flush=True)
+"""
+
+
+def build_attach_python_snippet(remote_out: str, from_start: bool = False) -> str:
+    r_out = remote_out.rstrip("/")
+    log_path = f"{r_out}/run_v11.log"
+    pid_path = f"{r_out}/train.pid"
+    exit_path = f"{r_out}/train.exit"
+    return f"""import json, os, subprocess
+pid_path = {pid_path!r}
+log_path = {log_path!r}
+exit_path = {exit_path!r}
+from_start = {bool(from_start)!r}
+
+pid = None
+alive = False
+if os.path.exists(pid_path):
+    raw = open(pid_path).read().strip()
+    if raw.isdigit():
+        pid = int(raw)
+        res = subprocess.run(["bash", "-lc", f"kill -0 {{pid}} 2>/dev/null"], capture_output=True)
+        alive = (res.returncode == 0)
+
+exit_code = None
+if os.path.exists(exit_path):
+    raw_rc = open(exit_path).read().strip()
+    if raw_rc.lstrip("-").isdigit():
+        exit_code = int(raw_rc)
+
+log_size = os.path.getsize(log_path) if os.path.exists(log_path) else 0
+start_offset = 0 if from_start else log_size
+print({POLL_MARKER!r} + json.dumps({{
+    "pid": pid,
+    "alive": alive,
+    "exit_code": exit_code,
+    "log_offset": start_offset,
+    "log_size": log_size,
+}}), flush=True)
 """
 
 
@@ -209,10 +247,7 @@ def run_short_colab_exec(
     python_code: str,
     exec_timeout: int = 120,
 ) -> tuple[bool, dict | None, str]:
-    """Run a short-lived `colab exec --timeout <exec_timeout>` (refreshes token every call)."""
-    with tempfile.NamedTemporaryFile("w", suffix="_v11_poll.py", delete=False) as tf:
-        tf.write(python_code)
-        tmp_path = tf.name
+    """Run a short-lived `colab exec --timeout <exec_timeout>` via stdin (refreshes token every call)."""
     try:
         cmd = [
             colab_bin,
@@ -221,11 +256,10 @@ def run_short_colab_exec(
             session,
             "--timeout",
             str(exec_timeout),
-            "--file",
-            tmp_path,
         ]
         res = subprocess.run(
             cmd,
+            input=python_code,
             capture_output=True,
             text=True,
             timeout=exec_timeout + 30,
@@ -247,11 +281,6 @@ def run_short_colab_exec(
         return False, None, f"local subprocess timeout after {exec_timeout + 30}s"
     except Exception as e:
         return False, None, str(e)
-    finally:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
 
 
 def pull_remote_files(
@@ -323,39 +352,58 @@ def main():
         description="Resilient detached Colab training launcher (60s short-lived poll loop + periodic checkpoint puller)"
     )
     p.add_argument("--session", "-s", required=True, help="Colab CLI session name")
-    p.add_argument("--remote-cmd", required=True, help="Exact shell command to execute inside Colab")
+    p.add_argument("--remote-cmd", default="", help="Exact shell command to execute inside Colab (not required with --attach)")
+    p.add_argument("--attach", action="store_true", help="Attach to existing <remote_out>/train.pid & run_v11.log without launching a new job")
+    p.add_argument("--attach-from-start", action="store_true", help="When used with --attach, stream run_v11.log from byte offset 0 instead of current end")
     p.add_argument("--remote-dir", default="/content/v11/rl_lab_v11", help="Remote working directory")
     p.add_argument("--remote-out", default="/content/v11_out", help="Remote output directory for logs/pid/checkpoints")
     p.add_argument("--remote-aue-dir", default="/content/v11/aue", help="Remote AUE directory for @aue/* symlinks")
     p.add_argument("--local-backup-dir", default="", help="Optional local directory for periodic `colab download` backups")
-    p.add_argument("--pull-every-min", type=float, default=30.0, help="Minutes between local checkpoint pulls (0=disable)")
+    p.add_argument("--pull-every-min", type=float, default=20.0, help="Minutes between local checkpoint pulls (0=disable)")
     p.add_argument("--pull-files", default="latest_ckpt.pt,best_policy.pt,metrics.json,run_v11.log")
     p.add_argument("--poll-sec", "--heartbeat-sec", dest="poll_sec", type=int, default=60, help="Seconds between reconnect polls")
     p.add_argument("--exec-timeout", type=int, default=120, help="Timeout (s) per short-lived `colab exec` poll")
     p.add_argument("--download-timeout", type=int, default=300, help="Timeout (s) per `colab download` call")
     p.add_argument("--colab-bin", default="colab")
-    p.add_argument("--dry-run", action="store_true", help="Print detached launch script & polling config without running")
+    p.add_argument("--dry-run", action="store_true", help="Print detached launch/attach config & polling config without running")
     args = p.parse_args()
 
-    remote_script_path = args.remote_out.rstrip("/") + "/run_train_v11.sh"
-    bash_script = build_remote_bash_script(
-        remote_dir=args.remote_dir,
-        remote_out=args.remote_out,
-        remote_cmd=args.remote_cmd,
-        remote_aue_dir=args.remote_aue_dir,
-    )
-    launch_py = build_launch_python_snippet(remote_script_path, args.remote_out, bash_script)
+    if (not args.attach) and (not args.remote_cmd.strip()):
+        p.error("--remote-cmd is required unless --attach is specified")
+
+    remote_out_clean = args.remote_out.rstrip("/")
+    remote_script_path = remote_out_clean + "/run_train_v11.sh"
     pull_list = [f.strip() for f in args.pull_files.split(",") if f.strip()]
 
-    if args.dry_run:
-        print("=== DRY RUN (RESILIENT DETACHED MODE) ===")
-        print(f"session        : {args.session}")
-        print(f"remote_script  : {remote_script_path}")
-        print(
-            f"detach_launch  : nohup setsid bash {shlex.quote(remote_script_path)} "
-            f">> {shlex.quote(args.remote_out.rstrip('/') + '/run_v11.log')} 2>&1 </dev/null "
-            f"& echo $! > {shlex.quote(args.remote_out.rstrip('/') + '/train.pid')}"
+    if args.attach:
+        attach_py = build_attach_python_snippet(args.remote_out, from_start=args.attach_from_start)
+        bash_script = ""
+        launch_py = ""
+    else:
+        bash_script = build_remote_bash_script(
+            remote_dir=args.remote_dir,
+            remote_out=args.remote_out,
+            remote_cmd=args.remote_cmd,
+            remote_aue_dir=args.remote_aue_dir,
         )
+        launch_py = build_launch_python_snippet(remote_script_path, args.remote_out, bash_script)
+        attach_py = ""
+
+    if args.dry_run:
+        if args.attach:
+            print("=== DRY RUN (RESILIENT ATTACH MODE) ===")
+            print(f"session        : {args.session}")
+            print(f"attach_pid     : {remote_out_clean}/train.pid")
+            print(f"attach_log     : {remote_out_clean}/run_v11.log (from={'offset 0' if args.attach_from_start else 'current end'})")
+        else:
+            print("=== DRY RUN (RESILIENT DETACHED MODE) ===")
+            print(f"session        : {args.session}")
+            print(f"remote_script  : {remote_script_path}")
+            print(
+                f"detach_launch  : nohup setsid bash {shlex.quote(remote_script_path)} "
+                f">> {shlex.quote(remote_out_clean + '/run_v11.log')} 2>&1 </dev/null "
+                f"& echo $! > {shlex.quote(remote_out_clean + '/train.pid')}"
+            )
         print(
             f"poll_loop      : every {args.poll_sec}s -> {args.colab_bin} exec --session {shlex.quote(args.session)} "
             f"--timeout {args.exec_timeout} --file <tmp_poll.py>"
@@ -368,20 +416,45 @@ def main():
         else:
             print(f"periodic_pull  : disabled (local_backup_dir={args.local_backup_dir!r}, pull_every_min={args.pull_every_min})")
         print("sigint_handler : remote `kill -TERM $(cat train.pid)` + wait <=45s + final pull")
-        print("--- Generated Remote Bash Script ---")
-        print(bash_script)
+        if not args.attach:
+            print("--- Generated Remote Bash Script ---")
+            print(bash_script)
         return
 
-    # 1. Launch detached on Colab via short-lived `colab exec --timeout 120`
-    print(f"[COLAB-RUNNER {_utc_now()}] Launching detached training in {args.remote_dir} (session={args.session})...", flush=True)
-    ok, launch_info, err = run_short_colab_exec(args.colab_bin, args.session, launch_py, exec_timeout=args.exec_timeout)
-    if not ok or launch_info is None:
-        print(f"[COLAB-RUNNER ERROR {_utc_now()}] Failed to launch remote training: {err}", flush=True)
-        sys.exit(1)
+    # 1. Either attach to an existing detached remote PID OR launch a new detached process
+    if args.attach:
+        print(
+            f"[COLAB-RUNNER {_utc_now()}] Attaching to existing remote job in {remote_out_clean} "
+            f"(session={args.session}, from={'start' if args.attach_from_start else 'end'})...",
+            flush=True,
+        )
+        ok, attach_info, err = run_short_colab_exec(args.colab_bin, args.session, attach_py, exec_timeout=args.exec_timeout)
+        if not ok or attach_info is None:
+            print(f"[COLAB-RUNNER ERROR {_utc_now()}] Failed to attach to remote training: {err}", flush=True)
+            sys.exit(1)
+        pid = attach_info.get("pid")
+        alive = bool(attach_info.get("alive", False))
+        log_offset = int(attach_info.get("log_offset", 0))
+        log_size = int(attach_info.get("log_size", 0))
+        print(
+            f"[COLAB-RUNNER {_utc_now()}] Attached to remote PID={pid} (alive={alive}, log_offset={log_offset}/{log_size})",
+            flush=True,
+        )
+        if pid is None:
+            print(f"[COLAB-RUNNER ERROR {_utc_now()}] No valid PID found in {remote_out_clean}/train.pid.", flush=True)
+            sys.exit(1)
+        immediate_first_poll = args.attach_from_start or (not alive)
+    else:
+        print(f"[COLAB-RUNNER {_utc_now()}] Launching detached training in {args.remote_dir} (session={args.session})...", flush=True)
+        ok, launch_info, err = run_short_colab_exec(args.colab_bin, args.session, launch_py, exec_timeout=args.exec_timeout)
+        if not ok or launch_info is None:
+            print(f"[COLAB-RUNNER ERROR {_utc_now()}] Failed to launch remote training: {err}", flush=True)
+            sys.exit(1)
 
-    pid = launch_info.get("pid", "?")
-    log_offset = int(launch_info.get("log_offset", 0))
-    print(f"[COLAB-RUNNER {_utc_now()}] Remote detached PID={pid} (log_offset={log_offset})", flush=True)
+        pid = launch_info.get("pid", "?")
+        log_offset = int(launch_info.get("log_offset", 0))
+        print(f"[COLAB-RUNNER {_utc_now()}] Remote detached PID={pid} (log_offset={log_offset})", flush=True)
+        immediate_first_poll = False
 
     stop_requested = False
 
@@ -406,12 +479,15 @@ def main():
 
     while not stop_requested:
         # Sleep in 1s increments so SIGINT is handled immediately!
-        slept = 0
-        while slept < poll_sec and not stop_requested:
-            time.sleep(1.0)
-            slept += 1
-        if stop_requested:
-            break
+        if immediate_first_poll:
+            immediate_first_poll = False
+        else:
+            slept = 0
+            while slept < poll_sec and not stop_requested:
+                time.sleep(1.0)
+                slept += 1
+            if stop_requested:
+                break
 
         poll_py = build_poll_python_snippet(args.remote_out, log_offset)
         ok, info, err = run_short_colab_exec(args.colab_bin, args.session, poll_py, exec_timeout=args.exec_timeout)

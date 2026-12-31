@@ -1,0 +1,453 @@
+{
+  "export_v_obs": true,
+  "pt_vs_fp32_max_abs_diff": 4.8e-06,
+  "rewrite": {
+    "rewritten_gather_matmuls": 16,
+    "quantized_3d_tables": 8,
+    "shared_dql_nodes": 12,
+    "excluded_fp32_nodes": [
+      "/action_head/action_head.0/Gemm",
+      "/action_head/action_head.0/Gemm_MatMul",
+      "/action_head/action_head.2/Gemm",
+      "/action_head/action_head.2/Gemm_MatMul",
+      "/blocks.2/ffn/router/Gemm",
+      "/blocks.2/ffn/router/Gemm_MatMul",
+      "/blocks.3/ffn/router/Gemm",
+      "/blocks.3/ffn/router/Gemm_MatMul",
+      "/blocks.4/ffn/router/Gemm",
+      "/blocks.4/ffn/router/Gemm_MatMul",
+      "/blocks.5/ffn/router/Gemm",
+      "/blocks.5/ffn/router/Gemm_MatMul",
+      "/risk_head/risk_head.0/Gemm",
+      "/risk_head/risk_head.0/Gemm_MatMul",
+      "/risk_head/risk_head.2/Gemm",
+      "/risk_head/risk_head.2/Gemm_MatMul",
+      "/slot_k/MatMul",
+      "/slot_q/Gemm",
+      "/slot_q/Gemm_MatMul",
+      "/td_geom_proj/MatMul",
+      "/td_geom_skip/MatMul",
+      "/td_out/MatMul",
+      "/td_sq_gate/Gemm",
+      "/td_sq_gate/Gemm_MatMul",
+      "/v_obs_1/v_obs_1.0/Gemm",
+      "/v_obs_1/v_obs_1.0/Gemm_MatMul",
+      "/v_obs_1/v_obs_1.3/Gemm",
+      "/v_obs_1/v_obs_1.3/Gemm_MatMul",
+      "/v_obs_2/v_obs_2.0/Gemm",
+      "/v_obs_2/v_obs_2.0/Gemm_MatMul",
+      "/v_obs_2/v_obs_2.3/Gemm",
+      "/v_obs_2/v_obs_2.3/Gemm_MatMul",
+      "/v_obs_prior_1/v_obs_prior_1.0/Gemm",
+      "/v_obs_prior_1/v_obs_prior_1.0/Gemm_MatMul",
+      "/v_obs_prior_1/v_obs_prior_1.2/Gemm",
+      "/v_obs_prior_1/v_obs_prior_1.2/Gemm_MatMul",
+      "/v_obs_prior_2/v_obs_prior_2.0/Gemm",
+      "/v_obs_prior_2/v_obs_prior_2.0/Gemm_MatMul",
+      "/v_obs_prior_2/v_obs_prior_2.2/Gemm",
+      "/v_obs_prior_2/v_obs_prior_2.2/Gemm_MatMul"
+    ]
+  },
+  "combat_fp32": {
+    "file_mb": 279.01,
+    "input_shapes": {
+      "grid": [
+        1,
+        38,
+        10,
+        14
+      ],
+      "squad": [
+        1,
+        8,
+        59
+      ],
+      "glob": [
+        1,
+        27
+      ],
+      "entities": [
+        1,
+        8,
+        18
+      ],
+      "entity_tiles": [
+        1,
+        8
+      ],
+      "events": [
+        1,
+        64,
+        15
+      ],
+      "event_tiles": [
+        1,
+        64
+      ],
+      "squad_tiles": [
+        1,
+        8
+      ],
+      "mask_type": [
+        1,
+        4
+      ],
+      "mask_slot": [
+        1,
+        4,
+        8
+      ],
+      "mask_tile": [
+        1,
+        8,
+        140
+      ],
+      "dir_bias": [
+        1,
+        8,
+        140,
+        4,
+        12
+      ],
+      "h_in": [
+        1,
+        16,
+        448
+      ],
+      "pair_bias": [
+        1,
+        140,
+        140,
+        4
+      ]
+    },
+    "output_names": [
+      "act5_logits",
+      "slot_logits",
+      "td_logits",
+      "h_out",
+      "v_obs_mean",
+      "v_obs_std"
+    ],
+    "MatMul_fp32": 142,
+    "Gemm_fp32": 23,
+    "MatMulInteger": 0,
+    "ConvInteger": 0,
+    "DequantizeLinear": 0,
+    "DynamicQuantizeLinear": 0,
+    "Gather": 69,
+    "dtype_mb": {
+      "FLOAT": 278.79
+    },
+    "big_u8_count": 0,
+    "big_s8_count": 0,
+    "big_fp32_count": 117,
+    "fp32_router_weights": 4,
+    "quantized_router_weights": 0,
+    "quantized_head_weights": 0,
+    "quantized_draft_ptr_weights": 0,
+    "quantized_excluded_mmi": 0,
+    "leaked_training_items": 0
+  },
+  "combat_int8_u8u8": {
+    "file_mb": 75.94,
+    "input_shapes": {
+      "grid": [
+        1,
+        38,
+        10,
+        14
+      ],
+      "squad": [
+        1,
+        8,
+        59
+      ],
+      "glob": [
+        1,
+        27
+      ],
+      "entities": [
+        1,
+        8,
+        18
+      ],
+      "entity_tiles": [
+        1,
+        8
+      ],
+      "events": [
+        1,
+        64,
+        15
+      ],
+      "event_tiles": [
+        1,
+        64
+      ],
+      "squad_tiles": [
+        1,
+        8
+      ],
+      "mask_type": [
+        1,
+        4
+      ],
+      "mask_slot": [
+        1,
+        4,
+        8
+      ],
+      "mask_tile": [
+        1,
+        8,
+        140
+      ],
+      "dir_bias": [
+        1,
+        8,
+        140,
+        4,
+        12
+      ],
+      "h_in": [
+        1,
+        16,
+        448
+      ],
+      "pair_bias": [
+        1,
+        140,
+        140,
+        4
+      ]
+    },
+    "output_names": [
+      "act5_logits",
+      "slot_logits",
+      "td_logits",
+      "h_out",
+      "v_obs_mean",
+      "v_obs_std"
+    ],
+    "MatMul_fp32": 52,
+    "Gemm_fp32": 0,
+    "MatMulInteger": 113,
+    "ConvInteger": 10,
+    "DequantizeLinear": 0,
+    "DynamicQuantizeLinear": 91,
+    "Gather": 101,
+    "dtype_mb": {
+      "FLOAT": 7.54,
+      "UINT8": 67.97,
+      "INT64": 0.0
+    },
+    "big_u8_count": 108,
+    "big_s8_count": 0,
+    "big_fp32_count": 9,
+    "fp32_router_weights": 4,
+    "quantized_router_weights": 0,
+    "quantized_head_weights": 0,
+    "quantized_draft_ptr_weights": 0,
+    "quantized_excluded_mmi": 0,
+    "leaked_training_items": 0
+  },
+  "dir_bias_5d_dynamic_slot_gather": {
+    "slots_tested": 8,
+    "pt_vs_fp32_td_max_diff": 6.7e-06,
+    "fp32_top1_exact": 1.0,
+    "int8_top1_exact": 1.0,
+    "distinct_td_picks": 6,
+    "passed": true
+  },
+  "parity_gate": {
+    "n_frames": 64,
+    "act5_top1": 1.0,
+    "td_top1": 0.9531,
+    "max_kl_a5": 0.000139,
+    "max_kl_td": 0.002849,
+    "max_kl": 0.002849,
+    "mean_h_out_rel_l2": 0.0107,
+    "passed": true,
+    "v_obs_mean_max_abs_diff": 0.13697,
+    "v_obs_std_max_abs_diff": 0.04413
+  },
+  "draft_encode_int8": {
+    "file_mb": 16.34,
+    "input_shapes": {
+      "grid0": [
+        1,
+        38,
+        10,
+        14
+      ],
+      "stage_preview": [
+        1,
+        8
+      ],
+      "cand_feats": [
+        1,
+        "M",
+        49
+      ],
+      "cand_valid": [
+        1,
+        "M"
+      ],
+      "skill_feats": [
+        1,
+        "M",
+        3,
+        24
+      ],
+      "skill_mask": [
+        1,
+        "M",
+        3
+      ],
+      "events": [
+        1,
+        64,
+        15
+      ],
+      "event_tiles": [
+        1,
+        64
+      ],
+      "pair_bias": [
+        1,
+        140,
+        140,
+        4
+      ]
+    },
+    "output_names": [
+      "h_cand",
+      "h_skills",
+      "ctx_tokens"
+    ],
+    "MatMul_fp32": 18,
+    "Gemm_fp32": 0,
+    "MatMulInteger": 60,
+    "ConvInteger": 10,
+    "DequantizeLinear": 0,
+    "DynamicQuantizeLinear": 58,
+    "Gather": 10,
+    "dtype_mb": {
+      "FLOAT": 0.37,
+      "UINT8": 15.7,
+      "INT64": 0.0
+    },
+    "big_u8_count": 63,
+    "big_s8_count": 0,
+    "big_fp32_count": 0,
+    "fp32_router_weights": 0,
+    "quantized_router_weights": 0,
+    "quantized_head_weights": 0,
+    "quantized_draft_ptr_weights": 0,
+    "quantized_excluded_mmi": 0,
+    "leaked_training_items": 0,
+    "excluded_fp32_nodes": []
+  },
+  "draft_step_int8": {
+    "file_mb": 6.34,
+    "input_shapes": {
+      "h_cand": [
+        1,
+        "M",
+        448
+      ],
+      "h_skills": [
+        1,
+        "M",
+        3,
+        448
+      ],
+      "skill_mask": [
+        1,
+        "M",
+        3
+      ],
+      "ctx_tokens": [
+        1,
+        21,
+        448
+      ],
+      "selected_embs": [
+        1,
+        8,
+        448
+      ],
+      "selected_valid": [
+        1,
+        8
+      ],
+      "avail_op_mask": [
+        1,
+        "M"
+      ]
+    },
+    "output_names": [
+      "op_logits",
+      "skill_logits",
+      "chosen_pair_emb"
+    ],
+    "MatMul_fp32": 11,
+    "Gemm_fp32": 0,
+    "MatMulInteger": 12,
+    "ConvInteger": 0,
+    "DequantizeLinear": 0,
+    "DynamicQuantizeLinear": 10,
+    "Gather": 7,
+    "dtype_mb": {
+      "FLOAT": 3.26,
+      "UINT8": 3.01
+    },
+    "big_u8_count": 12,
+    "big_s8_count": 0,
+    "big_fp32_count": 4,
+    "fp32_router_weights": 0,
+    "quantized_router_weights": 0,
+    "quantized_head_weights": 0,
+    "quantized_draft_ptr_weights": 0,
+    "quantized_excluded_mmi": 0,
+    "leaked_training_items": 0,
+    "excluded_fp32_nodes": [
+      "/MatMul",
+      "/MatMul_1",
+      "/ptr_k/MatMul",
+      "/ptr_q/Gemm",
+      "/ptr_q/Gemm_MatMul",
+      "/skill_direct_bias/MatMul",
+      "/skill_ptr_k/MatMul",
+      "/skill_ptr_q/Gemm",
+      "/skill_ptr_q/Gemm_MatMul"
+    ]
+  },
+  "draft_dynamic_m_parity": {
+    "M=64": {
+      "encode_pt_fp32_diff": 1.9e-06,
+      "step_pt_fp32_diff": 1.91e-05,
+      "op_kl_max": 0.000219,
+      "sk_kl_max": 0.0,
+      "op_top1": 1.0,
+      "sk_top1": 1.0
+    },
+    "M=216": {
+      "encode_pt_fp32_diff": 2.4e-06,
+      "step_pt_fp32_diff": 7.6e-06,
+      "op_kl_max": 0.000101,
+      "sk_kl_max": 6.8e-05,
+      "op_top1": 1.0,
+      "sk_top1": 1.0
+    },
+    "M=512": {
+      "encode_pt_fp32_diff": 2.7e-06,
+      "step_pt_fp32_diff": 1.14e-05,
+      "op_kl_max": 0.000477,
+      "sk_kl_max": 3e-06,
+      "op_top1": 1.0,
+      "sk_top1": 1.0
+    }
+  }
+}
