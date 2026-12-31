@@ -687,6 +687,7 @@ mod tests {
                 make_box("-50%", 0.48, 0.45),
             ]),
             collected_at_ms: 1_200,
+            captured_at_ms: 0,
         });
 
         // 优先点击「收取信用」
@@ -716,6 +717,7 @@ mod tests {
                 make_box("龙门币", 0.72, 0.45),
             ]),
             collected_at_ms: 2_600,
+            captured_at_ms: 0,
         });
         match task.tick(&mall2, &mut ledger) {
             TaskStep::Act {
@@ -756,6 +758,7 @@ mod tests {
             key: OCR_KEY_CREDIT_MALL.into(),
             result: OcrResultKind::Boxes(vec![make_box("已售罄", 0.48, 0.45)]),
             collected_at_ms: 5_600,
+            captured_at_ms: 0,
         });
         assert!(matches!(
             task.tick(&mall3, &mut ledger),
@@ -785,6 +788,7 @@ mod tests {
                 make_box("-50%", 0.48, 0.45),
             ]),
             collected_at_ms: 1_100,
+            captured_at_ms: 0,
         });
         assert!(matches!(
             task.tick(&mall1, &mut ledger),
@@ -804,6 +808,7 @@ mod tests {
                 make_box("龙门币", 0.75, 0.45),
             ]),
             collected_at_ms: 2_100,
+            captured_at_ms: 0,
         });
         assert!(matches!(
             task.tick(&mall2, &mut ledger),
@@ -844,6 +849,7 @@ mod tests {
                 key: OCR_KEY_CREDIT_MALL.into(),
                 result: OcrResultKind::Boxes(vec![make_box("收取信用", 0.85, 0.14)]),
                 collected_at_ms: 2_100,
+                captured_at_ms: 0,
             });
             assert!(matches!(
                 task.tick(&resumed, &mut ledger),
@@ -865,6 +871,7 @@ mod tests {
                 make_box("龙门币", 0.75, 0.45),
             ]),
             collected_at_ms: 8_050,
+            captured_at_ms: 0,
         });
         match task.tick(&resumed_final, &mut ledger) {
             TaskStep::Act {
@@ -948,6 +955,7 @@ mod tests {
             key: OCR_KEY_FRIENDS_VISIT.into(),
             result: OcrResultKind::Boxes(vec![make_box("访问基建", 0.80, 0.42)]),
             collected_at_ms: 1_100,
+            captured_at_ms: 0,
         });
         assert!(matches!(
             friends_task.tick(&friends, &mut ledger),

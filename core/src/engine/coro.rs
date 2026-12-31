@@ -494,7 +494,7 @@ impl TaskCtx {
             };
             let boxes: Vec<OcrBox> = match &snap.result {
                 OcrResultKind::Boxes(bs) => bs.clone(),
-                OcrResultKind::Line(_) => Vec::new(),
+                OcrResultKind::Line(_) | OcrResultKind::BatchLines(_) => Vec::new(),
             };
             if let Some(found) = boxes.iter().find(|b| matcher(b)) {
                 return Ok(Some(found.clone()));
@@ -850,6 +850,7 @@ mod tests {
                 cy: 0.45,
             }]),
             collected_at_ms: 1_300,
+            captured_at_ms: 0,
         });
         // 未命中 EX-3 → 发出翻页 Swipe（同屏 epoch 仍为 5！）
         assert!(matches!(
@@ -886,6 +887,7 @@ mod tests {
                 cy: 0.45,
             }]),
             collected_at_ms: 2_500,
+            captured_at_ms: 0,
         });
         assert_eq!(
             task.tick(&w, &mut ledger),
@@ -944,6 +946,7 @@ mod tests {
                 cy: 0.45,
             }]),
             collected_at_ms: 1_200,
+            captured_at_ms: 0,
         });
         // 第 1 次翻页
         assert!(matches!(
@@ -972,6 +975,7 @@ mod tests {
                 cy: 0.45,
             }]),
             collected_at_ms: 2_200,
+            captured_at_ms: 0,
         });
         assert_eq!(
             task.tick(&w, &mut ledger),
@@ -1146,6 +1150,7 @@ mod tests {
                 infer_ms: 5.0,
             }),
             collected_at_ms: 1_100,
+            captured_at_ms: 0,
         });
         assert!(matches!(
             task.tick(&w, &mut ledger),

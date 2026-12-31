@@ -118,6 +118,10 @@ pub struct BattleStateEstimator {
     model_version: CombatModelVersion,
     preset: Option<StagePreset>,
     static_fields: Option<StageStaticFields>,
+    /// 外部编队识别注入的真实干员先验；若为 `Some`，在重新加载关卡时保留覆盖并仅重算新地图射程表。
+    override_squad_presets: Option<Vec<SquadSlotPreset>>,
+    /// 标记 8 个模型槽位是否承载真实干员（`<8` 人编队时尾部空槽强制置 `false` 且零特征、零掩码）。
+    slot_active: [bool; V7_SQUAD_SLOTS],
     squad_presets: Vec<SquadSlotPreset>,
     static_squad_feats: [[f32; OP_STATIC_DIM]; V7_SQUAD_SLOTS],
     static_v11_squad_feats: [[f32; V11_OP_STATIC_DIM]; V7_SQUAD_SLOTS],
@@ -160,13 +164,32 @@ pub struct BattleStateEstimator {
     deployed_slots_obs: [Option<TrackedDeploy>; V7_SQUAD_SLOTS],
     /// `t=0` 锁定的逻辑槽位立绘 64-bit dHash（用于下人后底部卡槽右移补位时的物理↔逻辑 Re-ID）。
     dock_ref_hashes: [Option<u64>; V7_SQUAD_SLOTS],
-    /// `t=0` 锚定的「逻辑槽位 -> 初始物理卡槽下标」（9~12 人编队时按费用降序映射到 `0..n_vis-1`）。
+    /// `t=0` 锚定的「逻辑槽位 -> 初始物理卡槽下标」（支持立绘二分图匹配或费用降序锚定）。
     dock_initial_phys: [Option<u8>; V7_SQUAD_SLOTS],
+    /// 是否已完成 `t=0` 立绘二分图匹配初始化及其当时的可见卡数。
+    dock_initialized: bool,
+    dock_init_vis_count: u8,
     /// 当前帧「逻辑槽位 -> 物理卡槽下标」映射；`None` 表示该干员当前不在底部手牌栏中。
     logical_to_physical_dock: [Option<u8>; V7_SQUAD_SLOTS],
     /// 当前帧在底部右对齐手牌栏中探测到的可见干员卡片数（1..=12，用于日志观测 `dock=N`）。
     detected_dock_count: u8,
     dock_remap_hits: u32,
+    /// 战斗顶栏 `[1X/2X]`/`[||]` 与右下角 DP 徽章像素探针命中状态。
+    battle_hud_present: bool,
+    /// 战斗倍速视觉探针防抖后的结果（`1` 或 `2`，默认 `1`）。
+    detected_speed_x: u8,
+    speed_candidate: u8,
+    speed_streak: u8,
+    /// 是否处于手势拖拽/选人子弹时间（跳过 `bg_diff` 敌军更新与倍速采样，游戏时钟按 `0.1×` 推进）。
+    gesture_busy: bool,
+    /// 最近一次会改变 `dp_est` 的离散动作墙钟时间戳（部署/撤退/先锋回费/重置），用于丢弃旧帧 OCR 费用。
+    last_dp_mutation_ms: u64,
+    /// 最近一帧墙钟时间戳（供无显式时间戳的动作回调更新 `last_dp_mutation_ms`）。
+    last_frame_ts_ms: u64,
+    /// 单帧 `>15` 费用跳变的二次确认暂存（需连续 2 帧误差 `<=3.0` 才接受，过滤单帧 OCR 误读）。
+    pending_dp_jump: Option<f32>,
+    /// 已部署干员头顶金色技能就绪皇冠连续命中帧数（用于未校验技能的安全兜底覆盖）。
+    slot_crown_streak: [u8; V7_SQUAD_SLOTS],
     recent_air_wave_sec: Option<f32>,
     prev_spawn_enemy_active: [bool; V7_TILES_PAD],
     visual_events: Vec<VisualEvent>,
@@ -225,6 +248,8 @@ impl BattleStateEstimator {
             model_version: CombatModelVersion::V7,
             preset: None,
             static_fields: None,
+            override_squad_presets: None,
+            slot_active: [true; V7_SQUAD_SLOTS],
             squad_presets: Vec::new(),
             static_squad_feats: [[0.0; OP_STATIC_DIM]; V7_SQUAD_SLOTS],
             static_v11_squad_feats: [[0.0; V11_OP_STATIC_DIM]; V7_SQUAD_SLOTS],
@@ -259,9 +284,20 @@ impl BattleStateEstimator {
             deployed_slots_obs: [None; V7_SQUAD_SLOTS],
             dock_ref_hashes: [None; V7_SQUAD_SLOTS],
             dock_initial_phys: [None; V7_SQUAD_SLOTS],
+            dock_initialized: false,
+            dock_init_vis_count: 0,
             logical_to_physical_dock: [None; V7_SQUAD_SLOTS],
             detected_dock_count: 0,
             dock_remap_hits: 0,
+            battle_hud_present: false,
+            detected_speed_x: 1,
+            speed_candidate: 1,
+            speed_streak: 0,
+            gesture_busy: false,
+            last_dp_mutation_ms: 0,
+            last_frame_ts_ms: 0,
+            pending_dp_jump: None,
+            slot_crown_streak: [0; V7_SQUAD_SLOTS],
             recent_air_wave_sec: None,
             prev_spawn_enemy_active: [false; V7_TILES_PAD],
             visual_events: Vec::with_capacity(V7_EVENTS_MAX),
@@ -320,12 +356,371 @@ impl BattleStateEstimator {
         self.cached_proj.as_ref().map(Arc::clone)
     }
 
-    /// 返回已加载关卡的兜底 `GridSpec`（供 `CombatSession::load_stage_preset` 同步配置）。
+    /// 返回当前已加载关卡的兜底 `GridSpec`（供 `CombatSession::load_stage_preset` 同步配置）。
     pub fn fallback_grid_spec(&self) -> Option<GridSpec> {
         self.preset.as_ref().map(StagePreset::fallback_grid_spec)
     }
 
+    /// 注入外部编队识别得到的真实干员先验（最多 8 人），支持 `<8` 人编队且跨关卡加载持久保留。
+    pub fn set_squad_presets(&mut self, presets: Vec<SquadSlotPreset>) {
+        let clamped: Vec<SquadSlotPreset> = presets.into_iter().take(V7_SQUAD_SLOTS).collect();
+        self.override_squad_presets = Some(clamped);
+        self.dock_ref_hashes.fill(None);
+        self.dock_initial_phys.fill(None);
+        self.dock_initialized = false;
+        self.dock_init_vis_count = 0;
+        self.logical_to_physical_dock.fill(None);
+        self.slot_crown_streak.fill(0);
+        self.rebuild_squad_and_reach();
+        if self.preset.is_some() {
+            self.seed_static_tensors();
+        }
+    }
+
+    /// 当前激活的有效干员槽位数（`0..=8`）。
+    #[inline]
+    pub fn active_slot_count(&self) -> usize {
+        self.slot_active.iter().filter(|&&a| a).count()
+    }
+
+    /// 返回槽位展示名：若注入了中文干员名则优先返回 `name_zh`，否则回退 `#slot`。
+    pub fn slot_display_name(&self, slot: u8) -> String {
+        let idx = slot as usize;
+        if idx < V7_SQUAD_SLOTS && self.slot_active[idx] {
+            if let Some(op) = self.squad_presets.get(idx) {
+                let name = op.name_zh.trim();
+                if !name.is_empty() {
+                    return name.to_string();
+                }
+            }
+        }
+        format!("#{slot}")
+    }
+
+    /// 导出 8 槽位中文名表（未命名或空槽为空字符串，供 `CombatSession` 无双锁透传给幽灵覆层）。
+    pub fn squad_names(&self) -> [String; V7_SQUAD_SLOTS] {
+        std::array::from_fn(|k| {
+            if self.slot_active[k] {
+                self.squad_presets
+                    .get(k)
+                    .map(|op| op.name_zh.trim().to_string())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            }
+        })
+    }
+
+    /// 标记是否处于手势拖拽/选人子弹时间（控制 `0.1×` 游戏时钟并抑制 `bg_diff`/倍速探测）。
+    #[inline]
+    pub fn set_gesture_busy(&mut self, busy: bool) {
+        self.gesture_busy = busy;
+    }
+
+    #[inline]
+    pub fn detected_speed_x(&self) -> u8 {
+        self.detected_speed_x
+    }
+
+    #[inline]
+    pub fn battle_hud_present(&self) -> bool {
+        self.battle_hud_present
+    }
+
+    /// 同步当前墙钟时间戳（毫秒），用于 `on_deploy_confirmed` 等费用变更动作记录 `last_dp_mutation_ms`。
+    #[inline]
+    pub fn set_wall_time_ms(&mut self, now_ms: u64) {
+        self.last_frame_ts_ms = now_ms;
+    }
+
+    /// 带采图时间戳与跳变防抖的实时战斗 DP OCR 校准入口（修复异步 OCR 旧帧回写与单帧误读）：
+    /// - 拒绝非有限值或超出 `[0.0, 99.0]` 的读数；
+    /// - 若 `captured_at_ms > 0 && captured_at_ms < last_dp_mutation_ms`，直接丢弃部署/撤退前的陈旧读数；
+    /// - 若跳变幅度 `|dp - dp_est| > 15.0`，要求连续 2 次读数误差 `<= 3.0` 才接纳，避免单帧误读污染 `dp_est`。
+    pub fn set_ocr_dp_at(&mut self, dp: f32, captured_at_ms: u64) -> bool {
+        if !dp.is_finite() || !(0.0..=99.0).contains(&dp) {
+            return false;
+        }
+        if captured_at_ms > 0 && captured_at_ms < self.last_dp_mutation_ms {
+            return false;
+        }
+        if (dp - self.dp_est).abs() > 15.0 {
+            if let Some(prev_jump) = self.pending_dp_jump {
+                if (dp - prev_jump).abs() <= 3.0 {
+                    self.dp_est = dp.clamp(0.0, 99.0);
+                    self.pending_vanguard_dp = 0.0;
+                    self.pending_dp_jump = None;
+                    return true;
+                }
+            }
+            self.pending_dp_jump = Some(dp);
+            return false;
+        }
+        self.dp_est = dp.clamp(0.0, 99.0);
+        self.pending_vanguard_dp = 0.0;
+        self.pending_dp_jump = None;
+        true
+    }
+
+    /// 向后兼容的实时 DP OCR 校准入口（无采图时间戳过滤，保留 `>15` 单帧跳变防抖）。
+    pub fn set_ocr_dp(&mut self, dp: f32) -> bool {
+        self.set_ocr_dp_at(dp, u64::MAX)
+    }
+
+    /// 构造空槽位惰性占位先验（仅用于保持内部数组定长 8，静态特征与动作掩码全 0）。
+    fn inactive_slot_placeholder() -> SquadSlotPreset {
+        let mut p = SquadSlotPreset::standard_8op_defaults()[0].clone();
+        p.role = "empty".into();
+        p.cost = 99.0;
+        p.is_melee = false;
+        p.is_ranged = false;
+        p.is_vanguard = false;
+        p.is_dp_generator = false;
+        p.is_manual = false;
+        p.range_offsets.clear();
+        p.skill_range_offsets = None;
+        p.skill_range_all = false;
+        p.op_id.clear();
+        p.name_zh.clear();
+        p.portrait_dhash = None;
+        p.skill_verified = true;
+        p
+    }
+
+    /// 根据当前 `override_squad_presets`（优先）或关卡 `squad_defaults` 重建静态特征与 4 向射程表。
+    fn rebuild_squad_and_reach(&mut self) {
+        self.static_squad_feats = [[0.0; OP_STATIC_DIM]; V7_SQUAD_SLOTS];
+        self.static_v11_squad_feats = [[0.0; V11_OP_STATIC_DIM]; V7_SQUAD_SLOTS];
+
+        let mut squad_presets = Vec::with_capacity(V7_SQUAD_SLOTS);
+        if let Some(ref ov) = self.override_squad_presets {
+            let k_active = ov.len().min(V7_SQUAD_SLOTS);
+            self.slot_active = [false; V7_SQUAD_SLOTS];
+            for k in 0..V7_SQUAD_SLOTS {
+                if k < k_active {
+                    let op = ov[k].clone();
+                    self.slot_active[k] = true;
+                    self.static_squad_feats[k] = op.to_v7_static_feats();
+                    self.static_v11_squad_feats[k] = op.to_v11_static_feats();
+                    squad_presets.push(op);
+                } else {
+                    // 空槽位显式全零特征，避免 `<8` 人编队把幽灵先验喂给策略模型
+                    squad_presets.push(Self::inactive_slot_placeholder());
+                }
+            }
+        } else {
+            self.slot_active = [true; V7_SQUAD_SLOTS];
+            let mut defaults = SquadSlotPreset::standard_8op_defaults();
+            let stage_defaults = self.preset.as_ref().map(|p| p.squad_defaults.as_slice());
+            for k in 0..V7_SQUAD_SLOTS {
+                let op = stage_defaults
+                    .and_then(|s| s.get(k))
+                    .cloned()
+                    .unwrap_or_else(|| defaults.remove(0));
+                self.static_squad_feats[k] = op.to_v7_static_feats();
+                self.static_v11_squad_feats[k] = op.to_v11_static_feats();
+                squad_presets.push(op);
+            }
+        }
+
+        let mut op_reach = Vec::with_capacity(V7_SQUAD_SLOTS);
+        if let Some(fields) = &self.static_fields {
+            let h = fields.rows as usize;
+            let w = fields.cols as usize;
+            let rotate_offsets = |r: usize, c: usize, d: usize, offsets: &[[i8; 2]]| -> Vec<u16> {
+                let mut keys = Vec::with_capacity(offsets.len().max(1));
+                for &[dx, dy] in offsets {
+                    // 面向 RIGHT=[dx,dy] 逆时针旋转至 V7/V11 四向：0=UP(+r), 1=RIGHT(+c), 2=DOWN(-r), 3=LEFT(-c)
+                    let (dr, dc): (isize, isize) = match d {
+                        0 => (dx as isize, -(dy as isize)),
+                        1 => (dy as isize, dx as isize),
+                        2 => (-(dx as isize), dy as isize),
+                        _ => (-(dy as isize), -(dx as isize)),
+                    };
+                    let rr = r as isize + dr;
+                    let cc = c as isize + dc;
+                    if rr >= 0 && rr < h as isize && cc >= 0 && cc < w as isize {
+                        keys.push(((rr as usize) * V7_GRID_W_PAD + (cc as usize)) as u16);
+                    }
+                }
+                keys
+            };
+
+            for (k, op) in squad_presets.iter().enumerate() {
+                let mut per_tile =
+                    vec![std::array::from_fn(|_| ReachEntry::default()); V7_TILES_PAD];
+                if !self.slot_active[k] {
+                    op_reach.push(per_tile);
+                    continue;
+                }
+                for r in 0..h {
+                    for c in 0..w {
+                        let p_idx = r * V7_GRID_W_PAD + c;
+                        for d in 0..V7_DIRS {
+                            let pad_keys = rotate_offsets(r, c, d, &op.range_offsets);
+                            let mut path_cov = 0.0f32;
+                            let mut melee_tile_cov = 0.0f32;
+
+                            for &pk_u16 in &pad_keys {
+                                let pk = pk_u16 as usize;
+                                if !op.is_heal_pure {
+                                    let p_val = if op.can_hit_air {
+                                        self.static_ground_path[pk] + self.static_air_path[pk]
+                                    } else {
+                                        self.static_ground_path[pk]
+                                    };
+                                    path_cov += p_val;
+                                }
+                                if self.static_ch0_6[1 * V7_TILES_PAD + pk] > 0.5
+                                    && self.static_ground_path[pk] > 0.0
+                                {
+                                    melee_tile_cov += 1.0;
+                                }
+                            }
+
+                            // 执旗手降权，与 obs_encoder_v7/v11.mjs 保持一致，避免先锋抢占前排输出格
+                            let scaled_path = if op.is_heal_pure {
+                                0.0
+                            } else if op.drops_block_on_skill {
+                                (path_cov / 8.0) * 0.15
+                            } else {
+                                path_cov / 8.0
+                            }
+                            .min(3.5);
+                            let melee_cov = (melee_tile_cov / 4.0).min(1.0);
+
+                            // V11 技能射程与并集覆盖预计算
+                            let (skill_pad_keys, skill_path_cov, skill_melee_cov) =
+                                if let Some(sr) = &op.skill_range_offsets {
+                                    let skeys = rotate_offsets(r, c, d, sr);
+                                    let mut sp_cov = 0.0f32;
+                                    let mut sm_cov = 0.0f32;
+                                    for &pk_u16 in &skeys {
+                                        let pk = pk_u16 as usize;
+                                        if !op.is_heal_pure {
+                                            let p_val = if op.can_hit_air {
+                                                self.static_ground_path[pk]
+                                                    + self.static_air_path[pk]
+                                            } else {
+                                                self.static_ground_path[pk]
+                                            };
+                                            sp_cov += p_val;
+                                        }
+                                        if self.static_ch0_6[1 * V7_TILES_PAD + pk] > 0.5
+                                            && self.static_ground_path[pk] > 0.0
+                                        {
+                                            sm_cov += 1.0;
+                                        }
+                                    }
+                                    let scaled_sp = if op.is_heal_pure {
+                                        0.0
+                                    } else if op.skill_range_all {
+                                        1.0
+                                    } else if op.drops_block_on_skill {
+                                        ((sp_cov / 8.0) * 0.15).min(3.5)
+                                    } else {
+                                        (sp_cov / 8.0).min(3.5)
+                                    };
+                                    (skeys, scaled_sp, (sm_cov / 4.0).min(1.0))
+                                } else {
+                                    let sp = if !op.is_heal_pure && op.skill_range_all {
+                                        1.0
+                                    } else {
+                                        scaled_path
+                                    };
+                                    (Vec::new(), sp, melee_cov)
+                                };
+
+                            let mut union_pad_keys =
+                                Vec::with_capacity(pad_keys.len() + skill_pad_keys.len());
+                            union_pad_keys.extend_from_slice(&pad_keys);
+                            for &sk in &skill_pad_keys {
+                                if !union_pad_keys.contains(&sk) {
+                                    union_pad_keys.push(sk);
+                                }
+                            }
+
+                            let exact_air_path_cov = if !op.is_heal_pure
+                                && op.can_hit_air
+                                && self.total_air_mass > 1e-6
+                            {
+                                if op.skill_range_all {
+                                    1.0
+                                } else {
+                                    let mass: f32 = union_pad_keys
+                                        .iter()
+                                        .map(|&pk| self.static_air_path[pk as usize])
+                                        .sum();
+                                    (mass / self.total_air_mass).clamp(0.0, 1.0)
+                                }
+                            } else {
+                                0.0
+                            };
+
+                            let choke_cov = if self.total_choke_mass > 1e-6 {
+                                if op.skill_range_all {
+                                    1.0
+                                } else {
+                                    let mass: f32 = union_pad_keys
+                                        .iter()
+                                        .map(|&pk| self.static_choke_mask[pk as usize])
+                                        .sum();
+                                    (mass / self.total_choke_mass.clamp(1.0, 4.0)).clamp(0.0, 1.0)
+                                }
+                            } else {
+                                0.0
+                            };
+
+                            per_tile[p_idx][d] = ReachEntry {
+                                pad_keys,
+                                skill_pad_keys,
+                                union_pad_keys,
+                                path_cov: scaled_path,
+                                melee_tile_cov: melee_cov,
+                                skill_path_cov,
+                                skill_melee_cov,
+                                exact_air_path_cov,
+                                choke_cov,
+                                skill_range_all: op.skill_range_all,
+                            };
+                        }
+                    }
+                }
+                op_reach.push(per_tile);
+            }
+        }
+
+        self.squad_presets = squad_presets;
+        self.op_reach = op_reach;
+    }
+
+    /// 刷新顶栏战斗 HUD 存在性与 `1×/2×` 倍速探针（`gesture_busy == true` 时跳过倍速采样，3 帧防抖防闪烁）。
+    pub(crate) fn update_hud_and_speed_probes(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        stride_bytes: usize,
+        layout: &ScreenLayout,
+    ) {
+        self.battle_hud_present = probe_battle_hud(rgba, width, height, stride_bytes, layout);
+        if !self.gesture_busy {
+            if let Some(raw_spd) = probe_battle_speed(rgba, width, height, stride_bytes, layout) {
+                if raw_spd == self.speed_candidate {
+                    self.speed_streak = self.speed_streak.saturating_add(1);
+                } else {
+                    self.speed_candidate = raw_spd;
+                    self.speed_streak = 1;
+                }
+                if self.speed_streak >= 3 {
+                    self.detected_speed_x = self.speed_candidate;
+                }
+            }
+        }
+    }
+
     /// 解析并加载关卡预设：一次性预计算静态网格通道 (`0..6`, `26..28`)、8 槽位射程表与初始 `dir_bias_f32`。
+    /// 若已通过 `set_squad_presets` 注入真实编队，则自动保留并仅按新地图重算 4 向射程表。
     pub fn load_stage_preset(&mut self, json: &str) -> Result<StageSummary, CombatError> {
         let preset = StagePreset::from_json(json)?;
         let summary = preset.summary();
@@ -381,186 +776,15 @@ impl BattleStateEstimator {
             }
         }
 
-        // 2) 构建 8 槽位编队静态特征（V7 26 维 + V11 45 维；预设不足 8 位时以标准 8 职业先验补齐）
-        let mut defaults = SquadSlotPreset::standard_8op_defaults();
-        let mut squad_presets = Vec::with_capacity(V7_SQUAD_SLOTS);
-        for k in 0..V7_SQUAD_SLOTS {
-            let op = preset
-                .squad_defaults
-                .get(k)
-                .cloned()
-                .unwrap_or_else(|| defaults.remove(0));
-            self.static_squad_feats[k] = op.to_v7_static_feats();
-            self.static_v11_squad_feats[k] = op.to_v11_static_feats();
-            squad_presets.push(op);
-        }
-
-        // 3) 预计算每个槽位在全部 (tile, dir) 上的 4 向覆盖表（含 V11 技能射程、空中覆盖与咽喉覆盖）
-        let mut op_reach = Vec::with_capacity(V7_SQUAD_SLOTS);
-        let rotate_offsets = |r: usize, c: usize, d: usize, offsets: &[[i8; 2]]| -> Vec<u16> {
-            let mut keys = Vec::with_capacity(offsets.len().max(1));
-            for &[dx, dy] in offsets {
-                // 面向 RIGHT=[dx,dy] 逆时针旋转至 V7/V11 四向：0=UP(+r), 1=RIGHT(+c), 2=DOWN(-r), 3=LEFT(-c)
-                let (dr, dc): (isize, isize) = match d {
-                    0 => (dx as isize, -(dy as isize)),
-                    1 => (dy as isize, dx as isize),
-                    2 => (-(dx as isize), dy as isize),
-                    _ => (-(dy as isize), -(dx as isize)),
-                };
-                let rr = r as isize + dr;
-                let cc = c as isize + dc;
-                if rr >= 0 && rr < h as isize && cc >= 0 && cc < w as isize {
-                    keys.push(((rr as usize) * V7_GRID_W_PAD + (cc as usize)) as u16);
-                }
-            }
-            keys
-        };
-
-        for op in &squad_presets {
-            let mut per_tile = vec![std::array::from_fn(|_| ReachEntry::default()); V7_TILES_PAD];
-            for r in 0..h {
-                for c in 0..w {
-                    let p_idx = r * V7_GRID_W_PAD + c;
-                    for d in 0..V7_DIRS {
-                        let pad_keys = rotate_offsets(r, c, d, &op.range_offsets);
-                        let mut path_cov = 0.0f32;
-                        let mut melee_tile_cov = 0.0f32;
-
-                        for &pk_u16 in &pad_keys {
-                            let pk = pk_u16 as usize;
-                            if !op.is_heal_pure {
-                                let p_val = if op.can_hit_air {
-                                    self.static_ground_path[pk] + self.static_air_path[pk]
-                                } else {
-                                    self.static_ground_path[pk]
-                                };
-                                path_cov += p_val;
-                            }
-                            if self.static_ch0_6[1 * V7_TILES_PAD + pk] > 0.5
-                                && self.static_ground_path[pk] > 0.0
-                            {
-                                melee_tile_cov += 1.0;
-                            }
-                        }
-
-                        // 执旗手降权，与 obs_encoder_v7/v11.mjs 保持一致，避免先锋抢占前排输出格
-                        let scaled_path = if op.is_heal_pure {
-                            0.0
-                        } else if op.drops_block_on_skill {
-                            (path_cov / 8.0) * 0.15
-                        } else {
-                            path_cov / 8.0
-                        }
-                        .min(3.5);
-                        let melee_cov = (melee_tile_cov / 4.0).min(1.0);
-
-                        // V11 技能射程与并集覆盖预计算
-                        let (skill_pad_keys, skill_path_cov, skill_melee_cov) =
-                            if let Some(sr) = &op.skill_range_offsets {
-                                let skeys = rotate_offsets(r, c, d, sr);
-                                let mut sp_cov = 0.0f32;
-                                let mut sm_cov = 0.0f32;
-                                for &pk_u16 in &skeys {
-                                    let pk = pk_u16 as usize;
-                                    if !op.is_heal_pure {
-                                        let p_val = if op.can_hit_air {
-                                            self.static_ground_path[pk] + self.static_air_path[pk]
-                                        } else {
-                                            self.static_ground_path[pk]
-                                        };
-                                        sp_cov += p_val;
-                                    }
-                                    if self.static_ch0_6[1 * V7_TILES_PAD + pk] > 0.5
-                                        && self.static_ground_path[pk] > 0.0
-                                    {
-                                        sm_cov += 1.0;
-                                    }
-                                }
-                                let scaled_sp = if op.is_heal_pure {
-                                    0.0
-                                } else if op.skill_range_all {
-                                    1.0
-                                } else if op.drops_block_on_skill {
-                                    ((sp_cov / 8.0) * 0.15).min(3.5)
-                                } else {
-                                    (sp_cov / 8.0).min(3.5)
-                                };
-                                (skeys, scaled_sp, (sm_cov / 4.0).min(1.0))
-                            } else {
-                                let sp = if !op.is_heal_pure && op.skill_range_all {
-                                    1.0
-                                } else {
-                                    scaled_path
-                                };
-                                (Vec::new(), sp, melee_cov)
-                            };
-
-                        let mut union_pad_keys =
-                            Vec::with_capacity(pad_keys.len() + skill_pad_keys.len());
-                        union_pad_keys.extend_from_slice(&pad_keys);
-                        for &sk in &skill_pad_keys {
-                            if !union_pad_keys.contains(&sk) {
-                                union_pad_keys.push(sk);
-                            }
-                        }
-
-                        let exact_air_path_cov = if !op.is_heal_pure
-                            && op.can_hit_air
-                            && self.total_air_mass > 1e-6
-                        {
-                            if op.skill_range_all {
-                                1.0
-                            } else {
-                                let mass: f32 = union_pad_keys
-                                    .iter()
-                                    .map(|&pk| self.static_air_path[pk as usize])
-                                    .sum();
-                                (mass / self.total_air_mass).clamp(0.0, 1.0)
-                            }
-                        } else {
-                            0.0
-                        };
-
-                        let choke_cov = if self.total_choke_mass > 1e-6 {
-                            if op.skill_range_all {
-                                1.0
-                            } else {
-                                let mass: f32 = union_pad_keys
-                                    .iter()
-                                    .map(|&pk| self.static_choke_mask[pk as usize])
-                                    .sum();
-                                (mass / self.total_choke_mass.clamp(1.0, 4.0)).clamp(0.0, 1.0)
-                            }
-                        } else {
-                            0.0
-                        };
-
-                        per_tile[p_idx][d] = ReachEntry {
-                            pad_keys,
-                            skill_pad_keys,
-                            union_pad_keys,
-                            path_cov: scaled_path,
-                            melee_tile_cov: melee_cov,
-                            skill_path_cov,
-                            skill_melee_cov,
-                            exact_air_path_cov,
-                            choke_cov,
-                            skill_range_all: op.skill_range_all,
-                        };
-                    }
-                }
-            }
-            op_reach.push(per_tile);
-        }
-
         self.preset = Some(preset);
         self.static_fields = Some(fields);
-        self.squad_presets = squad_presets;
-        self.op_reach = op_reach;
         self.cached_proj = None;
         self.cached_active_rect = (0, 0, 0, 0);
 
-        // 重置时序状态并写入静态 grid + 静态 dir_bias 初值
+        // 2) 构建 8 槽位静态特征与新地图 4 向射程表（保留 override_squad_presets）
+        self.rebuild_squad_and_reach();
+
+        // 3) 重置时序状态并写入静态 grid + 静态 dir_bias 初值
         self.reset();
         self.seed_static_tensors();
 
@@ -630,10 +854,13 @@ impl BattleStateEstimator {
         if let Some(op) = self.squad_presets.get(s) {
             self.dp_est = (self.dp_est - op.cost).max(0.0);
         }
+        self.last_dp_mutation_ms = self.last_dp_mutation_ms.max(self.last_frame_ts_ms);
+        self.pending_dp_jump = None;
         if s < V7_SQUAD_SLOTS {
             self.slot_retreat_or_death_s[s] = None;
             self.prev_slot_hp[s] = None;
             self.slot_last_ranged_hit_s[s] = None;
+            self.slot_crown_streak[s] = 0;
         }
     }
 
@@ -643,19 +870,28 @@ impl BattleStateEstimator {
         if let Some(op) = self.squad_presets.get(s) {
             self.dp_est = (self.dp_est + (op.cost * 0.5).floor()).min(99.0);
         }
+        self.last_dp_mutation_ms = self.last_dp_mutation_ms.max(self.last_frame_ts_ms);
+        self.pending_dp_jump = None;
         if s < V7_SQUAD_SLOTS {
             self.slot_retreat_or_death_s[s] = Some(self.elapsed_s);
             self.prev_slot_hp[s] = None;
             self.slot_last_ranged_hit_s[s] = None;
+            self.slot_crown_streak[s] = 0;
         }
     }
 
     /// 手动开启技能时，若为回费先锋则注入平滑回费池（避免漏算先锋产费导致误判缺费）。
     pub fn on_skill_on(&mut self, logical_slot: u8) {
-        if let Some(op) = self.squad_presets.get(logical_slot as usize) {
+        let s = logical_slot as usize;
+        if let Some(op) = self.squad_presets.get(s) {
             if op.is_dp_generator {
                 self.pending_vanguard_dp = (self.pending_vanguard_dp + 10.0).min(24.0);
+                self.last_dp_mutation_ms = self.last_dp_mutation_ms.max(self.last_frame_ts_ms);
+                self.pending_dp_jump = None;
             }
+        }
+        if s < V7_SQUAD_SLOTS {
+            self.slot_crown_streak[s] = 0;
         }
     }
 
@@ -690,6 +926,7 @@ impl BattleStateEstimator {
             self.slot_retreat_or_death_s[s] = Some(self.elapsed_s);
             self.prev_slot_hp[s] = None;
             self.slot_last_ranged_hit_s[s] = None;
+            self.slot_crown_streak[s] = 0;
         }
         self.record_op_died(row, col);
     }
@@ -706,12 +943,22 @@ impl BattleStateEstimator {
         self.has_prev_frame = false;
         self.dp_est = self.preset.as_ref().map(|p| p.initial_dp).unwrap_or(10.0);
         self.pending_vanguard_dp = 0.0;
+        self.last_dp_mutation_ms = self.last_frame_ts_ms;
+        self.pending_dp_jump = None;
         self.elapsed_s = 0.0;
         self.deployed_slots_obs.fill(None);
         self.dock_ref_hashes.fill(None);
         self.dock_initial_phys.fill(None);
+        self.dock_initialized = false;
+        self.dock_init_vis_count = 0;
         self.logical_to_physical_dock.fill(None);
         self.detected_dock_count = 0;
+        self.battle_hud_present = false;
+        self.detected_speed_x = 1;
+        self.speed_candidate = 1;
+        self.speed_streak = 0;
+        self.gesture_busy = false;
+        self.slot_crown_streak.fill(0);
         self.recent_air_wave_sec = None;
         self.prev_spawn_enemy_active.fill(false);
         self.last_active_enemies = 0;
@@ -845,6 +1092,9 @@ impl BattleStateEstimator {
         let h = fields.rows as usize;
         let w = fields.cols as usize;
         for k in 0..V7_SQUAD_SLOTS {
+            if !self.slot_active[k] {
+                continue;
+            }
             let Some(op) = self.squad_presets.get(k) else {
                 continue;
             };
@@ -932,12 +1182,6 @@ impl BattleStateEstimator {
         deploy_cooldown_mask: &[bool; V7_SQUAD_SLOTS],
         build_tensors: bool,
     ) -> CombatObsView<'_> {
-        let Some(preset) = self.preset.as_ref() else {
-            return CombatObsView::None;
-        };
-        let Some(fields) = self.static_fields.as_ref() else {
-            return CombatObsView::None;
-        };
         if width == 0 || height == 0 || stride_bytes < (width as usize) * 4 {
             return CombatObsView::None;
         }
@@ -948,6 +1192,16 @@ impl BattleStateEstimator {
             return CombatObsView::None;
         }
 
+        // 即使尚未加载关卡预设（如零模型 Demo 模式），每帧仍刷新战斗 HUD 与 1×/2× 倍速探针
+        self.update_hud_and_speed_probes(rgba, width, height, stride_bytes, layout);
+
+        let Some(preset) = self.preset.as_ref() else {
+            return CombatObsView::None;
+        };
+        let Some(fields) = self.static_fields.as_ref() else {
+            return CombatObsView::None;
+        };
+
         let rows = fields.rows;
         let cols = fields.cols;
         let h = rows as usize;
@@ -956,11 +1210,18 @@ impl BattleStateEstimator {
         let deploy_limit = preset.deploy_limit as usize;
         let view = preset.view;
         let view_side = preset.view_side;
-        let dt_clamped = if dt_s.is_finite() {
+        let dt_wall_s = if dt_s.is_finite() {
             dt_s.clamp(0.0, 2.0)
         } else {
             0.0
         };
+        // 游戏时钟与墙钟分离：拖拽/选人子弹时间按 0.1× 缓行，否则跟随防抖后的 1×/2× 倍速推进
+        let speed_mult = if self.gesture_busy {
+            0.1
+        } else {
+            self.detected_speed_x.max(1) as f32
+        };
+        let dt_game_s = dt_wall_s * speed_mult;
 
         // 0) 黑屏/切场过场帧门控：未出画面前不推进费用计时、不污染空地背景基线
         let (frame_luma, _) = sample_rect_luma_chroma(
@@ -1008,16 +1269,16 @@ impl BattleStateEstimator {
             return CombatObsView::None;
         };
 
-        // 2) 更新时间与实时费用（优先采用 OCR 费用，缺省时按关卡回费率 + 先锋回费池航位推算）
-        self.elapsed_s = (self.elapsed_s + dt_clamped).min(600.0);
+        // 2) 更新游戏时钟与实时费用（全部物理积分统一使用 dt_game_s；优先采用外部注入 OCR 费用）
+        self.elapsed_s = (self.elapsed_s + dt_game_s).min(600.0);
         if let Some(dp) = ocr_dp.filter(|v| v.is_finite()) {
             self.dp_est = dp.clamp(0.0, 99.0);
             self.pending_vanguard_dp = 0.0;
         } else {
-            let vanguard_gain = (2.5 * dt_clamped).min(self.pending_vanguard_dp);
+            let vanguard_gain = (2.5 * dt_game_s).min(self.pending_vanguard_dp);
             self.pending_vanguard_dp = (self.pending_vanguard_dp - vanguard_gain).max(0.0);
             self.dp_est =
-                (self.dp_est + dp_rate_per_sec * dt_clamped + vanguard_gain).clamp(0.0, 99.0);
+                (self.dp_est + dp_rate_per_sec * dt_game_s + vanguard_gain).clamp(0.0, 99.0);
         }
 
         // 同步外部已确认部署槽位（含真实朝向，仅接受落在关卡合法边界内的坐标）
@@ -1056,14 +1317,9 @@ impl BattleStateEstimator {
                 // 3×3 稀疏采样容易跳过细字体笔画导致漏检，而灰化缺费卡最高亮度 <=0.78、高亮可部署卡 >=0.98。
                 phys_deployable[p] = mean_luma >= 0.20 && badge_max_luma >= 0.84;
                 if mean_luma >= 0.07 || mean_chroma >= 0.04 {
-                    let portrait_rect = NormRect {
-                        x0: rect.x0 + (rect.x1 - rect.x0) * 0.12,
-                        y0: rect.y0 + (rect.y1 - rect.y0) * 0.34,
-                        x1: rect.x0 + (rect.x1 - rect.x0) * 0.88,
-                        y1: rect.y0 + (rect.y1 - rect.y0) * 0.90,
-                    };
+                    let portrait_rect = dock_portrait_rect(rect);
                     phys_hashes[p] =
-                        compute_rect_dhash(rgba, width, height, stride_bytes, portrait_rect);
+                        compute_dhash_rgba(rgba, width, height, stride_bytes, portrait_rect);
                 }
                 // 真实干员卡片（哪怕缺费灰化）必含非零立绘 2D 梯度或显著色度/高亮徽章；
                 // 排除纯色暗灰背景（如合成单测底色 chroma==0 && dHash==0），避免空栏被误计为 10~12 张手牌。
@@ -1085,10 +1341,93 @@ impl BattleStateEstimator {
 
         // 在尚无已部署且无在途部署的开局阶段确定逻辑槽位物理锚点并刷新 2D dHash（确保卡面从灰变亮后参考最新）
         if deployed_count == 0 && pending_deploy_slot.is_none() {
-            if n_vis <= V7_SQUAD_SLOTS {
-                // <= 8 张手牌：严格维持 1:1 恒等映射，确保既有 8 槽预设与离线单测行为完全不变
+            let mut active_slots = [0usize; V7_SQUAD_SLOTS];
+            let mut active_n = 0usize;
+            let mut has_any_preset_dhash = false;
+            for k in 0..V7_SQUAD_SLOTS {
+                if self.slot_active[k] {
+                    active_slots[active_n] = k;
+                    active_n += 1;
+                    if self.squad_presets.get(k).and_then(|op| op.portrait_dhash).is_some() {
+                        has_any_preset_dhash = true;
+                    }
+                }
+            }
+
+            if has_any_preset_dhash && n_vis > 0 && active_n > 0 {
+                // B1 修复：开局 t=0 使用立绘 dHash 汉明距离 + 费用降序秩先验的精确最小权二分图匹配，
+                // 彻底消除潜能减费导致的费用乱序与同费干员位置互换。
+                let mut vis_phys = [0usize; MAX_PHYS_DOCK_SLOTS];
+                let mut vis_n = 0usize;
+                for p in 0..max_phys {
+                    if phys_visible[p] {
+                        vis_phys[vis_n] = p;
+                        vis_n += 1;
+                    }
+                }
+                if (!self.dock_initialized || (vis_n as u8) > self.dock_init_vis_count) && vis_n > 0 {
+                    let mut cost_order = active_slots;
+                    cost_order[..active_n].sort_by(|&a, &b| {
+                        let ca = self.squad_presets.get(a).map_or(0.0, |op| op.cost);
+                        let cb = self.squad_presets.get(b).map_or(0.0, |op| op.cost);
+                        cb.total_cmp(&ca).then_with(|| a.cmp(&b))
+                    });
+                    let mut expected_rank_p = [0.0f32; V7_SQUAD_SLOTS];
+                    for (rank, &logical_k) in cost_order[..active_n].iter().enumerate() {
+                        expected_rank_p[logical_k] = if active_n <= 1 || vis_n <= 1 {
+                            0.0
+                        } else {
+                            (rank as f32) * ((vis_n - 1) as f32) / ((active_n - 1) as f32)
+                        };
+                    }
+
+                    let dim = active_n.max(vis_n).min(MAX_PHYS_DOCK_SLOTS);
+                    let mut cost_mat = [[0.0f32; MAX_PHYS_DOCK_SLOTS]; MAX_PHYS_DOCK_SLOTS];
+                    for i in 0..active_n {
+                        let k = active_slots[i];
+                        let preset_h = self.squad_presets.get(k).and_then(|op| op.portrait_dhash);
+                        for j in 0..vis_n {
+                            let p = vis_phys[j];
+                            let hamming = match preset_h {
+                                Some(ref_h) => (ref_h ^ phys_hashes[p]).count_ones() as f32,
+                                None => 32.0,
+                            };
+                            cost_mat[i][j] =
+                                hamming + 2.0 * (expected_rank_p[k] - p as f32).abs();
+                        }
+                    }
+
+                    let assign = solve_min_cost_assignment(&cost_mat, dim);
+                    self.dock_initial_phys.fill(None);
+                    self.dock_ref_hashes.fill(None);
+                    for i in 0..active_n {
+                        let j = assign[i];
+                        if j < vis_n {
+                            let k = active_slots[i];
+                            let p = vis_phys[j];
+                            self.dock_initial_phys[k] = Some(p as u8);
+                            if phys_hashes[p] != 0 {
+                                self.dock_ref_hashes[k] = Some(phys_hashes[p]);
+                            }
+                        }
+                    }
+                    self.dock_initialized = true;
+                    self.dock_init_vis_count = vis_n as u8;
+                } else {
+                    // 已锚定初始物理槽位：仅在卡面亮化时刷新 live dHash，绝不覆盖二分图匹配结果
+                    for &k in &active_slots[..active_n] {
+                        if let Some(p_u8) = self.dock_initial_phys[k] {
+                            let p = p_u8 as usize;
+                            if p < max_phys && phys_visible[p] && phys_hashes[p] != 0 {
+                                self.dock_ref_hashes[k] = Some(phys_hashes[p]);
+                            }
+                        }
+                    }
+                }
+            } else if n_vis <= V7_SQUAD_SLOTS {
+                // <= 8 张手牌且未提供预采集立绘哈希：维持 1:1 恒等映射（空槽保持 None）
                 for k in 0..V7_SQUAD_SLOTS {
-                    if k < dock_slots {
+                    if self.slot_active[k] && k < dock_slots {
                         let target = Some(k as u8);
                         if self.dock_initial_phys[k] != target {
                             self.dock_initial_phys[k] = target;
@@ -1104,19 +1443,27 @@ impl BattleStateEstimator {
                 }
             } else {
                 // 9..=12 张手牌：明日方舟底栏严格按费用降序右对齐（p=0 最高费，p=n_vis-1 最低费）；
-                // 将 8 个预设逻辑槽位按 cost 降序均匀映射到 [0..=n_vis-1]，确保最左端低费开局干员始终可见。
-                let mut cost_order = [0usize; V7_SQUAD_SLOTS];
-                for (i, slot) in cost_order.iter_mut().enumerate() {
-                    *slot = i;
-                }
-                cost_order.sort_by(|&a, &b| {
+                // 将激活的逻辑槽位按 cost 降序均匀映射到 [0..=n_vis-1]，确保最左端低费开局干员始终可见。
+                let mut cost_order = active_slots;
+                cost_order[..active_n].sort_by(|&a, &b| {
                     let ca = self.squad_presets.get(a).map_or(0.0, |op| op.cost);
                     let cb = self.squad_presets.get(b).map_or(0.0, |op| op.cost);
                     cb.total_cmp(&ca).then_with(|| a.cmp(&b))
                 });
                 let span = n_vis - 1;
-                for (rank, &logical_k) in cost_order.iter().enumerate() {
-                    let phys_p = ((rank * span + 3) / 7).min(span);
+                let denom = active_n.saturating_sub(1).max(1);
+                for k in 0..V7_SQUAD_SLOTS {
+                    if !self.slot_active[k] {
+                        self.dock_initial_phys[k] = None;
+                        self.dock_ref_hashes[k] = None;
+                    }
+                }
+                for (rank, &logical_k) in cost_order[..active_n].iter().enumerate() {
+                    let phys_p = if active_n <= 1 {
+                        0
+                    } else {
+                        ((rank * span + denom / 2) / denom).min(span)
+                    };
                     let target = Some(phys_p as u8);
                     if self.dock_initial_phys[logical_k] != target {
                         self.dock_initial_phys[logical_k] = target;
@@ -1129,7 +1476,7 @@ impl BattleStateEstimator {
             }
         }
 
-        // 1-to-1 最小汉明距离匹配：将未部署（含在途待确认）的逻辑槽位映射至当前物理卡槽位置（覆盖全 12 卡槽）
+        // 1-to-1 最小汉明距离匹配：将未部署（含在途待确认）的激活逻辑槽位映射至当前物理卡槽位置（覆盖全 12 卡槽）
         self.logical_to_physical_dock.fill(None);
         let mut dock_deployable = [false; V7_SQUAD_SLOTS];
         let mut phys_taken = [false; MAX_PHYS_DOCK_SLOTS];
@@ -1140,7 +1487,8 @@ impl BattleStateEstimator {
             for _ in 0..V7_SQUAD_SLOTS {
                 let mut best: Option<(u32, usize, usize)> = None;
                 for k in 0..V7_SQUAD_SLOTS {
-                    if self.logical_to_physical_dock[k].is_some()
+                    if !self.slot_active[k]
+                        || self.logical_to_physical_dock[k].is_some()
                         || self.deployed_slots_obs[k].is_some()
                     {
                         continue;
@@ -1185,6 +1533,9 @@ impl BattleStateEstimator {
         } else {
             // 开局尚未部署或无参考哈希（如合成单色帧）时使用初始物理锚点映射
             for k in 0..V7_SQUAD_SLOTS {
+                if !self.slot_active[k] {
+                    continue;
+                }
                 let Some(init_p) = self.dock_initial_phys[k]
                     .map(|p| p as usize)
                     .or_else(|| (k < dock_slots).then_some(k))
@@ -1234,188 +1585,240 @@ impl BattleStateEstimator {
         let mut skill_ready_tiles = 0u32;
         let is_warmup = self.baseline_frames < 2;
 
-        for r in 0..h {
-            for c in 0..w {
-                let p_idx = r * V7_GRID_W_PAD + c;
-                let Some(rect) = proj.tile_box(r as u8, c as u8) else {
+        if self.gesture_busy {
+            // B2 子弹时间保护：拖拽/选人时棋盘整体压暗并叠加绿色可部署高光，
+            // 严禁更新空地基线或通过 bg_diff 产生虚假敌军热力图；仅刷新友方青蓝血条供部署确认探针使用。
+            for r in 0..h {
+                for c in 0..w {
+                    let p_idx = r * V7_GRID_W_PAD + c;
+                    let Some(rect) = proj.tile_box(r as u8, c as u8) else {
+                        continue;
+                    };
+                    let sample = sample_tile_dense(rgba, width, height, stride_bytes, rect);
+                    self.last_tile_bg_diff[p_idx] = 0.0;
+                    self.last_tile_cyan_hits[p_idx] = sample.cyan_hits;
+                    if sample.cyan_hits >= 1 {
+                        self.ally_present[p_idx] = 1.0;
+                        let hp_est = (0.30 + 0.09 * sample.cyan_hits as f32).clamp(0.20, 1.0);
+                        self.ally_hp[p_idx] = hp_est;
+                        self.ally_injured[p_idx] = if tile_unhealable[p_idx] {
+                            0.0
+                        } else {
+                            0.35 + (1.0 - hp_est)
+                        };
+                    }
+                }
+            }
+            self.last_active_enemies = 0;
+            self.last_skill_ready_tiles = 0;
+        } else {
+            for r in 0..h {
+                for c in 0..w {
+                    let p_idx = r * V7_GRID_W_PAD + c;
+                    let Some(rect) = proj.tile_box(r as u8, c as u8) else {
+                        continue;
+                    };
+                    let sample = sample_tile_dense(rgba, width, height, stride_bytes, rect);
+
+                    let bg_diff = if self.baseline_valid[p_idx] {
+                        (sample.mean_rgb[0] - self.empty_tile_baseline[p_idx][0]).abs()
+                            + (sample.mean_rgb[1] - self.empty_tile_baseline[p_idx][1]).abs()
+                            + (sample.mean_rgb[2] - self.empty_tile_baseline[p_idx][2]).abs()
+                    } else {
+                        0.0
+                    };
+                    self.last_tile_bg_diff[p_idx] = bg_diff;
+                    self.last_tile_cyan_hits[p_idx] = sample.cyan_hits;
+
+                    let motion_diff = if self.has_prev_frame {
+                        (sample.mean_rgb[0] - self.prev_tile_rgb[p_idx][0]).abs()
+                            + (sample.mean_rgb[1] - self.prev_tile_rgb[p_idx][1]).abs()
+                            + (sample.mean_rgb[2] - self.prev_tile_rgb[p_idx][2]).abs()
+                    } else {
+                        0.0
+                    };
+
+                    // 空地背景基线初始化与慢速 EMA 适应（有血条或已追踪干员的格绝不污染空地基线）
+                    if sample.cyan_hits == 0 && sample.red_hits == 0 && self.ally_present[p_idx] < 0.5
+                    {
+                        if !self.baseline_valid[p_idx] || is_warmup {
+                            self.empty_tile_baseline[p_idx] = sample.mean_rgb;
+                            self.baseline_valid[p_idx] = true;
+                        } else if bg_diff < 0.08 && motion_diff < 0.05 {
+                            for ch in 0..3 {
+                                self.empty_tile_baseline[p_idx][ch] =
+                                    0.96 * self.empty_tile_baseline[p_idx][ch]
+                                        + 0.04 * sample.mean_rgb[ch];
+                            }
+                        }
+                    }
+                    self.prev_tile_rgb[p_idx] = sample.mean_rgb;
+
+                    // 友方青蓝血条 / 技力条 / 头顶金色技能就绪菱形识别（微步长扫描防漏 3px 细条）
+                    if sample.cyan_hits >= 1 {
+                        self.ally_present[p_idx] = 1.0;
+                        let hp_est = (0.30 + 0.09 * sample.cyan_hits as f32).clamp(0.20, 1.0);
+                        self.ally_hp[p_idx] = hp_est;
+                        self.ally_injured[p_idx] = if tile_unhealable[p_idx] {
+                            0.0
+                        } else {
+                            0.35 + (1.0 - hp_est)
+                        };
+                    }
+                    if self.ally_present[p_idx] > 0.5
+                        && (sample.yellow_hits >= 1 || sample.crown_gold_hits >= 2)
+                    {
+                        self.ally_sp[p_idx] = (0.18 * sample.yellow_hits as f32).clamp(0.0, 1.0);
+                        // 仅当头顶出现高饱和亮金色技能就绪菱形皇冠（crown_gold_hits >= 2）时才置 skill_ready=true：
+                        // 实机半满橙黄技力条也会命中 yellow_hits，若据此误点会反复打开侧视角干员面板导致棋盘透视偏移。
+                        if sample.crown_gold_hits >= 2 {
+                            self.ally_skill_ready[p_idx] = true;
+                            self.ally_sp[p_idx] = 1.0;
+                            skill_ready_tiles = skill_ready_tiles.saturating_add(1);
+                        }
+                    }
+
+                    // 敌方红血条或道路前景/运动差分检测
+                    let is_corridor =
+                        self.static_ground_path[p_idx] > 0.0 || self.static_air_path[p_idx] > 0.0;
+                    let visual_enemy = sample.red_hits >= 2
+                        || (self.ally_present[p_idx] < 0.5
+                            && is_corridor
+                            && self.baseline_valid[p_idx]
+                            && !is_warmup
+                            && ((bg_diff >= 0.30 && motion_diff >= 0.08) || bg_diff >= 0.45));
+
+                    if visual_enemy {
+                        let air_wave_recent = self
+                            .recent_air_wave_sec
+                            .map_or(false, |t| self.elapsed_s - t <= 25.0);
+                        let is_fly = self.static_air_path[p_idx] > 0.0
+                            && (self.static_ground_path[p_idx] <= 0.0
+                                || (air_wave_recent
+                                    && sample.upper_red_hits > sample.lower_red_hits));
+                        if is_fly {
+                            self.air_enemy[p_idx] = 1.0;
+                        } else {
+                            self.ground_enemy[p_idx] = 1.0;
+                        }
+                        self.enemy_hp[p_idx] = if sample.red_hits >= 2 {
+                            (0.20 + 0.10 * sample.red_hits as f32).clamp(0.15, 1.0)
+                        } else {
+                            0.85
+                        };
+                        if sample.red_hits >= 10 {
+                            self.enemy_elite[p_idx] = 1.0;
+                        }
+                        active_enemies += 1;
+
+                        // 红门/空降口附近首次检测到敌人时记入时间对齐事件银行
+                        let near_spawn = self.static_ch0_6[3 * V7_TILES_PAD + p_idx] > 0.5
+                            || self.static_is_start_fly[p_idx] > 0.5;
+                        if near_spawn && !self.prev_spawn_enemy_active[p_idx] {
+                            if is_fly || self.static_is_start_fly[p_idx] > 0.5 {
+                                self.recent_air_wave_sec = Some(self.elapsed_s);
+                            }
+                            if self.visual_events.len() < V7_EVENTS_MAX {
+                                self.visual_events.push(VisualEvent {
+                                    ev_type: if is_fly || self.static_is_start_fly[p_idx] > 0.5 {
+                                        EV_AIR_WAVE
+                                    } else {
+                                        EV_WAVE_SPAWN
+                                    },
+                                    t_sec: self.elapsed_s,
+                                    r: r as u8,
+                                    c: c as u8,
+                                    is_fly: if is_fly || self.static_is_start_fly[p_idx] > 0.5 {
+                                        1.0
+                                    } else {
+                                        0.0
+                                    },
+                                    weight: if self.enemy_elite[p_idx] > 0.5 {
+                                        2.5
+                                    } else {
+                                        1.0
+                                    },
+                                    from_prev_trial: false,
+                                });
+                            }
+                        }
+                        self.prev_spawn_enemy_active[p_idx] = true;
+                    } else {
+                        self.prev_spawn_enemy_active[p_idx] = false;
+                    }
+                }
+            }
+            self.baseline_frames = self.baseline_frames.saturating_add(1);
+            self.has_prev_frame = true;
+            self.last_active_enemies = active_enemies as u32;
+            self.last_skill_ready_tiles = skill_ready_tiles;
+
+            // 4.4) 追踪已部署槽位的金色技能就绪皇冠连续命中帧数（供 B6.5 未校验技能安全兜底）
+            for k in 0..V7_SQUAD_SLOTS {
+                if let Some(unit) = self.deployed_slots_obs[k] {
+                    let p_idx = (unit.row as usize) * V7_GRID_W_PAD + (unit.col as usize);
+                    if self.ally_skill_ready[p_idx] {
+                        self.slot_crown_streak[k] = self.slot_crown_streak[k].saturating_add(1);
+                    } else {
+                        self.slot_crown_streak[k] = 0;
+                    }
+                } else {
+                    self.slot_crown_streak[k] = 0;
+                }
+            }
+
+            // 4.5) 4 FPS 视觉远程受击启发式追踪（每帧执行，确保 1 Hz 策略步之间不遗漏远程掉血事件）
+            for k in 0..V7_SQUAD_SLOTS {
+                let Some(unit) = self.deployed_slots_obs[k] else {
+                    self.prev_slot_hp[k] = None;
                     continue;
                 };
-                let sample = sample_tile_dense(rgba, width, height, stride_bytes, rect);
+                let ur = unit.row as usize;
+                let uc = unit.col as usize;
+                let p_idx = ur * V7_GRID_W_PAD + uc;
+                let cur_hp = self.ally_hp[p_idx];
 
-                let bg_diff = if self.baseline_valid[p_idx] {
-                    (sample.mean_rgb[0] - self.empty_tile_baseline[p_idx][0]).abs()
-                        + (sample.mean_rgb[1] - self.empty_tile_baseline[p_idx][1]).abs()
-                        + (sample.mean_rgb[2] - self.empty_tile_baseline[p_idx][2]).abs()
-                } else {
-                    0.0
-                };
-                self.last_tile_bg_diff[p_idx] = bg_diff;
-                self.last_tile_cyan_hits[p_idx] = sample.cyan_hits;
-
-                let motion_diff = if self.has_prev_frame {
-                    (sample.mean_rgb[0] - self.prev_tile_rgb[p_idx][0]).abs()
-                        + (sample.mean_rgb[1] - self.prev_tile_rgb[p_idx][1]).abs()
-                        + (sample.mean_rgb[2] - self.prev_tile_rgb[p_idx][2]).abs()
-                } else {
-                    0.0
-                };
-
-                // 空地背景基线初始化与慢速 EMA 适应（有血条或已追踪干员的格绝不污染空地基线）
-                if sample.cyan_hits == 0 && sample.red_hits == 0 && self.ally_present[p_idx] < 0.5 {
-                    if !self.baseline_valid[p_idx] || is_warmup {
-                        self.empty_tile_baseline[p_idx] = sample.mean_rgb;
-                        self.baseline_valid[p_idx] = true;
-                    } else if bg_diff < 0.08 && motion_diff < 0.05 {
-                        for ch in 0..3 {
-                            self.empty_tile_baseline[p_idx][ch] =
-                                0.96 * self.empty_tile_baseline[p_idx][ch]
-                                    + 0.04 * sample.mean_rgb[ch];
-                        }
-                    }
+                let mut local_foes = self.ground_enemy[p_idx];
+                if uc > 0 {
+                    local_foes += self.ground_enemy[p_idx - 1];
                 }
-                self.prev_tile_rgb[p_idx] = sample.mean_rgb;
-
-                // 友方青蓝血条 / 技力条 / 头顶金色技能就绪菱形识别（微步长扫描防漏 3px 细条）
-                if sample.cyan_hits >= 1 {
-                    self.ally_present[p_idx] = 1.0;
-                    let hp_est = (0.30 + 0.09 * sample.cyan_hits as f32).clamp(0.20, 1.0);
-                    self.ally_hp[p_idx] = hp_est;
-                    self.ally_injured[p_idx] = if tile_unhealable[p_idx] {
-                        0.0
-                    } else {
-                        0.35 + (1.0 - hp_est)
-                    };
+                if uc + 1 < w {
+                    local_foes += self.ground_enemy[p_idx + 1];
                 }
-                if self.ally_present[p_idx] > 0.5 && (sample.yellow_hits >= 1 || sample.crown_gold_hits >= 2) {
-                    self.ally_sp[p_idx] = (0.18 * sample.yellow_hits as f32).clamp(0.0, 1.0);
-                    // 仅当头顶出现高饱和亮金色技能就绪菱形皇冠（crown_gold_hits >= 2）时才置 skill_ready=true：
-                    // 实机半满橙黄技力条也会命中 yellow_hits，若据此误点会反复打开侧视角干员面板导致棋盘透视偏移。
-                    if sample.crown_gold_hits >= 2 {
-                        self.ally_skill_ready[p_idx] = true;
-                        self.ally_sp[p_idx] = 1.0;
-                        skill_ready_tiles = skill_ready_tiles.saturating_add(1);
-                    }
+                if ur > 0 {
+                    local_foes += self.ground_enemy[(ur - 1) * V7_GRID_W_PAD + uc];
+                }
+                if ur + 1 < h {
+                    local_foes += self.ground_enemy[(ur + 1) * V7_GRID_W_PAD + uc];
                 }
 
-                // 敌方红血条或道路前景/运动差分检测
-                let is_corridor =
-                    self.static_ground_path[p_idx] > 0.0 || self.static_air_path[p_idx] > 0.0;
-                let visual_enemy = sample.red_hits >= 2
-                    || (self.ally_present[p_idx] < 0.5
-                        && is_corridor
-                        && self.baseline_valid[p_idx]
-                        && !is_warmup
-                        && ((bg_diff >= 0.30 && motion_diff >= 0.08) || bg_diff >= 0.45));
-
-                if visual_enemy {
-                    let air_wave_recent = self
-                        .recent_air_wave_sec
-                        .map_or(false, |t| self.elapsed_s - t <= 25.0);
-                    let is_fly = self.static_air_path[p_idx] > 0.0
-                        && (self.static_ground_path[p_idx] <= 0.0
-                            || (air_wave_recent && sample.upper_red_hits > sample.lower_red_hits));
-                    if is_fly {
-                        self.air_enemy[p_idx] = 1.0;
-                    } else {
-                        self.ground_enemy[p_idx] = 1.0;
-                    }
-                    self.enemy_hp[p_idx] = if sample.red_hits >= 2 {
-                        (0.20 + 0.10 * sample.red_hits as f32).clamp(0.15, 1.0)
-                    } else {
-                        0.85
-                    };
-                    if sample.red_hits >= 10 {
-                        self.enemy_elite[p_idx] = 1.0;
-                    }
-                    active_enemies += 1;
-
-                    // 红门/空降口附近首次检测到敌人时记入时间对齐事件银行
-                    let near_spawn = self.static_ch0_6[3 * V7_TILES_PAD + p_idx] > 0.5
-                        || self.static_is_start_fly[p_idx] > 0.5;
-                    if near_spawn && !self.prev_spawn_enemy_active[p_idx] {
-                        if is_fly || self.static_is_start_fly[p_idx] > 0.5 {
-                            self.recent_air_wave_sec = Some(self.elapsed_s);
-                        }
-                        if self.visual_events.len() < V7_EVENTS_MAX {
-                            self.visual_events.push(VisualEvent {
-                                ev_type: if is_fly || self.static_is_start_fly[p_idx] > 0.5 {
-                                    EV_AIR_WAVE
-                                } else {
-                                    EV_WAVE_SPAWN
-                                },
-                                t_sec: self.elapsed_s,
-                                r: r as u8,
-                                c: c as u8,
-                                is_fly: if is_fly || self.static_is_start_fly[p_idx] > 0.5 {
-                                    1.0
-                                } else {
-                                    0.0
-                                },
-                                weight: if self.enemy_elite[p_idx] > 0.5 { 2.5 } else { 1.0 },
-                                from_prev_trial: false,
-                            });
-                        }
-                    }
-                    self.prev_spawn_enemy_active[p_idx] = true;
-                } else {
-                    self.prev_spawn_enemy_active[p_idx] = false;
-                }
-            }
-        }
-        self.baseline_frames = self.baseline_frames.saturating_add(1);
-        self.has_prev_frame = true;
-        self.last_active_enemies = active_enemies as u32;
-        self.last_skill_ready_tiles = skill_ready_tiles;
-
-        // 4.5) 4 FPS 视觉远程受击启发式追踪（每帧执行，确保 1 Hz 策略步之间不遗漏远程掉血事件）
-        for k in 0..V7_SQUAD_SLOTS {
-            let Some(unit) = self.deployed_slots_obs[k] else {
-                self.prev_slot_hp[k] = None;
-                continue;
-            };
-            let ur = unit.row as usize;
-            let uc = unit.col as usize;
-            let p_idx = ur * V7_GRID_W_PAD + uc;
-            let cur_hp = self.ally_hp[p_idx];
-
-            let mut local_foes = self.ground_enemy[p_idx];
-            if uc > 0 {
-                local_foes += self.ground_enemy[p_idx - 1];
-            }
-            if uc + 1 < w {
-                local_foes += self.ground_enemy[p_idx + 1];
-            }
-            if ur > 0 {
-                local_foes += self.ground_enemy[(ur - 1) * V7_GRID_W_PAD + uc];
-            }
-            if ur + 1 < h {
-                local_foes += self.ground_enemy[(ur + 1) * V7_GRID_W_PAD + uc];
-            }
-
-            if let Some(prev_hp) = self.prev_slot_hp[k] {
-                if (prev_hp - cur_hp) >= RANGED_HIT_HP_DROP_MIN && local_foes == 0.0 {
-                    self.slot_last_ranged_hit_s[k] = Some(self.elapsed_s);
-                    // 在受击友方周围 3×3 合法格累计远程火力威胁（维持 3.0s，写入 grid[36] 时再除以 3.0）
-                    for dr in -1..=1isize {
-                        for dc in -1..=1isize {
-                            let nr = ur as isize + dr;
-                            let nc = uc as isize + dc;
-                            if nr >= 0 && nr < h as isize && nc >= 0 && nc < w as isize {
-                                let npk = (nr as usize) * V7_GRID_W_PAD + (nc as usize);
-                                let prev_w = match self.recent_ranged_hit_tiles[npk] {
-                                    Some((t0, w0)) if self.elapsed_s - t0 <= RANGED_HIT_WINDOW_S => {
-                                        w0
-                                    }
-                                    _ => 0.0,
-                                };
-                                self.recent_ranged_hit_tiles[npk] =
-                                    Some((self.elapsed_s, (prev_w + 1.0).min(3.0)));
+                if let Some(prev_hp) = self.prev_slot_hp[k] {
+                    if (prev_hp - cur_hp) >= RANGED_HIT_HP_DROP_MIN && local_foes == 0.0 {
+                        self.slot_last_ranged_hit_s[k] = Some(self.elapsed_s);
+                        // 在受击友方周围 3×3 合法格累计远程火力威胁（维持 3.0s，写入 grid[36] 时再除以 3.0）
+                        for dr in -1..=1isize {
+                            for dc in -1..=1isize {
+                                let nr = ur as isize + dr;
+                                let nc = uc as isize + dc;
+                                if nr >= 0 && nr < h as isize && nc >= 0 && nc < w as isize {
+                                    let npk = (nr as usize) * V7_GRID_W_PAD + (nc as usize);
+                                    let prev_w = match self.recent_ranged_hit_tiles[npk] {
+                                        Some((t0, w0))
+                                            if self.elapsed_s - t0 <= RANGED_HIT_WINDOW_S =>
+                                        {
+                                            w0
+                                        }
+                                        _ => 0.0,
+                                    };
+                                    self.recent_ranged_hit_tiles[npk] =
+                                        Some((self.elapsed_s, (prev_w + 1.0).min(3.0)));
+                                }
                             }
                         }
                     }
                 }
+                self.prev_slot_hp[k] = Some(cur_hp);
             }
-            self.prev_slot_hp[k] = Some(cur_hp);
         }
 
         // V11 1 Hz 门控的中间帧：已完成全部 4 FPS 视觉采样与探针更新，直接跳过张量构建
@@ -1574,6 +1977,12 @@ impl BattleStateEstimator {
         let mut ready_manual_count = 0usize;
 
         for k in 0..V7_SQUAD_SLOTS {
+            let s_base = k * V7_SQUAD_FEAT;
+            if !self.slot_active[k] {
+                // `<8` 人编队的空槽位必须全零特征且禁止任何 Deploy/Skill/Retreat 动作掩码
+                self.batch.squad[s_base..s_base + V7_SQUAD_FEAT].fill(0.0);
+                continue;
+            }
             let op = &self.squad_presets[k];
             let tracked_tile = self.deployed_slots_obs[k];
             let deployed = tracked_tile.is_some();
@@ -1581,8 +1990,9 @@ impl BattleStateEstimator {
             // 部署失误退避冷却期直接清零 ready/mask_slot[0,k]，促使策略在下一决策步立即换选其他有效干员
             let ready = !deployed && !in_flight && !deploy_cooldown_mask[k] && dock_deployable[k];
 
-            // 部署掩码：仅当卡槽亮起、费用足够且未达部署上限时放行合法空地格
-            if ready && self.dp_est >= op.cost && deployed_count < deploy_limit {
+            // 部署掩码：当白字费用徽章视觉判定可部署时允许 ±2.0 费用容差（兼容潜能减费 Pot -1/-2）
+            let dp_ok = self.dp_est >= (op.cost - 2.0).max(0.0);
+            if ready && dp_ok && deployed_count < deploy_limit {
                 let mut any_tile = false;
                 let tile_base = k * V7_TILES_PAD;
                 for r in 0..h {
@@ -1612,7 +2022,10 @@ impl BattleStateEstimator {
                 hp_r = self.ally_hp[p_idx].clamp(0.0, 1.0);
                 sp_r = self.ally_sp[p_idx].clamp(0.0, 1.0);
                 self.batch.mask_slot[3 * V7_SQUAD_SLOTS + k] = 1.0; // Retreat
-                if op.is_manual && self.ally_skill_ready[p_idx] {
+                // B6.5 安全兜底：未校验技能若连续 >=3 帧命中头顶金色就绪皇冠，放行手动开技能
+                let manual_ok =
+                    op.is_manual || (!op.skill_verified && self.slot_crown_streak[k] >= 3);
+                if manual_ok && self.ally_skill_ready[p_idx] {
                     self.batch.mask_slot[1 * V7_SQUAD_SLOTS + k] = 1.0; // SkillOn
                     sp_r = 1.0;
                     ready_manual_count += 1;
@@ -1620,7 +2033,6 @@ impl BattleStateEstimator {
                 // SkillOff 保守关闭（视觉难以单帧区分可关闭持续技，宁停不误关）
             }
 
-            let s_base = k * V7_SQUAD_FEAT;
             self.batch.squad[s_base..s_base + OP_STATIC_DIM]
                 .copy_from_slice(&self.static_squad_feats[k]);
             let d_off = s_base + OP_STATIC_DIM;
@@ -2025,6 +2437,12 @@ impl BattleStateEstimator {
 
         let mut ready_manual_count = 0usize;
         for k in 0..V7_SQUAD_SLOTS {
+            let s_base = k * V11_SQUAD_FEAT;
+            if !self.slot_active[k] {
+                // `<8` 人编队的空槽位全零特征与全零掩码，避免模型误触空槽
+                self.v11_batch.squad[s_base..s_base + V11_SQUAD_FEAT].fill(0.0);
+                continue;
+            }
             let op = &self.squad_presets[k];
             let tracked_tile = self.deployed_slots_obs[k];
             let deployed = tracked_tile.is_some();
@@ -2032,7 +2450,9 @@ impl BattleStateEstimator {
             // 部署失误退避冷却期直接清零 ready/mask_slot[0,k]，促使策略在下一决策步立即换选其他有效干员
             let ready = !deployed && !in_flight && !deploy_cooldown_mask[k] && dock_deployable[k];
 
-            if ready && self.dp_est >= op.cost && deployed_count < deploy_limit {
+            // 白字费用徽章视觉判定就绪时允许 ±2.0 费用容差（兼容潜能减费 Pot -1/-2）
+            let dp_ok = self.dp_est >= (op.cost - 2.0).max(0.0);
+            if ready && dp_ok && deployed_count < deploy_limit {
                 let mut any_tile = false;
                 let tile_base = k * V7_TILES_PAD;
                 for r in 0..h {
@@ -2064,7 +2484,10 @@ impl BattleStateEstimator {
                 hp_r = self.ally_hp[p_idx].clamp(0.0, 1.0);
                 sp_r = self.ally_sp[p_idx].clamp(0.0, 1.0);
                 self.v11_batch.mask_slot[3 * V7_SQUAD_SLOTS + k] = 1.0;
-                if op.is_manual && self.ally_skill_ready[p_idx] {
+                // B6.5 安全兜底：未校验技能若连续 >=3 帧命中头顶金色就绪皇冠，放行手动开技能
+                let manual_ok =
+                    op.is_manual || (!op.skill_verified && self.slot_crown_streak[k] >= 3);
+                if manual_ok && self.ally_skill_ready[p_idx] {
                     self.v11_batch.mask_slot[1 * V7_SQUAD_SLOTS + k] = 1.0;
                     sp_r = 1.0;
                     ready_manual_count += 1;
@@ -2089,7 +2512,6 @@ impl BattleStateEstimator {
                 0.0
             };
 
-            let s_base = k * V11_SQUAD_FEAT;
             self.v11_batch.squad[s_base..s_base + V11_OP_STATIC_DIM]
                 .copy_from_slice(&self.static_v11_squad_feats[k]);
             let d_off = s_base + V11_OP_STATIC_DIM;
@@ -2541,12 +2963,273 @@ fn sample_tile_dense(
     }
 }
 
-/// 计算矩形区域二维梯度哈希（32-bit 水平差分 + 32-bit 垂直差分 = 64-bit dHash，零分配，<0.02ms）。
+/// 战斗底栏干员卡立绘裁剪区域（避开右上角费用白字徽章与顶栏职业图标，供 2D dHash 稳定提取）。
+#[inline]
+pub(crate) fn dock_portrait_rect(rect: NormRect) -> NormRect {
+    NormRect {
+        x0: rect.x0 + (rect.x1 - rect.x0) * 0.12,
+        y0: rect.y0 + (rect.y1 - rect.y0) * 0.34,
+        x1: rect.x0 + (rect.x1 - rect.x0) * 0.88,
+        y1: rect.y0 + (rect.y1 - rect.y0) * 0.90,
+    }
+}
+
+/// 零堆分配最小权二分图完美匹配（经典 1-indexed Kuhn-Munkres，维度 `n <= 12` 耗时 < 0.01ms）。
+///
+/// 为什么使用精确二分图而非贪心匹配：
+/// 开局 8~12 张手牌若存在潜能减费导致的费用乱序或双同费干员互换，贪心匹配容易被局部最优锁定错误槽位；
+/// 在 `N <= 12` 规模下栈上 Kuhn-Munkres 无堆分配且必得全局最小汉明+秩先验总代价。
+fn solve_min_cost_assignment(
+    cost: &[[f32; MAX_PHYS_DOCK_SLOTS]; MAX_PHYS_DOCK_SLOTS],
+    n: usize,
+) -> [usize; MAX_PHYS_DOCK_SLOTS] {
+    let mut row_to_col = [0usize; MAX_PHYS_DOCK_SLOTS];
+    if n == 0 || n > MAX_PHYS_DOCK_SLOTS {
+        return row_to_col;
+    }
+    let mut u = [0.0f32; MAX_PHYS_DOCK_SLOTS + 1];
+    let mut v = [0.0f32; MAX_PHYS_DOCK_SLOTS + 1];
+    let mut p = [0usize; MAX_PHYS_DOCK_SLOTS + 1];
+    let mut way = [0usize; MAX_PHYS_DOCK_SLOTS + 1];
+
+    for i in 1..=n {
+        p[0] = i;
+        let mut j0 = 0usize;
+        let mut minv = [f32::INFINITY; MAX_PHYS_DOCK_SLOTS + 1];
+        let mut used = [false; MAX_PHYS_DOCK_SLOTS + 1];
+        loop {
+            used[j0] = true;
+            let i0 = p[j0];
+            let mut delta = f32::INFINITY;
+            let mut j1 = 0usize;
+            for j in 1..=n {
+                if !used[j] {
+                    let cur = cost[i0 - 1][j - 1] - u[i0] - v[j];
+                    if cur < minv[j] {
+                        minv[j] = cur;
+                        way[j] = j0;
+                    }
+                    if minv[j] < delta || j1 == 0 {
+                        delta = minv[j];
+                        j1 = j;
+                    }
+                }
+            }
+            for j in 0..=n {
+                if used[j] {
+                    u[p[j]] += delta;
+                    v[j] -= delta;
+                } else {
+                    minv[j] -= delta;
+                }
+            }
+            j0 = j1;
+            if p[j0] == 0 {
+                break;
+            }
+        }
+        loop {
+            let j1 = way[j0];
+            p[j0] = p[j1];
+            j0 = j1;
+            if j0 == 0 {
+                break;
+            }
+        }
+    }
+
+    for j in 1..=n {
+        if p[j] >= 1 && p[j] <= n {
+            row_to_col[p[j] - 1] = j - 1;
+        }
+    }
+    row_to_col
+}
+
+/// 基于 `ScreenLayout`（`rt` 右上锚定）构建战斗顶栏 `[||]` 暂停按钮归一化框。
+pub(crate) fn battle_pause_button_rect(layout: &ScreenLayout) -> Option<NormRect> {
+    let s = layout.scale;
+    if !s.is_finite() || s <= 0.0 {
+        return None;
+    }
+    let act_right = (layout.act_x0 + layout.act_w) as f32;
+    let act_top = layout.act_y0 as f32;
+    let (x0, y0) = layout.px_to_norm(act_right - 0.100 * s, act_top + 0.018 * s);
+    let (x1, y1) = layout.px_to_norm(act_right - 0.015 * s, act_top + 0.098 * s);
+    let x0 = x0.clamp(0.0, 1.0);
+    let y0 = y0.clamp(0.0, 1.0);
+    let x1 = x1.clamp(0.0, 1.0);
+    let y1 = y1.clamp(0.0, 1.0);
+    (x0 < x1 && y0 < y1).then_some(NormRect { x0, y0, x1, y1 })
+}
+
+/// 基于 `ScreenLayout`（`rt` 右上锚定）构建战斗顶栏 `[1X/2X]` 倍速按钮归一化框。
+pub(crate) fn battle_speed_button_rect(layout: &ScreenLayout) -> Option<NormRect> {
+    let s = layout.scale;
+    if !s.is_finite() || s <= 0.0 {
+        return None;
+    }
+    let act_right = (layout.act_x0 + layout.act_w) as f32;
+    let act_top = layout.act_y0 as f32;
+    let (x0, y0) = layout.px_to_norm(act_right - 0.215 * s, act_top + 0.018 * s);
+    let (x1, y1) = layout.px_to_norm(act_right - 0.115 * s, act_top + 0.098 * s);
+    let x0 = x0.clamp(0.0, 1.0);
+    let y0 = y0.clamp(0.0, 1.0);
+    let x1 = x1.clamp(0.0, 1.0);
+    let y1 = y1.clamp(0.0, 1.0);
+    (x0 < x1 && y0 < y1).then_some(NormRect { x0, y0, x1, y1 })
+}
+
+/// 基于 `ScreenLayout`（`rb` 右下锚定）构建战斗右下角 DP 费用数字徽章归一化框。
+pub(crate) fn battle_dp_badge_rect(layout: &ScreenLayout) -> Option<NormRect> {
+    let s = layout.scale;
+    if !s.is_finite() || s <= 0.0 {
+        return None;
+    }
+    let act_right = (layout.act_x0 + layout.act_w) as f32;
+    let act_bottom = (layout.act_y0 + layout.act_h) as f32;
+    let (x0, y0) = layout.px_to_norm(act_right - 0.160 * s, act_bottom - 0.270 * s);
+    let (x1, y1) = layout.px_to_norm(act_right - 0.015 * s, act_bottom - 0.185 * s);
+    let x0 = x0.clamp(0.0, 1.0);
+    let y0 = y0.clamp(0.0, 1.0);
+    let x1 = x1.clamp(0.0, 1.0);
+    let y1 = y1.clamp(0.0, 1.0);
+    (x0 < x1 && y0 < y1).then_some(NormRect { x0, y0, x1, y1 })
+}
+
+/// 检查给定 HUD 区域内是否存在清晰的白色 UI 图标/数字笔画（同时排除全黑底与全白过场闪屏）。
+#[inline]
+fn has_white_hud_glyph(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    stride: usize,
+    rect: NormRect,
+) -> bool {
+    let sw = w as usize;
+    let sh = h as usize;
+    let x0 = ((rect.x0 * w as f32).floor() as usize).min(sw.saturating_sub(1));
+    let y0 = ((rect.y0 * h as f32).floor() as usize).min(sh.saturating_sub(1));
+    let x1 = ((rect.x1 * w as f32).ceil() as usize).clamp(x0 + 1, sw);
+    let y1 = ((rect.y1 * h as f32).ceil() as usize).clamp(y0 + 1, sh);
+    let span_x = x1 - x0;
+    let span_y = y1 - y0;
+    const N: usize = 8;
+    let mut white_hits = 0usize;
+    for iy in 0..N {
+        let py = (y0 + (iy * span_y + span_y / 2) / N).min(y1 - 1);
+        let row_off = py * stride;
+        for ix in 0..N {
+            let px = (x0 + (ix * span_x + span_x / 2) / N).min(x1 - 1);
+            let idx = row_off + px * 4;
+            let r = rgba[idx] as f32 * (1.0 / 255.0);
+            let g = rgba[idx + 1] as f32 * (1.0 / 255.0);
+            let b = rgba[idx + 2] as f32 * (1.0 / 255.0);
+            let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            let chroma = r.max(g).max(b) - r.min(g).min(b);
+            if luma >= 0.78 && chroma <= 0.22 {
+                white_hits += 1;
+            }
+        }
+    }
+    (2..=52).contains(&white_hits)
+}
+
+/// 纯像素战斗 HUD 探针（<0.05ms）：同时检验右上角 `[1X/2X]` + `[||]` 白字控件与右下角 DP 费用徽章。
+pub(crate) fn probe_battle_hud(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    stride: usize,
+    layout: &ScreenLayout,
+) -> bool {
+    let (Some(spd_r), Some(pause_r), Some(dp_r)) = (
+        battle_speed_button_rect(layout),
+        battle_pause_button_rect(layout),
+        battle_dp_badge_rect(layout),
+    ) else {
+        return false;
+    };
+    has_white_hud_glyph(rgba, w, h, stride, spd_r)
+        && has_white_hud_glyph(rgba, w, h, stride, pause_r)
+        && has_white_hud_glyph(rgba, w, h, stride, dp_r)
+}
+
+/// 纯像素 `1×/2×` 倍速按钮探针（<0.02ms）：依据右上角倍速框内高亮像素水平跨度与填充密度区分 `2X` 双箭头与 `1X` 单箭头。
+pub(crate) fn probe_battle_speed(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    stride: usize,
+    layout: &ScreenLayout,
+) -> Option<u8> {
+    let rect = battle_speed_button_rect(layout)?;
+    let sw = w as usize;
+    let sh = h as usize;
+    let x0 = ((rect.x0 * w as f32).floor() as usize).min(sw.saturating_sub(1));
+    let y0 = ((rect.y0 * h as f32).floor() as usize).min(sh.saturating_sub(1));
+    let x1 = ((rect.x1 * w as f32).ceil() as usize).clamp(x0 + 1, sw);
+    let y1 = ((rect.y1 * h as f32).ceil() as usize).clamp(y0 + 1, sh);
+    let span_x = x1 - x0;
+    let span_y = y1 - y0;
+
+    const NX: usize = 16;
+    const NY: usize = 10;
+    let mut bright_count = 0usize;
+    let mut col_has_bright = [false; NX];
+
+    for iy in 0..NY {
+        let py = (y0 + (iy * span_y + span_y / 2) / NY).min(y1 - 1);
+        let row_off = py * stride;
+        for ix in 0..NX {
+            let px = (x0 + (ix * span_x + span_x / 2) / NX).min(x1 - 1);
+            let idx = row_off + px * 4;
+            let r = rgba[idx] as f32 * (1.0 / 255.0);
+            let g = rgba[idx + 1] as f32 * (1.0 / 255.0);
+            let b = rgba[idx + 2] as f32 * (1.0 / 255.0);
+            let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            let chroma = r.max(g).max(b) - r.min(g).min(b);
+            if luma >= 0.78 && chroma <= 0.25 {
+                bright_count += 1;
+                col_has_bright[ix] = true;
+            }
+        }
+    }
+
+    let fill_ratio = bright_count as f32 / (NX * NY) as f32;
+    if bright_count < 4 || fill_ratio > 0.75 {
+        return None;
+    }
+    let mut min_col = NX;
+    let mut max_col = 0usize;
+    let mut active_cols = 0usize;
+    for (ix, &hit) in col_has_bright.iter().enumerate() {
+        if hit {
+            min_col = min_col.min(ix);
+            max_col = max_col.max(ix);
+            active_cols += 1;
+        }
+    }
+    let h_span = if max_col >= min_col {
+        (max_col - min_col + 1) as f32 / NX as f32
+    } else {
+        0.0
+    };
+
+    if h_span >= 0.50 && fill_ratio >= 0.16 && active_cols >= 8 {
+        Some(2)
+    } else {
+        Some(1)
+    }
+}
+
+/// 计算矩形区域二维梯度哈希（30-bit 水平差分 + 30-bit 垂直差分 + 4-bit 象限相对均值 = 64-bit dHash，零分配，<0.02ms）。
 ///
 /// 为什么采用水平+垂直双向梯度而非纯水平差分：
-/// 纯水平差分对横向条纹/上下色块立绘会产生全 0 哈希；叠加垂直梯度后对任意立绘方向均具强区分度。
+/// 纯水平差分对横向条纹/上下色块立绘会产生全 0 哈希；叠加垂直梯度后对任意立绘方向均具强区分度，
+/// 并由编队视觉探针 `probe_squad_cards` 与战斗底栏 Re-ID 共用确保 100% 算法一致。
 #[inline]
-fn compute_rect_dhash(
+pub(crate) fn compute_dhash_rgba(
     rgba: &[u8],
     w: u32,
     h: u32,
@@ -3540,5 +4223,345 @@ mod tests {
         assert!(b11.mask_tile[0..V7_TILES_PAD].iter().all(|&v| v == 0.0));
         assert_eq!(b11.mask_slot[1], 1.0);
         assert!(b11.mask_tile[V7_TILES_PAD..2 * V7_TILES_PAD].iter().any(|&v| v > 0.5));
+    }
+
+    fn paint_battle_hud(
+        buf: &mut [u8],
+        w: u32,
+        h: u32,
+        stride: usize,
+        layout: &ScreenLayout,
+        speed_x: u8,
+    ) {
+        let paint_sub = |buf: &mut [u8], r: NormRect, fx0: f32, fy0: f32, fx1: f32, fy1: f32| {
+            let bw = r.x1 - r.x0;
+            let bh = r.y1 - r.y0;
+            paint_rect(
+                buf,
+                w,
+                h,
+                stride,
+                NormRect {
+                    x0: r.x0 + bw * fx0,
+                    y0: r.y0 + bh * fy0,
+                    x1: r.x0 + bw * fx1,
+                    y1: r.y0 + bh * fy1,
+                },
+                [248, 248, 248, 255],
+            );
+        };
+        let pause_r = battle_pause_button_rect(layout).unwrap();
+        paint_sub(buf, pause_r, 0.28, 0.25, 0.42, 0.75);
+        paint_sub(buf, pause_r, 0.58, 0.25, 0.72, 0.75);
+
+        let dp_r = battle_dp_badge_rect(layout).unwrap();
+        paint_sub(buf, dp_r, 0.20, 0.25, 0.72, 0.70);
+
+        let spd_r = battle_speed_button_rect(layout).unwrap();
+        // 先清空倍速框背景再绘制 1X（窄单箭头）或 2X（宽双箭头）
+        paint_rect(buf, w, h, stride, spd_r, [24, 24, 28, 255]);
+        if speed_x >= 2 {
+            paint_sub(buf, spd_r, 0.12, 0.22, 0.42, 0.78);
+            paint_sub(buf, spd_r, 0.52, 0.22, 0.88, 0.78);
+        } else {
+            paint_sub(buf, spd_r, 0.36, 0.28, 0.56, 0.72);
+        }
+    }
+
+    #[test]
+    fn override_squad_presets_survives_load_stage_and_zeroes_inactive_slots() {
+        let mut est = BattleStateEstimator::new();
+        est.set_model_version(CombatModelVersion::V11);
+        let mut custom = SquadSlotPreset::standard_8op_defaults().into_iter().take(3).collect::<Vec<_>>();
+        custom[0].name_zh = "苇草".into();
+        custom[0].cost = 14.0;
+        custom[1].name_zh = "阿米娅".into();
+        custom[1].cost = 18.0;
+        custom[2].name_zh = "斑点".into();
+        custom[2].cost = 16.0;
+
+        // 先注入 3 人编队再加载关卡，验证覆盖持久保留且重算新图射程
+        est.set_squad_presets(custom);
+        est.load_stage_preset(&synthetic_1_7_json()).unwrap();
+        assert_eq!(est.active_slot_count(), 3);
+        assert_eq!(est.slot_display_name(0), "苇草");
+        assert_eq!(est.slot_display_name(1), "阿米娅");
+        assert_eq!(est.slot_display_name(2), "斑点");
+        assert_eq!(est.slot_display_name(3), "#3");
+
+        let w = 640u32;
+        let h = 360u32;
+        let stride = (w as usize) * 4;
+        let layout = ScreenLayout::new(w, h).unwrap();
+        let dock = DockSpec::default();
+        let mut frame = vec![36u8; stride * (h as usize)];
+        for p in 0..8u8 {
+            paint_rect(
+                &mut frame,
+                w,
+                h,
+                stride,
+                dock_slot_box(&layout, &dock, p).unwrap(),
+                [240, 225, 200, 255],
+            );
+        }
+
+        // 即使第 0 槽费用=14.0 而 dp_est=12.5（差 1.5 <= 2.0 潜能容差），高亮卡仍应放行部署！
+        let CombatObsView::V11(b) = est.update_from_frame_versioned(
+            &frame,
+            w,
+            h,
+            stride,
+            &layout,
+            &dock,
+            0.25,
+            Some(12.5),
+            &[],
+            None,
+            &[false; V7_SQUAD_SLOTS],
+            true,
+        ) else {
+            panic!("expected V11");
+        };
+        assert_eq!(b.mask_slot[0], 1.0, "Pot -1/-2 tolerance must allow dp=12.5 for cost=14.0 lit card");
+        for inactive in 3..V7_SQUAD_SLOTS {
+            let base = inactive * V11_SQUAD_FEAT;
+            assert!(
+                b.squad[base..base + V11_SQUAD_FEAT].iter().all(|&v| v == 0.0),
+                "inactive slot {inactive} must have all-zero V11 squad features"
+            );
+            for t in 0..V7_MASK_TYPES {
+                assert_eq!(
+                    b.mask_slot[t * V7_SQUAD_SLOTS + inactive],
+                    0.0,
+                    "inactive slot {inactive} must be masked out for type {t}"
+                );
+            }
+            let t_base = inactive * V7_TILES_PAD;
+            assert!(b.mask_tile[t_base..t_base + V7_TILES_PAD].iter().all(|&v| v == 0.0));
+        }
+    }
+
+    #[test]
+    fn t0_bipartite_dock_matching_resolves_pot6_cost_inversion_and_equal_cost_ties() {
+        let mut est = BattleStateEstimator::new();
+        est.load_stage_preset(&synthetic_1_7_json()).unwrap();
+        let w = 1200u32;
+        let h = 540u32;
+        let stride = (w as usize) * 4;
+        let layout = ScreenLayout::new(w, h).unwrap();
+        let dock = DockSpec::default();
+
+        // 在底栏物理位置 0..4 绘制 4 张高区分度立绘卡，顺序故意与理论费用降序颠倒/同费互换：
+        // - 物理槽 p=0: card_id=10（同费干员 B）
+        // - 物理槽 p=1: card_id=11（潜能 -2 实际降费的干员 A，理论费用 18 但排在右边/中间）
+        // - 物理槽 p=2: card_id=12（同费干员 C）
+        // - 物理槽 p=3: card_id=13（高费干员 D 被故意错放到最左）
+        let mut frame = vec![24u8; stride * (h as usize)];
+        for (p, cid) in [(0u8, 10u8), (1, 11), (2, 12), (3, 13)] {
+            paint_distinct_card(&mut frame, w, h, stride, &layout, &dock, p, cid);
+        }
+        let hash_at = |p: u8| -> u64 {
+            let rect = dock_slot_box_phys(&layout, &dock, p).unwrap();
+            compute_dhash_rgba(&frame, w, h, stride, dock_portrait_rect(rect))
+        };
+
+        let mut presets = SquadSlotPreset::standard_8op_defaults().into_iter().take(4).collect::<Vec<_>>();
+        // 理论费用：slot0=22(实际在p=3), slot1=18(实际在p=2), slot2=18(实际在p=0), slot3=15(实际在p=1)
+        presets[0].cost = 22.0;
+        presets[0].portrait_dhash = Some(hash_at(3));
+        presets[1].cost = 18.0;
+        presets[1].portrait_dhash = Some(hash_at(2));
+        presets[2].cost = 18.0;
+        presets[2].portrait_dhash = Some(hash_at(0));
+        presets[3].cost = 15.0;
+        presets[3].portrait_dhash = Some(hash_at(1));
+
+        est.set_squad_presets(presets);
+        let _ = est
+            .update_from_frame(&frame, w, h, stride, &layout, &dock, 0.25, Some(25.0), &[], None)
+            .unwrap();
+
+        let map = est.logical_to_physical_dock();
+        assert_eq!(map[0], Some(3), "bipartite match must locate inverted cost slot 0 at p=3");
+        assert_eq!(map[1], Some(2), "bipartite match must disambiguate equal-cost slot 1 -> p=2");
+        assert_eq!(map[2], Some(0), "bipartite match must disambiguate equal-cost slot 2 -> p=0");
+        assert_eq!(map[3], Some(1), "bipartite match must locate pot-6 slot 3 at p=1");
+        for inactive in 4..V7_SQUAD_SLOTS {
+            assert_eq!(map[inactive], None);
+        }
+    }
+
+    #[test]
+    fn speed_probe_hysteresis_game_clock_scaling_and_bullet_time_protection() {
+        let mut est = BattleStateEstimator::new();
+        est.load_stage_preset(&synthetic_1_7_json()).unwrap();
+        let w = 1280u32;
+        let h = 720u32;
+        let stride = (w as usize) * 4;
+        let layout = ScreenLayout::new(w, h).unwrap();
+        let dock = DockSpec::default();
+
+        // 1) 空白帧无 HUD，默认倍速 1×
+        let mut frame = vec![36u8; stride * (h as usize)];
+        let _ = est
+            .update_from_frame(&frame, w, h, stride, &layout, &dock, 0.25, None, &[], None)
+            .unwrap();
+        assert!(!est.battle_hud_present());
+        assert_eq!(est.detected_speed_x(), 1);
+        let dp_after_1x = est.stats().dp_est; // 10.0 + 0.25 * 1.0 = 10.25
+        assert!((dp_after_1x - 10.25).abs() < 1e-4);
+
+        // 2) 绘制 2× HUD：前 2 帧受 3 帧防抖保护仍为 1×，第 3 帧切至 2× 且 DP 按 2× 游戏时钟推进
+        paint_battle_hud(&mut frame, w, h, stride, &layout, 2);
+        let _ = est
+            .update_from_frame(&frame, w, h, stride, &layout, &dock, 0.25, None, &[], None)
+            .unwrap();
+        assert!(est.battle_hud_present());
+        assert_eq!(est.detected_speed_x(), 1);
+        let _ = est
+            .update_from_frame(&frame, w, h, stride, &layout, &dock, 0.25, None, &[], None)
+            .unwrap();
+        assert_eq!(est.detected_speed_x(), 1);
+        let dp_before_2x = est.stats().dp_est;
+        let _ = est
+            .update_from_frame(&frame, w, h, stride, &layout, &dock, 0.50, None, &[], None)
+            .unwrap();
+        assert_eq!(est.detected_speed_x(), 2, "3 consecutive 2X frames must switch detected_speed_x=2");
+        assert!(
+            ((est.stats().dp_est - dp_before_2x) - 1.0).abs() < 1e-4,
+            "0.5s wall time at 2x must add 1.0 game DP, got delta={}",
+            est.stats().dp_est - dp_before_2x
+        );
+
+        // 3) 子弹时间 gesture_busy=true：跳过倍速采样（即使切回 1X 图标连续 4 帧也不变），
+        //    DP 按 0.1× 缓行，且绿色可部署高亮涂满道路绝不通过 bg_diff 误检敌军！
+        let proj = est.tile_projection().unwrap();
+        let mut bullet_frame = frame.clone();
+        paint_battle_hud(&mut bullet_frame, w, h, stride, &layout, 1);
+        paint_rect(
+            &mut bullet_frame,
+            w,
+            h,
+            stride,
+            proj.tile_box(3, 5).unwrap(),
+            [40, 235, 90, 255], // 模拟高饱和绿色可部署地块高亮
+        );
+        est.set_gesture_busy(true);
+        let dp_before_bt = est.stats().dp_est;
+        for _ in 0..4 {
+            let _ = est
+                .update_from_frame(&bullet_frame, w, h, stride, &layout, &dock, 0.50, None, &[], None)
+                .unwrap();
+        }
+        assert_eq!(
+            est.detected_speed_x(),
+            2,
+            "gesture_busy must skip 1x/2x probing"
+        );
+        assert_eq!(
+            est.stats().active_enemies,
+            0,
+            "gesture_busy bullet-time green overlay must NEVER hallucinate enemies via bg_diff"
+        );
+        // 4 × 0.5s × 0.1 = 0.2 game seconds -> +0.2 DP
+        assert!(
+            ((est.stats().dp_est - dp_before_bt) - 0.2).abs() < 1e-3,
+            "bullet-time must advance game clock at 0.1x, got delta={}",
+            est.stats().dp_est - dp_before_bt
+        );
+    }
+
+    #[test]
+    fn set_ocr_dp_at_rejects_stale_timestamps_and_filters_single_frame_jumps() {
+        let mut est = BattleStateEstimator::new();
+        est.load_stage_preset(&synthetic_1_7_json()).unwrap();
+        est.set_wall_time_ms(5_000);
+        assert!(est.set_ocr_dp_at(20.0, 4_900));
+        assert!((est.stats().dp_est - 20.0).abs() < 1e-4);
+
+        // 部署扣费发生于 t=5000ms（vanguard cost=10 -> dp_est=10）
+        est.on_deploy_confirmed(0);
+        assert!((est.stats().dp_est - 10.0).abs() < 1e-4);
+
+        // 部署前采图的异步旧 OCR（captured_at_ms=4950 < 5000）必须被静默丢弃！
+        assert!(!est.set_ocr_dp_at(20.0, 4_950));
+        assert!((est.stats().dp_est - 10.0).abs() < 1e-4);
+
+        // 单帧 >15 跳变误读（例如 10 -> 45）：第 1 帧暂存拒绝，防污染 dp_est
+        assert!(!est.set_ocr_dp_at(45.0, 5_200));
+        assert!((est.stats().dp_est - 10.0).abs() < 1e-4);
+
+        // 连续第 2 帧一致读数（46.0 与 45.0 差 1.0 <= 3.0）：确认跳变并回填
+        assert!(est.set_ocr_dp_at(46.0, 5_450));
+        assert!((est.stats().dp_est - 46.0).abs() < 1e-4);
+
+        // 非法值直接拒绝
+        assert!(!est.set_ocr_dp_at(f32::NAN, 6_000));
+        assert!(!est.set_ocr_dp_at(120.0, 6_000));
+        assert!(!est.set_ocr_dp_at(-1.0, 6_000));
+    }
+
+    #[test]
+    fn unverified_skill_golden_crown_overrides_after_three_consecutive_frames() {
+        let mut est = BattleStateEstimator::new();
+        est.set_model_version(CombatModelVersion::V11);
+        let mut presets = SquadSlotPreset::standard_8op_defaults();
+        // slot 0: 未校验且误判为非手动（is_manual=false, skill_verified=false）
+        presets[0].is_manual = false;
+        presets[0].skill_verified = false;
+        // slot 1: 已校验非手动（is_manual=false, skill_verified=true）-> 即使出现金色像素也不应误开
+        presets[1].is_manual = false;
+        presets[1].skill_verified = true;
+        est.set_squad_presets(presets);
+        est.load_stage_preset(&synthetic_1_7_json()).unwrap();
+
+        let w = 640u32;
+        let h = 360u32;
+        let stride = (w as usize) * 4;
+        let layout = ScreenLayout::new(w, h).unwrap();
+        let dock = DockSpec::default();
+        let mut frame = vec![36u8; stride * (h as usize)];
+
+        let mut tracked = [None; V7_SQUAD_SLOTS];
+        tracked[0] = Some(TrackedDeploy {
+            row: 3,
+            col: 5,
+            dir: CombatDirection::Right,
+            deploy_seq: 1,
+        });
+        tracked[1] = Some(TrackedDeploy {
+            row: 4,
+            col: 6,
+            dir: CombatDirection::Left,
+            deploy_seq: 2,
+        });
+
+        // 预热建立投影表
+        let _ = est.update_from_frame_versioned(
+            &frame, w, h, stride, &layout, &dock, 0.25, Some(20.0), &tracked, None,
+            &[false; V7_SQUAD_SLOTS], false,
+        );
+        let proj = est.tile_projection().unwrap();
+        // 在两个干员头顶涂上亮金色技能就绪皇冠
+        paint_rect(&mut frame, w, h, stride, proj.tile_box(3, 5).unwrap(), [250, 225, 20, 255]);
+        paint_rect(&mut frame, w, h, stride, proj.tile_box(4, 6).unwrap(), [250, 225, 20, 255]);
+
+        for frame_idx in 1..=3u8 {
+            let CombatObsView::V11(b) = est.update_from_frame_versioned(
+                &frame, w, h, stride, &layout, &dock, 0.25, Some(20.0), &tracked, None,
+                &[false; V7_SQUAD_SLOTS], true,
+            ) else {
+                panic!("expected V11");
+            };
+            let s0_mask = b.mask_slot[1 * V7_SQUAD_SLOTS + 0];
+            let s1_mask = b.mask_slot[1 * V7_SQUAD_SLOTS + 1];
+            if frame_idx < 3 {
+                assert_eq!(s0_mask, 0.0, "frame {frame_idx} < 3 must not override yet");
+            } else {
+                assert_eq!(s0_mask, 1.0, "frame 3 consecutive golden crown must override unverified skill");
+            }
+            assert_eq!(s1_mask, 0.0, "verified non-manual skill must never be overridden");
+        }
     }
 }

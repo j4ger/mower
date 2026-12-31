@@ -763,6 +763,7 @@ mod tests {
             key: key.to_string(),
             result: OcrResultKind::Boxes(boxes),
             collected_at_ms: world.now_ms,
+            captured_at_ms: 0,
         });
     }
 

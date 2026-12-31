@@ -12,7 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::engine::world::{OcrResultKind, OcrSnapshot};
-use crate::perception::ocr::{OcrEngine, OcrError};
+use crate::perception::ocr::{OcrEngine, OcrError, OcrLine};
 
 /// 最多同时允许 2 个在途 OCR 任务（含正在推理的 1 个 + 排队的 1 个），控制 RGBA 内存峰值。
 pub const MAX_IN_FLIGHT: usize = 2;
@@ -26,6 +26,8 @@ pub enum OcrJobKind {
     DetRec { max_side: u32 },
     /// 裁剪归一化 ROI `[x0, y0, x1, y1]` 后再运行 `det + rec`（加速关卡地图/公招标签/弹窗寻字）。
     DetRecRoi { roi: [f32; 4], max_side: u32 },
+    /// 单帧共享同一份 RGBA 批量识别多个带标签 ROI（仅占 1 个 `in_flight` 配额，单个 ROI 失败回填空行不拖垮整批）。
+    BatchRecRois { rois: Vec<(String, [f32; 4])> },
 }
 
 /// 底层 OCR 执行抽象：生产环境由 `OcrEngine` 实现，单测可注入 Mock 验证异步并发与过期跳过。
@@ -57,6 +59,22 @@ impl OcrExecutor for OcrEngine {
             OcrJobKind::DetRecRoi { roi, max_side } => self
                 .detect_and_rec_roi_rgba(rgba, w, h, *roi, *max_side)
                 .map(OcrResultKind::Boxes),
+            OcrJobKind::BatchRecRois { rois } => {
+                // 逐项隔离识别错误：单个噪声裁剪失败仅回填空行，绝不让 1 个坏框丢弃其余 11 个好框
+                let mut out = Vec::with_capacity(rois.len());
+                for (tag, roi) in rois {
+                    let line = match self.rec_roi_rgba(rgba, w, h, *roi) {
+                        Ok(l) => l,
+                        Err(_) => OcrLine {
+                            text: String::new(),
+                            score: 0.0,
+                            infer_ms: 0.0,
+                        },
+                    };
+                    out.push((tag.clone(), line));
+                }
+                Ok(OcrResultKind::BatchLines(out))
+            }
         }
     }
 }
@@ -64,6 +82,7 @@ impl OcrExecutor for OcrEngine {
 struct OcrJob {
     request_id: u64,
     screen_epoch: u64,
+    captured_at_ms: u64,
     key: String,
     rgba: Arc<Vec<u8>>,
     w: u32,
@@ -179,6 +198,7 @@ impl OcrWorker {
                         key: job.key,
                         result,
                         collected_at_ms: now_unix_ms(),
+                        captured_at_ms: job.captured_at_ms,
                     };
                     if res_tx.send(snapshot).is_err() {
                         break;
@@ -231,6 +251,21 @@ impl OcrWorker {
         h: u32,
         kind: OcrJobKind,
     ) -> Option<u64> {
+        self.submit_at(screen_epoch, key, rgba, w, h, kind, 0)
+    }
+
+    /// 非阻塞提交带采图时间戳的异步 OCR 任务（供实时战斗 DP OCR 与批量 ROI 识别使用）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_at(
+        &self,
+        screen_epoch: u64,
+        key: impl Into<String>,
+        rgba: Arc<Vec<u8>>,
+        w: u32,
+        h: u32,
+        kind: OcrJobKind,
+        captured_at_ms: u64,
+    ) -> Option<u64> {
         let cur = self.current_epoch.load(Ordering::Acquire);
         if screen_epoch < cur {
             return None;
@@ -266,6 +301,7 @@ impl OcrWorker {
         let job = OcrJob {
             request_id,
             screen_epoch,
+            captured_at_ms,
             key,
             rgba,
             w,
@@ -380,6 +416,27 @@ mod tests {
                     cx: 0.875,
                     cy: 0.86,
                 }]))
+                }
+                OcrJobKind::BatchRecRois { rois } => {
+                    let mut out = Vec::with_capacity(rois.len());
+                    for (tag, _) in rois {
+                        // 模拟 1 个噪声 ROI 失败回填空行，其余 ROI 正常返回
+                        let line = if tag == "bad_roi" {
+                            OcrLine {
+                                text: String::new(),
+                                score: 0.0,
+                                infer_ms: 0.0,
+                            }
+                        } else {
+                            OcrLine {
+                                text: format!("txt-{tag}"),
+                                score: 0.96,
+                                infer_ms: 2.0,
+                            }
+                        };
+                        out.push((tag.clone(), line));
+                    }
+                    Ok(OcrResultKind::BatchLines(out))
                 }
             }
         }
@@ -715,6 +772,69 @@ mod tests {
         unblocker.join().unwrap();
 
         // 排队中的第 2 个任务因 shutdown 标志已置位，不应被执行
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn batch_rec_rois_runs_12_rois_in_single_in_flight_slot_with_partial_fallback_and_epoch_skip() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let worker = OcrWorker::with_executor(Arc::new(SimpleMockExecutor {
+            calls: Arc::clone(&calls),
+        }));
+        worker.on_epoch_changed(7);
+
+        // 12 个带标签 ROI（其中 1 个模拟损坏返回空行）仅占 1 个在途任务并保留 captured_at_ms
+        let mut rois = Vec::with_capacity(12);
+        for i in 0..12usize {
+            let tag = if i == 5 {
+                "bad_roi".to_string()
+            } else {
+                format!("slot_{i}")
+            };
+            rois.push((tag, [0.05, 0.05, 0.5, 0.5]));
+        }
+        let req_id = worker
+            .submit_at(
+                7,
+                "squad_batch",
+                dummy_frame(),
+                16,
+                16,
+                OcrJobKind::BatchRecRois { rois: rois.clone() },
+                123_456,
+            )
+            .expect("BatchRecRois 应仅占 1 槽成功入队");
+
+        let mut collected = Vec::new();
+        wait_until(Duration::from_secs(2), || {
+            collected.extend(worker.drain_valid(7));
+            collected.len() == 1
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let snap = &collected[0];
+        assert_eq!(snap.request_id, req_id);
+        assert_eq!(snap.captured_at_ms, 123_456);
+        let lines = snap.as_batch_lines().expect("应为 BatchLines 载荷");
+        assert_eq!(lines.len(), 12);
+        assert_eq!(lines[5].0, "bad_roi");
+        assert!(lines[5].1.text.is_empty());
+        assert_eq!(lines[5].1.score, 0.0);
+        assert_eq!(lines[0].1.text, "txt-slot_0");
+        assert_eq!(lines[11].1.text, "txt-slot_11");
+
+        // 过期的 screen_epoch 提交直接被拒绝，不触发推理
+        worker.on_epoch_changed(8);
+        assert!(worker
+            .submit_at(
+                7,
+                "stale_batch",
+                dummy_frame(),
+                16,
+                16,
+                OcrJobKind::BatchRecRois { rois },
+                123_999,
+            )
+            .is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

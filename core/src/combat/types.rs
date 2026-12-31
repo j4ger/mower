@@ -180,6 +180,10 @@ pub struct CombatTelemetry {
     pub fail_safe_reason: Option<String>,
     pub trial_idx: u32,
     pub model_ready: bool,
+    /// 战斗顶栏 `[1X/2X]`/`[||]` 与右下角费用徽章像素探针是否命中。
+    pub battle_hud_present: bool,
+    /// 战斗倍速视觉探针识别结果（`1` 或 `2`，经 3 帧防抖，默认 `1`）。
+    pub detected_speed_x: u8,
 }
 
 /// 单帧作战决策输出包（跨 FFI 单一真相源）。

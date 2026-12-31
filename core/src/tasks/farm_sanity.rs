@@ -761,6 +761,7 @@ mod tests {
                 infer_ms: 8.0,
             }),
             collected_at_ms: world.now_ms,
+            captured_at_ms: 0,
         });
     }
 
@@ -1077,6 +1078,7 @@ mod tests {
                 cy: 0.31,
             }]),
             collected_at_ms: 1_200,
+            captured_at_ms: 0,
         });
         assert!(matches!(
             task.tick(&map, &mut ledger),

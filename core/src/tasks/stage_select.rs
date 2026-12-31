@@ -594,6 +594,7 @@ mod tests {
                     make_box("1-8", 0.80, 0.45),
                 ]),
                 collected_at_ms: 2_200,
+                captured_at_ms: 0,
             });
             match task.tick(&map, &mut ledger) {
                 TaskStep::Act {
@@ -641,6 +642,7 @@ mod tests {
                 key: STAGE_MAP_OCR_KEY.into(),
                 result: OcrResultKind::Boxes(vec![make_box(&format!("UR-X{req_id}"), 0.30, 0.50)]),
                 collected_at_ms: now,
+                captured_at_ms: 0,
             });
             req_id += 1;
 
@@ -693,6 +695,7 @@ mod tests {
                 key: STAGE_MAP_OCR_KEY.into(),
                 result: OcrResultKind::Boxes(vec![make_box("UR-1", 0.30, 0.50)]),
                 collected_at_ms: now,
+                captured_at_ms: 0,
             });
             req_id += 1;
 
@@ -752,6 +755,7 @@ mod tests {
             key: STAGE_MAP_OCR_KEY.into(),
             result: OcrResultKind::Boxes(vec![make_box("1-7", 0.54, 0.31)]),
             collected_at_ms: 3_700,
+            captured_at_ms: 0,
         });
         assert!(matches!(
             task.tick(&map2, &mut ledger),
@@ -783,6 +787,7 @@ mod tests {
             key: STAGE_MAP_OCR_KEY.into(),
             result: OcrResultKind::Boxes(vec![make_box("前往章节", 0.909, 0.858)]),
             collected_at_ms: 1_200,
+            captured_at_ms: 0,
         });
         assert!(matches!(
             task.tick(&world, &mut ledger),
@@ -801,6 +806,7 @@ mod tests {
             key: STAGE_MAP_OCR_KEY.into(),
             result: OcrResultKind::Boxes(vec![make_box("0-1", 0.500, 0.477)]),
             collected_at_ms: 3_200,
+            captured_at_ms: 0,
         });
         assert!(matches!(
             task.tick(&map, &mut ledger),

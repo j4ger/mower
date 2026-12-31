@@ -96,11 +96,13 @@ impl AccountLedger {
     }
 }
 
-/// 异步 OCR 返回载荷类型：区分快速单行 ROI 识别与全屏检字。
+/// 异步 OCR 返回载荷类型：区分快速单行 ROI 识别、全屏检字与单帧多 ROI 批量识别。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum OcrResultKind {
     Line(OcrLine),
     Boxes(Vec<OcrBox>),
+    /// 单帧共享同一份 RGBA 批量识别多个带标签 ROI 的结果列表。
+    BatchLines(Vec<(String, OcrLine)>),
 }
 
 /// 绑定了 `screen_epoch` 的单次 OCR 结果快照。
@@ -111,6 +113,9 @@ pub struct OcrSnapshot {
     pub key: String,
     pub result: OcrResultKind,
     pub collected_at_ms: u64,
+    /// 该帧被采图时的墙钟时间戳（毫秒，供实时战斗 DP OCR 防旧帧回写）。
+    #[serde(default)]
+    pub captured_at_ms: u64,
 }
 
 impl OcrSnapshot {
@@ -118,7 +123,7 @@ impl OcrSnapshot {
     pub fn as_line(&self) -> Option<&OcrLine> {
         match &self.result {
             OcrResultKind::Line(line) => Some(line),
-            OcrResultKind::Boxes(_) => None,
+            OcrResultKind::Boxes(_) | OcrResultKind::BatchLines(_) => None,
         }
     }
 
@@ -126,7 +131,15 @@ impl OcrSnapshot {
     pub fn as_boxes(&self) -> Option<&[OcrBox]> {
         match &self.result {
             OcrResultKind::Boxes(boxes) => Some(boxes.as_slice()),
-            OcrResultKind::Line(_) => None,
+            OcrResultKind::Line(_) | OcrResultKind::BatchLines(_) => None,
+        }
+    }
+
+    /// 若载荷为 `OcrResultKind::BatchLines`，返回带标签行结果切片引用。
+    pub fn as_batch_lines(&self) -> Option<&[(String, OcrLine)]> {
+        match &self.result {
+            OcrResultKind::BatchLines(lines) => Some(lines.as_slice()),
+            OcrResultKind::Line(_) | OcrResultKind::Boxes(_) => None,
         }
     }
 }
@@ -212,6 +225,11 @@ impl WorldState {
     pub fn ocr_boxes(&self, key: &str) -> Option<&[OcrBox]> {
         self.ocr_for(key).and_then(OcrSnapshot::as_boxes)
     }
+
+    /// 便捷读取指定 `key` 的批量带标签 ROI OCR 结果切片。
+    pub fn ocr_batch_lines(&self, key: &str) -> Option<&[(String, OcrLine)]> {
+        self.ocr_for(key).and_then(OcrSnapshot::as_batch_lines)
+    }
 }
 
 #[cfg(test)]
@@ -277,6 +295,7 @@ mod tests {
                 infer_ms: 12.0,
             }),
             collected_at_ms: 900,
+            captured_at_ms: 850,
         };
         assert!(!world.insert_ocr(stale));
         assert!(world.ocr_line("sanity").is_none());
@@ -291,6 +310,7 @@ mod tests {
                 infer_ms: 11.0,
             }),
             collected_at_ms: 1_200,
+            captured_at_ms: 1_150,
         };
         assert!(world.insert_ocr(fresh));
         assert_eq!(world.ocr_line("sanity").unwrap().text, "98/135");

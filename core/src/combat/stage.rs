@@ -211,6 +211,19 @@ pub struct SquadSlotPreset {
     /// 技能是否覆盖全图（如全图支援/医疗/狙击）。
     #[serde(default)]
     pub skill_range_all: bool,
+    // --- 以下为实机编队识别扩展可选字段（全部 `#[serde(default)]`，100% 兼容既有关卡 JSON） ---
+    /// 干员唯一 ID（如 `"char_1020_reed2"`，用于编队识别与日志归因）。
+    #[serde(default)]
+    pub op_id: String,
+    /// 干员中文名（如 `"苇草"`，用于幽灵覆层徽章展示）。
+    #[serde(default)]
+    pub name_zh: String,
+    /// 编队界面预采集的立绘 64-bit dHash（供开局 `t=0` 二分图卡槽匹配）。
+    #[serde(default)]
+    pub portrait_dhash: Option<u64>,
+    /// 技能机制是否已由编队识别校验（未校验时连续 3 帧命中金色皇冠将允许安全兜底开启手动技能）。
+    #[serde(default)]
+    pub skill_verified: bool,
 }
 
 impl SquadSlotPreset {
@@ -298,7 +311,8 @@ impl SquadSlotPreset {
         } else if let Some(sr) = non_empty_skill_range {
             ((sr.len() as f32 - self.range_offsets.len() as f32) / 12.0).clamp(-1.0, 2.0)
         } else if self.skill_expands_range {
-            0.5
+            // 与 V11 训练契约对齐：缺省未展开技能格表时按 +1 格 / 12.0 估算，避免旧硬编码 0.5 虚高 6 倍
+            1.0 / 12.0
         } else {
             0.0
         };
@@ -387,6 +401,10 @@ impl SquadSlotPreset {
                 has_self_shield_or_invuln: false,
                 skill_range_offsets: None,
                 skill_range_all: false,
+                op_id: String::new(),
+                name_zh: String::new(),
+                portrait_dhash: None,
+                skill_verified: false,
             },
             Self {
                 role: "sniper".into(),
@@ -435,6 +453,10 @@ impl SquadSlotPreset {
                 has_self_shield_or_invuln: false,
                 skill_range_offsets: None,
                 skill_range_all: false,
+                op_id: String::new(),
+                name_zh: String::new(),
+                portrait_dhash: None,
+                skill_verified: false,
             },
             Self {
                 role: "caster".into(),
@@ -483,6 +505,10 @@ impl SquadSlotPreset {
                 has_self_shield_or_invuln: false,
                 skill_range_offsets: None,
                 skill_range_all: false,
+                op_id: String::new(),
+                name_zh: String::new(),
+                portrait_dhash: None,
+                skill_verified: false,
             },
             Self {
                 role: "guard".into(),
@@ -526,6 +552,10 @@ impl SquadSlotPreset {
                 has_self_shield_or_invuln: false,
                 skill_range_offsets: None,
                 skill_range_all: false,
+                op_id: String::new(),
+                name_zh: String::new(),
+                portrait_dhash: None,
+                skill_verified: false,
             },
             Self {
                 role: "defender".into(),
@@ -569,6 +599,10 @@ impl SquadSlotPreset {
                 has_self_shield_or_invuln: false,
                 skill_range_offsets: None,
                 skill_range_all: false,
+                op_id: String::new(),
+                name_zh: String::new(),
+                portrait_dhash: None,
+                skill_verified: false,
             },
             Self {
                 role: "medic".into(),
@@ -617,6 +651,10 @@ impl SquadSlotPreset {
                 has_self_shield_or_invuln: false,
                 skill_range_offsets: None,
                 skill_range_all: false,
+                op_id: String::new(),
+                name_zh: String::new(),
+                portrait_dhash: None,
+                skill_verified: false,
             },
             Self {
                 role: "supporter".into(),
@@ -665,6 +703,10 @@ impl SquadSlotPreset {
                 has_self_shield_or_invuln: false,
                 skill_range_offsets: None,
                 skill_range_all: false,
+                op_id: String::new(),
+                name_zh: String::new(),
+                portrait_dhash: None,
+                skill_verified: false,
             },
             Self {
                 role: "specialist".into(),
@@ -708,6 +750,10 @@ impl SquadSlotPreset {
                 has_self_shield_or_invuln: false,
                 skill_range_offsets: None,
                 skill_range_all: false,
+                op_id: String::new(),
+                name_zh: String::new(),
+                portrait_dhash: None,
+                skill_verified: false,
             },
         ]
     }
@@ -1874,9 +1920,39 @@ mod tests {
         // 空 skill_range_offsets = Some(vec![]) 不应误触发 range_shrink
         op.skill_range_all = false;
         op.skill_range_offsets = Some(Vec::new());
+        op.skill_expands_range = false;
         let v11_empty = op.to_v11_static_feats();
         assert_eq!(v11_empty[41], 0.0, "empty skill_range_offsets must not set range_shrink");
         assert_eq!(v11_empty[36], 0.0);
+
+        // range_delta_norm 6x 修正：skill_expands_range=true 且无 skill_range_offsets 时必须回退 +1/12 而非 0.5
+        op.skill_range_offsets = None;
+        op.skill_expands_range = true;
+        let v11_fallback = op.to_v11_static_feats();
+        assert!(
+            (v11_fallback[36] - (1.0 / 12.0)).abs() < 1e-6,
+            "fallback range_delta_norm must be 1/12, got {}",
+            v11_fallback[36]
+        );
+        // 显式提供扩展技能格表（+4 格）仍精确按 (skill - base) / 12 计算
+        op.skill_range_offsets = Some(vec![
+            [0, 0], [1, 0], [2, 0], [3, 0], [4, 0],
+            [1, 1], [1, -1], [2, 1], [2, -1],
+        ]);
+        let v11_mat = op.to_v11_static_feats();
+        assert!(
+            (v11_mat[36] - (4.0 / 12.0)).abs() < 1e-6,
+            "materialized range_delta_norm must be 4/12, got {}",
+            v11_mat[36]
+        );
+
+        // 新增可选编队识别字段向后兼容：旧 JSON 缺省可正常反序列化
+        let minimal_json = r#"{"role":"vanguard","cost":10.0,"is_melee":true,"is_ranged":false}"#;
+        let parsed: SquadSlotPreset = serde_json::from_str(minimal_json).unwrap();
+        assert!(parsed.op_id.is_empty());
+        assert!(parsed.name_zh.is_empty());
+        assert_eq!(parsed.portrait_dhash, None);
+        assert!(!parsed.skill_verified);
     }
 
     #[test]
