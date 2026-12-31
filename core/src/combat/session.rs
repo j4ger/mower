@@ -19,7 +19,7 @@ use crate::combat::backend::{
 };
 use crate::combat::estimator::{BattleStateEstimator, CombatObsView, TrackedDeploy};
 use crate::combat::geometry::{
-    detect_active_viewport, direction_drag_end, dock_slot_box, dock_slot_center,
+    detect_active_viewport, direction_drag_end, dock_slot_box_phys, dock_slot_center_phys,
     radial_retreat_point, radial_skill_point, radial_target_box, resolve_tile_box,
     resolve_tile_center, resolve_tile_side_center, sanitize_norm, DockSpec, GridSpec, RadialSpec,
     ScreenLayout, TileProjectionTable,
@@ -37,6 +37,10 @@ const DEPLOY_CONFIRM_DELAY_MS: u64 = 400;
 const DEPLOY_CONFIRM_TIMEOUT_MS: u64 = 2200;
 const DEPLOY_CONFIRM_MIN_HITS: u8 = 2;
 const DEPLOY_CONFIRM_MAX_PROBES: u8 = 5;
+
+/// 单槽位部署失误自愈退避基准步长（毫秒）与最大连续档位（2.5s -> 5.0s -> 7.5s -> 10.0s）。
+const DEPLOY_MISS_BACKOFF_BASE_MS: u64 = 2500;
+const DEPLOY_MISS_BACKOFF_MAX_TIER: u8 = 4;
 
 /// 已部署干员阵亡判定宽限与连续空地帧数（1.5s @ 4 fps）。
 const DEATH_CHECK_GRACE_MS: u64 = 2500;
@@ -141,6 +145,10 @@ pub struct IntentToGesturePlanner {
     next_deploy_seq: u64,
     /// 在途待视觉确认的部署手势（2-of-3 命中后转正，超时回滚解锁槽位）。
     pending_deploy: Option<PendingDeploy>,
+    /// 单槽位部署失误退避截止时间戳（毫秒），避免策略反复拖放不兼容卡片空耗战斗窗口。
+    slot_miss_until_ms: [u64; V7_SQUAD_SLOTS],
+    /// 单槽位连续部署失误次数（确认落地、重置或时钟回退时清零）。
+    slot_consec_misses: [u8; V7_SQUAD_SLOTS],
     /// 归因诊断统计。
     deploy_emitted: u32,
     deploy_confirmed: u32,
@@ -163,6 +171,8 @@ impl IntentToGesturePlanner {
             deployed_slots: HashMap::new(),
             next_deploy_seq: 0,
             pending_deploy: None,
+            slot_miss_until_ms: [0; V7_SQUAD_SLOTS],
+            slot_consec_misses: [0; V7_SQUAD_SLOTS],
             deploy_emitted: 0,
             deploy_confirmed: 0,
             deploy_missed: 0,
@@ -185,17 +195,31 @@ impl IntentToGesturePlanner {
         self.deployed_slots.clear();
         self.next_deploy_seq = 0;
         self.pending_deploy = None;
+        self.slot_miss_until_ms.fill(0);
+        self.slot_consec_misses.fill(0);
     }
 
     /// 帧时间戳回退时重锚所有内部墙钟计时器，杜绝冷却/部署确认/阵亡检测因 `saturating_sub == 0` 永久死锁。
     fn on_clock_rollback(&mut self, now_ms: u64) {
         self.last_emit_ms = None;
+        self.slot_miss_until_ms.fill(0);
+        self.slot_consec_misses.fill(0);
         if let Some(ref mut pd) = self.pending_deploy {
             pd.emit_ms = now_ms;
         }
         for unit in self.deployed_slots.values_mut() {
             unit.deploy_ms = now_ms;
         }
+    }
+
+    /// 零堆分配导出当前处于部署失误退避冷却期的逻辑槽位掩码，交由 `BattleStateEstimator` 清零对应部署掩码，
+    /// 使 V7/V11 掩码 softmax 在下一次 1 Hz 策略步立即改选次优合法干员而非空转 Wait。
+    pub fn deploy_cooldown_mask(&self, now_ms: u64) -> [bool; V7_SQUAD_SLOTS] {
+        let mut mask = [false; V7_SQUAD_SLOTS];
+        for k in 0..V7_SQUAD_SLOTS {
+            mask[k] = now_ms < self.slot_miss_until_ms[k];
+        }
+        mask
     }
 
     /// 零堆分配导出已确认部署的 8 槽位站位与真实朝向快照，供 `BattleStateEstimator` 构建严格动作掩码与覆盖场。
@@ -249,13 +273,25 @@ impl IntentToGesturePlanner {
                         },
                     );
                     self.pending_deploy = None;
+                    if (pd.slot as usize) < V7_SQUAD_SLOTS {
+                        self.slot_consec_misses[pd.slot as usize] = 0;
+                        self.slot_miss_until_ms[pd.slot as usize] = 0;
+                    }
                     self.deploy_confirmed = self.deploy_confirmed.saturating_add(1);
                     feedback.confirmed_deploy_slot = Some(pd.slot);
                 } else if pd.probe_frames >= DEPLOY_CONFIRM_MAX_PROBES
                     || elapsed >= DEPLOY_CONFIRM_TIMEOUT_MS
                 {
-                    // 部署手势未落地 -> 回滚解锁该槽位并计入手势失误统计
+                    // 部署手势未落地 -> 回滚解锁该槽位、计入手势失误并施加阶梯退避（2.5s -> 10s）
                     self.pending_deploy = None;
+                    if (pd.slot as usize) < V7_SQUAD_SLOTS {
+                        let idx = pd.slot as usize;
+                        let consec = self.slot_consec_misses[idx].saturating_add(1);
+                        self.slot_consec_misses[idx] = consec;
+                        let backoff_ms = DEPLOY_MISS_BACKOFF_BASE_MS
+                            .saturating_mul(consec.min(DEPLOY_MISS_BACKOFF_MAX_TIER) as u64);
+                        self.slot_miss_until_ms[idx] = now_ms.saturating_add(backoff_ms);
+                    }
                     self.deploy_missed = self.deploy_missed.saturating_add(1);
                     feedback.pending_deploy_missed = true;
                 } else {
@@ -441,17 +477,18 @@ impl IntentToGesturePlanner {
                 col,
                 dir,
             } => {
-                // 使用 dHash 重映射后的物理卡槽位置，避免下人后底部卡槽右移导致拖错干员
+                // 使用 12 卡物理坐标投影解析重映射后的物理槽位（0..11），支持 9~12 人编队最左端低费开局干员
                 let phys_slot = dock_phys_map
                     .and_then(|m| m.get(*slot as usize).copied().flatten())
                     .unwrap_or(*slot);
-                let Some((dock_x, dock_y)) = dock_slot_center(layout, &config.dock, phys_slot)
+                let Some((dock_x, dock_y)) =
+                    dock_slot_center_phys(layout, &config.dock, phys_slot)
                 else {
                     return Self::fail_safe(format!(
                         "部署槽位越界或坐标非法: logical={slot}, phys={phys_slot}"
                     ));
                 };
-                let Some(dock_rect) = dock_slot_box(layout, &config.dock, phys_slot) else {
+                let Some(dock_rect) = dock_slot_box_phys(layout, &config.dock, phys_slot) else {
                     return Self::fail_safe(format!(
                         "部署槽位框体非法: logical={slot}, phys={phys_slot}"
                     ));
@@ -551,7 +588,13 @@ impl IntentToGesturePlanner {
                             steps: Vec::new(),
                             ghost: Some(GhostOverlayHint {
                                 tile_box: None,
-                                dock_box: dock_slot_box(layout, &config.dock, *slot),
+                                dock_box: dock_slot_box_phys(
+                        layout,
+                        &config.dock,
+                        dock_phys_map
+                            .and_then(|m| m.get(*slot as usize).copied().flatten())
+                            .unwrap_or(*slot),
+                    ),
                                 drag_arrow: None,
                                 dir_vector: None,
                                 radial_target: None,
@@ -618,7 +661,13 @@ impl IntentToGesturePlanner {
 
                 let ghost = GhostOverlayHint {
                     tile_box: Some(tile_rect),
-                    dock_box: dock_slot_box(layout, &config.dock, *slot),
+                    dock_box: dock_slot_box_phys(
+                        layout,
+                        &config.dock,
+                        dock_phys_map
+                            .and_then(|m| m.get(*slot as usize).copied().flatten())
+                            .unwrap_or(*slot),
+                    ),
                     drag_arrow: None,
                     dir_vector: None,
                     radial_target: Some(radial_rect),
@@ -694,6 +743,10 @@ impl IntentToGesturePlanner {
                                     absent_frames: 0,
                                 },
                             );
+                            if (slot as usize) < V7_SQUAD_SLOTS {
+                                self.slot_consec_misses[slot as usize] = 0;
+                                self.slot_miss_until_ms[slot as usize] = 0;
+                            }
                             self.deploy_confirmed = self.deploy_confirmed.saturating_add(1);
                             feedback.confirmed_deploy_slot = Some(slot);
                         }
@@ -963,6 +1016,7 @@ impl CombatSession {
             epoch_before,
             tracked_deployed,
             pending_deploy_snap,
+            deploy_cooldown_mask,
             ocr_dp_snap,
             dt_s,
             due_for_policy,
@@ -1025,6 +1079,7 @@ impl CombatSession {
                 st.epoch,
                 st.planner.deployed_slots_array(),
                 st.planner.pending_deploy_snapshot(),
+                st.planner.deploy_cooldown_mask(timestamp_ms),
                 st.pending_ocr_dp.take(),
                 dt_s,
                 due_for_policy,
@@ -1072,6 +1127,7 @@ impl CombatSession {
                 ocr_dp_snap,
                 &tracked_deployed,
                 pending_deploy_snap.map(|p| p.slot),
+                &deploy_cooldown_mask,
                 due_for_policy,
             );
             let res = if due_for_policy {
@@ -1504,9 +1560,12 @@ impl CombatSession {
             est.prev_trial_events,
             psteps
         );
-        if let Some((m, s)) = last_v_obs {
+        {
             use std::fmt::Write;
-            let _ = write!(&mut summary, " vobs={m:.2}±{s:.2}");
+            if let Some((m, s)) = last_v_obs {
+                let _ = write!(&mut summary, " vobs={m:.2}±{s:.2}");
+            }
+            let _ = write!(&mut summary, " dock={}", est.detected_dock_count);
         }
         summary
     }
@@ -3003,5 +3062,134 @@ mod tests {
             "8 frames at 4 fps must execute exactly 2 1-Hz V11 policy steps: {}",
             sess.diagnostics_summary()
         );
+    }
+
+    #[test]
+    fn planner_supports_physical_dock_slot_10_for_11_card_squad() {
+        let mut planner = IntentToGesturePlanner::new();
+        let mut cfg = default_combat_config();
+        cfg.mode = CombatMode::ActiveControl;
+        let layout = ScreenLayout::new(2400, 1080).unwrap();
+
+        // 模拟 11 人编队：逻辑槽位 7（最低费）经费用排序映射至物理卡槽 10（>= 8）
+        let mut phys_map = [None; V7_SQUAD_SLOTS];
+        phys_map[7] = Some(10);
+        let raw = RawCombatOutput {
+            intent: CombatIntent::Deploy {
+                slot: 7,
+                row: 3,
+                col: 5,
+                dir: CombatDirection::Right,
+            },
+            confidence: 0.92,
+            target_tile: Some((3, 5)),
+            latency_ms: 4.0,
+            note: None,
+            v_obs: None,
+        };
+        let mut fb = EstimatorFeedback::default();
+        let planned = planner.plan_with_context(
+            &raw,
+            &cfg,
+            &layout,
+            None,
+            Some(&phys_map),
+            true,
+            1000,
+            true,
+            false,
+            &mut fb,
+        );
+        assert!(
+            matches!(planned.intent, CombatIntent::Deploy { slot: 7, .. }),
+            "phys slot 10 must produce valid Deploy instead of FailSafe: {:?}",
+            planned.intent
+        );
+        assert_eq!(planned.steps.len(), 3);
+        let expected_center = dock_slot_center_phys(&layout, &cfg.dock, 10).unwrap();
+        let expected_box = dock_slot_box_phys(&layout, &cfg.dock, 10).unwrap();
+        match planned.steps[0] {
+            GestureStep::Drag { x1, y1, .. } => {
+                assert!((x1 - expected_center.0).abs() < 1e-6);
+                assert!((y1 - expected_center.1).abs() < 1e-6);
+            }
+            other => panic!("expected Drag step 0, got {other:?}"),
+        }
+        let ghost = planned.ghost.expect("ghost must be present");
+        assert_eq!(ghost.dock_box, Some(expected_box));
+        assert!(ghost.badge_text.contains("#7->P10"));
+    }
+
+    #[test]
+    fn deploy_miss_backoff_escalates_and_clears_on_confirm_rollback_and_reset() {
+        let mut planner = IntentToGesturePlanner::new();
+        let empty = [false; V7_SQUAD_SLOTS];
+
+        let trigger_miss = |planner: &mut IntentToGesturePlanner, slot: u8, emit_ms: u64| -> u64 {
+            planner.pending_deploy = Some(PendingDeploy {
+                slot,
+                row: 3,
+                col: 5,
+                dir: CombatDirection::Right,
+                emit_ms,
+                confirm_hits: 0,
+                probe_frames: 0,
+            });
+            let mut fb = EstimatorFeedback::default();
+            let miss_ts = emit_ms + DEPLOY_CONFIRM_TIMEOUT_MS;
+            planner.reconcile_visual_feedback(miss_ts, Some(false), &empty, &mut fb);
+            assert!(fb.pending_deploy_missed);
+            miss_ts
+        };
+
+        // 1~5 次连续失误：2.5s -> 5.0s -> 7.5s -> 10.0s -> 10.0s 封顶
+        let mut ts = 1000u64;
+        for (idx, expected_backoff) in [2500u64, 5000, 7500, 10000, 10000].iter().enumerate() {
+            let miss_ts = trigger_miss(&mut planner, 2, ts);
+            assert_eq!(planner.slot_consec_misses[2], (idx + 1) as u8);
+            assert_eq!(planner.slot_miss_until_ms[2], miss_ts + expected_backoff);
+            assert!(planner.deploy_cooldown_mask(miss_ts + expected_backoff - 1)[2]);
+            assert!(!planner.deploy_cooldown_mask(miss_ts + expected_backoff)[2]);
+            assert!(!planner.deploy_cooldown_mask(miss_ts)[0]);
+            ts = miss_ts + expected_backoff + 500;
+        }
+
+        // 确认部署后立即清零连续失误计数与退避时间戳
+        planner.pending_deploy = Some(PendingDeploy {
+            slot: 2,
+            row: 3,
+            col: 5,
+            dir: CombatDirection::Right,
+            emit_ms: ts,
+            confirm_hits: 0,
+            probe_frames: 0,
+        });
+        let mut fb = EstimatorFeedback::default();
+        planner.reconcile_visual_feedback(ts + 450, Some(true), &empty, &mut fb);
+        planner.reconcile_visual_feedback(ts + 700, Some(true), &empty, &mut fb);
+        assert_eq!(fb.confirmed_deploy_slot, Some(2));
+        assert_eq!(planner.slot_consec_misses[2], 0);
+        assert_eq!(planner.slot_miss_until_ms[2], 0);
+        assert!(!planner.deploy_cooldown_mask(ts + 700)[2]);
+
+        // 时钟回退必须清零退避时间戳，防回跳后永久阻塞
+        let miss_ts = trigger_miss(&mut planner, 3, 50_000);
+        assert!(planner.deploy_cooldown_mask(miss_ts + 100)[3]);
+        planner.on_clock_rollback(500);
+        assert_eq!(planner.slot_consec_misses[3], 0);
+        assert_eq!(planner.slot_miss_until_ms[3], 0);
+        assert!(!planner.deploy_cooldown_mask(500)[3]);
+
+        // reset() 同样清空退避状态
+        let miss_ts2 = trigger_miss(&mut planner, 4, 10_000);
+        assert!(planner.deploy_cooldown_mask(miss_ts2 + 100)[4]);
+        planner.reset();
+        assert_eq!(planner.slot_consec_misses[4], 0);
+        assert_eq!(planner.slot_miss_until_ms[4], 0);
+
+        // 验证 diagnostics_summary 末尾追加 dock= 且不破坏既有字段
+        let sess = CombatSession::new_demo(default_combat_config()).unwrap();
+        let diag = sess.diagnostics_summary();
+        assert!(diag.ends_with(" dock=0"), "unexpected diagnostics_summary: {diag}");
     }
 }

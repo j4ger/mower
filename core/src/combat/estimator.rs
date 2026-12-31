@@ -17,7 +17,9 @@ use crate::combat::backend::{
     V7_EVENT_FEAT, V7_GRID_CHANNELS, V7_GRID_H_PAD, V7_GRID_W_PAD, V7_MASK_TYPES,
     V7_SQUAD_FEAT, V7_SQUAD_SLOTS, V7_TILES_PAD,
 };
-use crate::combat::geometry::{dock_slot_box, DockSpec, GridSpec, ScreenLayout, TileProjectionTable};
+use crate::combat::geometry::{
+    dock_slot_box_phys, DockSpec, GridSpec, ScreenLayout, TileProjectionTable, MAX_PHYS_DOCK_SLOTS,
+};
 use crate::combat::stage::{
     CameraProjection, SquadSlotPreset, StagePreset, StageStaticFields, StageSummary,
 };
@@ -104,6 +106,7 @@ struct VisualEvent {
 pub struct EstimatorStats {
     pub dp_est: f32,
     pub dock_remap_hits: u32,
+    pub detected_dock_count: u8,
     pub active_enemies: u32,
     pub skill_ready_tiles: u32,
     pub visual_event_count: u32,
@@ -157,8 +160,12 @@ pub struct BattleStateEstimator {
     deployed_slots_obs: [Option<TrackedDeploy>; V7_SQUAD_SLOTS],
     /// `t=0` 锁定的逻辑槽位立绘 64-bit dHash（用于下人后底部卡槽右移补位时的物理↔逻辑 Re-ID）。
     dock_ref_hashes: [Option<u64>; V7_SQUAD_SLOTS],
+    /// `t=0` 锚定的「逻辑槽位 -> 初始物理卡槽下标」（9~12 人编队时按费用降序映射到 `0..n_vis-1`）。
+    dock_initial_phys: [Option<u8>; V7_SQUAD_SLOTS],
     /// 当前帧「逻辑槽位 -> 物理卡槽下标」映射；`None` 表示该干员当前不在底部手牌栏中。
     logical_to_physical_dock: [Option<u8>; V7_SQUAD_SLOTS],
+    /// 当前帧在底部右对齐手牌栏中探测到的可见干员卡片数（1..=12，用于日志观测 `dock=N`）。
+    detected_dock_count: u8,
     dock_remap_hits: u32,
     recent_air_wave_sec: Option<f32>,
     prev_spawn_enemy_active: [bool; V7_TILES_PAD],
@@ -251,7 +258,9 @@ impl BattleStateEstimator {
             trial_idx: 0,
             deployed_slots_obs: [None; V7_SQUAD_SLOTS],
             dock_ref_hashes: [None; V7_SQUAD_SLOTS],
+            dock_initial_phys: [None; V7_SQUAD_SLOTS],
             logical_to_physical_dock: [None; V7_SQUAD_SLOTS],
+            detected_dock_count: 0,
             dock_remap_hits: 0,
             recent_air_wave_sec: None,
             prev_spawn_enemy_active: [false; V7_TILES_PAD],
@@ -575,6 +584,7 @@ impl BattleStateEstimator {
         EstimatorStats {
             dp_est: self.dp_est,
             dock_remap_hits: self.dock_remap_hits,
+            detected_dock_count: self.detected_dock_count,
             active_enemies: self.last_active_enemies,
             skill_ready_tiles: self.last_skill_ready_tiles,
             visual_event_count: self.visual_events.len() as u32,
@@ -699,7 +709,9 @@ impl BattleStateEstimator {
         self.elapsed_s = 0.0;
         self.deployed_slots_obs.fill(None);
         self.dock_ref_hashes.fill(None);
+        self.dock_initial_phys.fill(None);
         self.logical_to_physical_dock.fill(None);
+        self.detected_dock_count = 0;
         self.recent_air_wave_sec = None;
         self.prev_spawn_enemy_active.fill(false);
         self.last_active_enemies = 0;
@@ -892,6 +904,7 @@ impl BattleStateEstimator {
             ocr_dp,
             tracked_deployed,
             pending_deploy_slot,
+            &[false; V7_SQUAD_SLOTS],
             true,
         ) {
             CombatObsView::V7(b) => Some(b),
@@ -916,6 +929,7 @@ impl BattleStateEstimator {
         ocr_dp: Option<f32>,
         tracked_deployed: &[Option<TrackedDeploy>],
         pending_deploy_slot: Option<u8>,
+        deploy_cooldown_mask: &[bool; V7_SQUAD_SLOTS],
         build_tensors: bool,
     ) -> CombatObsView<'_> {
         let Some(preset) = self.preset.as_ref() else {
@@ -1018,13 +1032,16 @@ impl BattleStateEstimator {
             }
         }
 
-        // 3) 底部待部署栏采样 + `t=0` 立绘 dHash 物理↔逻辑动态重映射（抗下人后右移补位）
+        // 3) 底部待部署栏动态 12 卡扫描 + 开局按费用降序锚定（9~12 人编队）+ 2D dHash 物理↔逻辑动态重映射
+        let max_phys = (dock.slot_count as usize)
+            .max(MAX_PHYS_DOCK_SLOTS)
+            .min(MAX_PHYS_DOCK_SLOTS);
         let dock_slots = (dock.slot_count as usize).min(V7_SQUAD_SLOTS);
-        let mut phys_deployable = [false; V7_SQUAD_SLOTS];
-        let mut phys_visible = [false; V7_SQUAD_SLOTS];
-        let mut phys_hashes = [0u64; V7_SQUAD_SLOTS];
-        for p in 0..dock_slots {
-            if let Some(rect) = dock_slot_box(layout, dock, p as u8) {
+        let mut phys_deployable = [false; MAX_PHYS_DOCK_SLOTS];
+        let mut phys_visible = [false; MAX_PHYS_DOCK_SLOTS];
+        let mut phys_hashes = [0u64; MAX_PHYS_DOCK_SLOTS];
+        for p in 0..max_phys {
+            if let Some(rect) = dock_slot_box_phys(layout, dock, p as u8) {
                 let (mean_luma, mean_chroma) =
                     sample_rect_luma_chroma(rgba, width, height, stride_bytes, rect, 4);
                 let badge_rect = NormRect {
@@ -1037,9 +1054,8 @@ impl BattleStateEstimator {
                     sample_rect_max_luma(rgba, width, height, stride_bytes, badge_rect, 8);
                 // 亮立绘 + 8×8 密集采样命中纯白费用数字徽章才判定为可部署：
                 // 3×3 稀疏采样容易跳过细字体笔画导致漏检，而灰化缺费卡最高亮度 <=0.78、高亮可部署卡 >=0.98。
-                phys_visible[p] = mean_luma >= 0.07 || mean_chroma >= 0.04;
                 phys_deployable[p] = mean_luma >= 0.20 && badge_max_luma >= 0.84;
-                if phys_visible[p] {
+                if mean_luma >= 0.07 || mean_chroma >= 0.04 {
                     let portrait_rect = NormRect {
                         x0: rect.x0 + (rect.x1 - rect.x0) * 0.12,
                         y0: rect.y0 + (rect.y1 - rect.y0) * 0.34,
@@ -1049,29 +1065,81 @@ impl BattleStateEstimator {
                     phys_hashes[p] =
                         compute_rect_dhash(rgba, width, height, stride_bytes, portrait_rect);
                 }
+                // 真实干员卡片（哪怕缺费灰化）必含非零立绘 2D 梯度或显著色度/高亮徽章；
+                // 排除纯色暗灰背景（如合成单测底色 chroma==0 && dHash==0），避免空栏被误计为 10~12 张手牌。
+                phys_visible[p] = phys_deployable[p]
+                    || mean_chroma >= 0.04
+                    || (mean_luma >= 0.07 && phys_hashes[p] != 0);
             }
         }
 
-        // 在尚无已部署且无在途部署的开局阶段持续刷新各逻辑槽位参考立绘 2D dHash（确保卡面从灰变亮后参考最新）
+        // 从最右侧 p=0 向左统计连续可见卡数；若 p=0 为暗/空（如局部测试帧）则回退统计全部可见卡槽数
+        let mut n_vis = 0usize;
+        while n_vis < max_phys && phys_visible[n_vis] {
+            n_vis += 1;
+        }
+        if n_vis == 0 {
+            n_vis = phys_visible[..max_phys].iter().filter(|&&v| v).count();
+        }
+        self.detected_dock_count = n_vis as u8;
+
+        // 在尚无已部署且无在途部署的开局阶段确定逻辑槽位物理锚点并刷新 2D dHash（确保卡面从灰变亮后参考最新）
         if deployed_count == 0 && pending_deploy_slot.is_none() {
-            for k in 0..dock_slots {
-                if phys_visible[k] && phys_hashes[k] != 0 {
-                    self.dock_ref_hashes[k] = Some(phys_hashes[k]);
+            if n_vis <= V7_SQUAD_SLOTS {
+                // <= 8 张手牌：严格维持 1:1 恒等映射，确保既有 8 槽预设与离线单测行为完全不变
+                for k in 0..V7_SQUAD_SLOTS {
+                    if k < dock_slots {
+                        let target = Some(k as u8);
+                        if self.dock_initial_phys[k] != target {
+                            self.dock_initial_phys[k] = target;
+                            self.dock_ref_hashes[k] = None;
+                        }
+                        if phys_visible[k] && phys_hashes[k] != 0 {
+                            self.dock_ref_hashes[k] = Some(phys_hashes[k]);
+                        }
+                    } else {
+                        self.dock_initial_phys[k] = None;
+                        self.dock_ref_hashes[k] = None;
+                    }
+                }
+            } else {
+                // 9..=12 张手牌：明日方舟底栏严格按费用降序右对齐（p=0 最高费，p=n_vis-1 最低费）；
+                // 将 8 个预设逻辑槽位按 cost 降序均匀映射到 [0..=n_vis-1]，确保最左端低费开局干员始终可见。
+                let mut cost_order = [0usize; V7_SQUAD_SLOTS];
+                for (i, slot) in cost_order.iter_mut().enumerate() {
+                    *slot = i;
+                }
+                cost_order.sort_by(|&a, &b| {
+                    let ca = self.squad_presets.get(a).map_or(0.0, |op| op.cost);
+                    let cb = self.squad_presets.get(b).map_or(0.0, |op| op.cost);
+                    cb.total_cmp(&ca).then_with(|| a.cmp(&b))
+                });
+                let span = n_vis - 1;
+                for (rank, &logical_k) in cost_order.iter().enumerate() {
+                    let phys_p = ((rank * span + 3) / 7).min(span);
+                    let target = Some(phys_p as u8);
+                    if self.dock_initial_phys[logical_k] != target {
+                        self.dock_initial_phys[logical_k] = target;
+                        self.dock_ref_hashes[logical_k] = None;
+                    }
+                    if phys_visible[phys_p] && phys_hashes[phys_p] != 0 {
+                        self.dock_ref_hashes[logical_k] = Some(phys_hashes[phys_p]);
+                    }
                 }
             }
         }
 
-        // 1-to-1 最小汉明距离匹配：将未部署（含在途待确认）的逻辑槽位映射至当前物理卡槽位置
+        // 1-to-1 最小汉明距离匹配：将未部署（含在途待确认）的逻辑槽位映射至当前物理卡槽位置（覆盖全 12 卡槽）
         self.logical_to_physical_dock.fill(None);
         let mut dock_deployable = [false; V7_SQUAD_SLOTS];
-        let mut phys_taken = [false; V7_SQUAD_SLOTS];
+        let mut phys_taken = [false; MAX_PHYS_DOCK_SLOTS];
         let has_any_ref = self.dock_ref_hashes.iter().any(Option::is_some);
 
         if has_any_ref && (deployed_count > 0 || pending_deploy_slot.is_some()) {
-            // 贪心按最小汉明距离配对（同距离优先 p == k 或向右平移 p < k）
-            for _ in 0..dock_slots {
+            // 贪心按最小汉明距离配对（同距离优先 p == init_p 或向右平移 p < init_p）
+            for _ in 0..V7_SQUAD_SLOTS {
                 let mut best: Option<(u32, usize, usize)> = None;
-                for k in 0..dock_slots {
+                for k in 0..V7_SQUAD_SLOTS {
                     if self.logical_to_physical_dock[k].is_some()
                         || self.deployed_slots_obs[k].is_some()
                     {
@@ -1080,7 +1148,8 @@ impl BattleStateEstimator {
                     let Some(ref_h) = self.dock_ref_hashes[k] else {
                         continue;
                     };
-                    for p in 0..dock_slots {
+                    let init_p = self.dock_initial_phys[k].unwrap_or(k as u8) as usize;
+                    for p in 0..max_phys {
                         if phys_taken[p] || !phys_visible[p] || phys_hashes[p] == 0 {
                             continue;
                         }
@@ -1088,8 +1157,15 @@ impl BattleStateEstimator {
                         if dist > DOCK_DHASH_MAX_HAMMING {
                             continue;
                         }
-                        // 方舟卡槽只向右（下标减小）补位，给 p > k 轻微惩罚避免错配
-                        let score = dist * 4 + if p == k { 0 } else if p < k { 1 } else { 3 };
+                        // 方舟卡槽只向右（下标减小）补位，相对初始锚点 init_p 给 p > init_p 轻微惩罚避免错配
+                        let score = dist * 4
+                            + if p == init_p {
+                                0
+                            } else if p < init_p {
+                                1
+                            } else {
+                                3
+                            };
                         if best.map_or(true, |(b_score, _, _)| score < b_score) {
                             best = Some((score, k, p));
                         }
@@ -1098,22 +1174,30 @@ impl BattleStateEstimator {
                 let Some((_, bk, bp)) = best else {
                     break;
                 };
+                let init_p = self.dock_initial_phys[bk].unwrap_or(bk as u8) as usize;
                 self.logical_to_physical_dock[bk] = Some(bp as u8);
                 phys_taken[bp] = true;
                 dock_deployable[bk] = phys_deployable[bp];
-                if bk != bp {
+                if bp != init_p {
                     self.dock_remap_hits = self.dock_remap_hits.saturating_add(1);
                 }
             }
         } else {
-            // 开局尚未部署或无参考哈希（如合成单色帧）时使用恒等映射
-            for k in 0..dock_slots {
-                if self.deployed_slots_obs[k].is_none()
+            // 开局尚未部署或无参考哈希（如合成单色帧）时使用初始物理锚点映射
+            for k in 0..V7_SQUAD_SLOTS {
+                let Some(init_p) = self.dock_initial_phys[k]
+                    .map(|p| p as usize)
+                    .or_else(|| (k < dock_slots).then_some(k))
+                else {
+                    continue;
+                };
+                if init_p < max_phys
+                    && self.deployed_slots_obs[k].is_none()
                     && pending_deploy_slot != Some(k as u8)
-                    && phys_visible[k]
+                    && phys_visible[init_p]
                 {
-                    self.logical_to_physical_dock[k] = Some(k as u8);
-                    dock_deployable[k] = phys_deployable[k];
+                    self.logical_to_physical_dock[k] = Some(init_p as u8);
+                    dock_deployable[k] = phys_deployable[init_p];
                 }
             }
         }
@@ -1350,6 +1434,7 @@ impl BattleStateEstimator {
                 active_enemies,
                 &dock_deployable,
                 pending_deploy_slot,
+                deploy_cooldown_mask,
             );
             return CombatObsView::V11(&self.v11_batch);
         }
@@ -1493,7 +1578,8 @@ impl BattleStateEstimator {
             let tracked_tile = self.deployed_slots_obs[k];
             let deployed = tracked_tile.is_some();
             let in_flight = pending_deploy_slot == Some(k as u8);
-            let ready = !deployed && !in_flight && dock_deployable[k];
+            // 部署失误退避冷却期直接清零 ready/mask_slot[0,k]，促使策略在下一决策步立即换选其他有效干员
+            let ready = !deployed && !in_flight && !deploy_cooldown_mask[k] && dock_deployable[k];
 
             // 部署掩码：仅当卡槽亮起、费用足够且未达部署上限时放行合法空地格
             if ready && self.dp_est >= op.cost && deployed_count < deploy_limit {
@@ -1747,6 +1833,7 @@ impl BattleStateEstimator {
         active_enemies: usize,
         dock_deployable: &[bool; V7_SQUAD_SLOTS],
         pending_deploy_slot: Option<u8>,
+        deploy_cooldown_mask: &[bool; V7_SQUAD_SLOTS],
     ) {
         // 1) 重置动态栅格并恢复静态地形通道（ch0..6, ch26..28, ch31 Try-2 fail heatmap）
         self.v11_batch.grid.fill(0.0);
@@ -1942,7 +2029,8 @@ impl BattleStateEstimator {
             let tracked_tile = self.deployed_slots_obs[k];
             let deployed = tracked_tile.is_some();
             let in_flight = pending_deploy_slot == Some(k as u8);
-            let ready = !deployed && !in_flight && dock_deployable[k];
+            // 部署失误退避冷却期直接清零 ready/mask_slot[0,k]，促使策略在下一决策步立即换选其他有效干员
+            let ready = !deployed && !in_flight && !deploy_cooldown_mask[k] && dock_deployable[k];
 
             if ready && self.dp_est >= op.cost && deployed_count < deploy_limit {
                 let mut any_tile = false;
@@ -2606,6 +2694,7 @@ fn sample_rect_max_luma(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::combat::geometry::dock_slot_box;
     use crate::combat::stage::{BuildableKind, RowOrigin, StageTilePreset};
 
     fn synthetic_1_7_json() -> String {
@@ -2949,6 +3038,7 @@ mod tests {
                 Some(25.0),
                 &[],
                 None,
+                &[false; V7_SQUAD_SLOTS],
                 false,
             ),
             CombatObsView::None
@@ -3025,6 +3115,7 @@ mod tests {
             Some(25.0),
             &tracked,
             None,
+            &[false; V7_SQUAD_SLOTS],
             true,
         ) else {
             panic!("expected CombatObsView::V11");
@@ -3116,6 +3207,7 @@ mod tests {
             Some(25.0),
             &tracked,
             None,
+            &[false; V7_SQUAD_SLOTS],
             true,
         ) else {
             panic!("expected V11");
@@ -3141,6 +3233,7 @@ mod tests {
             Some(25.0),
             &[],
             None,
+            &[false; V7_SQUAD_SLOTS],
             true,
         ) else {
             panic!("expected V11");
@@ -3183,7 +3276,20 @@ mod tests {
         let mut frame = vec![32u8; stride * (h as usize)];
 
         // 预热建立投影表并在 (3, 7) 记录阵亡事件切入 Try-2（生成 fail_heatmap）
-        let _ = est.update_from_frame_versioned(&frame, w, h, stride, &layout, &dock, 0.25, Some(30.0), &[], None, false);
+        let _ = est.update_from_frame_versioned(
+            &frame,
+            w,
+            h,
+            stride,
+            &layout,
+            &dock,
+            0.25,
+            Some(30.0),
+            &[],
+            None,
+            &[false; V7_SQUAD_SLOTS],
+            false,
+        );
         let proj = est.tile_projection().unwrap();
         est.record_op_died_slot(0, 3, 7);
         est.reset_for_trial(false);
@@ -3210,7 +3316,18 @@ mod tests {
         });
 
         let CombatObsView::V11(b) = est.update_from_frame_versioned(
-            &frame, w, h, stride, &layout, &dock, 0.25, Some(30.0), &tracked, None, true,
+            &frame,
+            w,
+            h,
+            stride,
+            &layout,
+            &dock,
+            0.25,
+            Some(30.0),
+            &tracked,
+            None,
+            &[false; V7_SQUAD_SLOTS],
+            true,
         ) else {
             panic!("expected V11");
         };
@@ -3234,5 +3351,194 @@ mod tests {
         // slot 6 (skill_range_all=true) dim 8 == 1.0 (64)，且 dim 9 汇总全图 fail_heatmap (> 0)
         assert_eq!(s6_d8, quant_dir_bias_u8(1.0));
         assert!(s6_d9 > 0, "skill_range_all must sum global prev_fail_heatmap");
+    }
+
+    /// 构造高区分度合成干员卡片（12 种正交明暗图案，保证任意两张卡片 64-bit dHash 汉明距离远大于 20）。
+    fn paint_distinct_card(
+        buf: &mut [u8],
+        w: u32,
+        h: u32,
+        stride: usize,
+        layout: &ScreenLayout,
+        dock: &DockSpec,
+        phys_slot: u8,
+        card_id: u8,
+    ) {
+        let rect = dock_slot_box_phys(layout, dock, phys_slot)
+            .unwrap_or_else(|| panic!("phys_slot {phys_slot} out of bounds"));
+        let x0 = (rect.x0 * w as f32).floor() as usize;
+        let y0 = (rect.y0 * h as f32).floor() as usize;
+        let x1 = ((rect.x1 * w as f32).ceil() as usize).min(w as usize);
+        let y1 = ((rect.y1 * h as f32).ceil() as usize).min(h as usize);
+        let cw = (x1 - x0).max(1);
+        let ch = (y1 - y0).max(1);
+        // 用黄金比例哈希伪随机 6×6 块矩阵，为 12 张卡生成互不正交的高对比立绘纹理
+        let mut seed = (card_id as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut cells = [[0u8; 6]; 6];
+        for row in &mut cells {
+            for cell in row {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *cell = if (seed >> 63) == 1 { 235 } else { 35 };
+            }
+        }
+        for y in y0..y1 {
+            let row = y * stride;
+            let gy = (((y - y0) * 6) / ch).min(5);
+            for x in x0..x1 {
+                let gx = (((x - x0) * 6) / cw).min(5);
+                let in_badge = (x - x0) * 2 >= cw && (y - y0) * 3 <= ch;
+                let px = if in_badge {
+                    [250, 250, 250, 255]
+                } else {
+                    let v = cells[gy][gx];
+                    [v, v.saturating_sub(10), 255u8.saturating_sub(v / 2), 255]
+                };
+                let off = row + x * 4;
+                buf[off..off + 4].copy_from_slice(&px);
+            }
+        }
+    }
+
+    #[test]
+    fn dock_scanner_11_card_cost_rank_mapping_and_rightward_shift() {
+        let mut est = BattleStateEstimator::new();
+        est.load_stage_preset(&synthetic_1_7_json()).unwrap();
+        let w = 1200u32;
+        let h = 540u32; // 严格 20:9（等价 2400×1080 缩放 0.5×），容纳全部 12 张物理卡槽
+        let stride = (w as usize) * 4;
+        let layout = ScreenLayout::new(w, h).unwrap();
+        let dock = DockSpec::default();
+
+        // t=0: 绘制 11 张右对齐手牌（p=0 最高费 -> p=10 最低费开局干员）
+        let mut frame0 = vec![24u8; stride * (h as usize)];
+        for p in 0..11u8 {
+            paint_distinct_card(&mut frame0, w, h, stride, &layout, &dock, p, p);
+        }
+        let _ = est
+            .update_from_frame(&frame0, w, h, stride, &layout, &dock, 0.25, Some(25.0), &[], None)
+            .unwrap();
+        assert_eq!(est.stats().detected_dock_count, 11);
+
+        // standard_8op_defaults 按 cost 降序：
+        // rank 0: slot 4 (defender, 21) -> p=0
+        // rank 1: slot 2 (caster, 20)   -> p=1
+        // rank 2: slot 3 (guard, 18)    -> p=3
+        // rank 3: slot 5 (medic, 18)    -> p=4
+        // rank 4: slot 6 (supporter, 15)-> p=6
+        // rank 5: slot 1 (sniper, 13)   -> p=7
+        // rank 6: slot 0 (vanguard, 10) -> p=9
+        // rank 7: slot 7 (specialist, 8)-> p=10
+        let map0 = est.logical_to_physical_dock();
+        assert_eq!(map0[4], Some(0), "highest-cost defender must anchor at p=0");
+        assert_eq!(map0[2], Some(1));
+        assert_eq!(map0[3], Some(3));
+        assert_eq!(map0[5], Some(4));
+        assert_eq!(map0[6], Some(6));
+        assert_eq!(map0[1], Some(7));
+        assert_eq!(map0[0], Some(9), "vanguard must anchor near leftmost cheap openers");
+        assert_eq!(map0[7], Some(10), "lowest-cost specialist must anchor at leftmost p=10");
+
+        // t=1: 部署最右侧 slot 4 (原 p=0)，其余 10 张卡整体向右移动 1 格（原 p=10 移至 p=9，原 p=9 移至 p=8）
+        let mut frame1 = vec![24u8; stride * (h as usize)];
+        for new_p in 0..10u8 {
+            let orig_card = new_p + 1;
+            paint_distinct_card(&mut frame1, w, h, stride, &layout, &dock, new_p, orig_card);
+        }
+        let mut tracked = [None; V7_SQUAD_SLOTS];
+        tracked[4] = Some(TrackedDeploy {
+            row: 3,
+            col: 5,
+            dir: CombatDirection::Right,
+            deploy_seq: 1,
+        });
+        let _ = est
+            .update_from_frame(
+                &frame1,
+                w,
+                h,
+                stride,
+                &layout,
+                &dock,
+                0.25,
+                Some(10.0),
+                &tracked,
+                None,
+            )
+            .unwrap();
+        let map1 = est.logical_to_physical_dock();
+        assert_eq!(est.stats().detected_dock_count, 10);
+        assert_eq!(map1[4], None, "deployed slot 4 must leave dock");
+        assert_eq!(map1[7], Some(9), "specialist must track rightward shift p=10 -> p=9");
+        assert_eq!(map1[0], Some(8), "vanguard must track rightward shift p=9 -> p=8");
+        assert_eq!(map1[2], Some(0), "caster must track rightward shift p=1 -> p=0");
+        assert!(est.stats().dock_remap_hits >= 7);
+    }
+
+    #[test]
+    fn dock_scanner_8_card_preserves_identity_mapping() {
+        let mut est = BattleStateEstimator::new();
+        est.load_stage_preset(&synthetic_1_7_json()).unwrap();
+        let w = 1200u32;
+        let h = 540u32;
+        let stride = (w as usize) * 4;
+        let layout = ScreenLayout::new(w, h).unwrap();
+        let dock = DockSpec::default();
+
+        let mut frame = vec![24u8; stride * (h as usize)];
+        for p in 0..8u8 {
+            paint_distinct_card(&mut frame, w, h, stride, &layout, &dock, p, p);
+        }
+        let _ = est
+            .update_from_frame(&frame, w, h, stride, &layout, &dock, 0.25, Some(25.0), &[], None)
+            .unwrap();
+        assert_eq!(est.stats().detected_dock_count, 8);
+        let map = est.logical_to_physical_dock();
+        for k in 0..V7_SQUAD_SLOTS {
+            assert_eq!(map[k], Some(k as u8), "8-card dock must keep exact 1:1 k->k mapping");
+        }
+    }
+
+    #[test]
+    fn deploy_cooldown_mask_zeroes_v7_and_v11_deploy_masks() {
+        let w = 640u32;
+        let h = 360u32;
+        let stride = (w as usize) * 4;
+        let layout = ScreenLayout::new(w, h).unwrap();
+        let dock = DockSpec::default();
+        let mut frame = vec![32u8; stride * (h as usize)];
+        paint_rect(&mut frame, w, h, stride, dock_slot_box(&layout, &dock, 0).unwrap(), [240, 225, 200, 255]);
+        paint_rect(&mut frame, w, h, stride, dock_slot_box(&layout, &dock, 1).unwrap(), [240, 225, 200, 255]);
+
+        let mut cooldown = [false; V7_SQUAD_SLOTS];
+        cooldown[0] = true;
+
+        // V7 验证：slot 0 处于失误退避冷却 -> mask_slot[0, 0] 与 mask_tile[0, :] 必须全 0，slot 1 保持 1.0
+        let mut est_v7 = BattleStateEstimator::new();
+        est_v7.load_stage_preset(&synthetic_1_7_json()).unwrap();
+        let CombatObsView::V7(b7) = est_v7.update_from_frame_versioned(
+            &frame, w, h, stride, &layout, &dock, 0.25, Some(30.0), &[], None, &cooldown, true,
+        ) else {
+            panic!("expected V7");
+        };
+        assert_eq!(b7.mask_slot[0], 0.0);
+        assert!(b7.mask_tile[0..V7_TILES_PAD].iter().all(|&v| v == 0.0));
+        assert_eq!(b7.mask_slot[1], 1.0);
+        assert!(b7.mask_tile[V7_TILES_PAD..2 * V7_TILES_PAD].iter().any(|&v| v > 0.5));
+
+        // V11 验证：同上
+        let mut est_v11 = BattleStateEstimator::new();
+        est_v11.set_model_version(CombatModelVersion::V11);
+        est_v11.load_stage_preset(&synthetic_1_7_json()).unwrap();
+        let CombatObsView::V11(b11) = est_v11.update_from_frame_versioned(
+            &frame, w, h, stride, &layout, &dock, 0.25, Some(30.0), &[], None, &cooldown, true,
+        ) else {
+            panic!("expected V11");
+        };
+        assert_eq!(b11.mask_slot[0], 0.0);
+        assert!(b11.mask_tile[0..V7_TILES_PAD].iter().all(|&v| v == 0.0));
+        assert_eq!(b11.mask_slot[1], 1.0);
+        assert!(b11.mask_tile[V7_TILES_PAD..2 * V7_TILES_PAD].iter().any(|&v| v > 0.5));
     }
 }

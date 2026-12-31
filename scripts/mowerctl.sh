@@ -57,13 +57,13 @@ EXT="/sdcard/Android/data/$PKG/files"
 
 bc() { "${A[@]}" shell am broadcast -n "$RECV" -a "$CTRL" "$@" >/dev/null; }
 
-# 按 uiautomator 里的文本/描述点中心（弹窗与系统选单只能靠 UI 操作）
+# 按 uiautomator 里的文本/描述点中心（支持子串匹配，兼容带 ▶ 前缀的粗野主义主按钮）
 tap_node() {
   local attr="$1" val="$2" file=/sdcard/mowerctl_ui.xml
   "${A[@]}" shell uiautomator dump "$file" >/dev/null 2>&1
   local b
   b=$("${A[@]}" shell cat "$file" 2>/dev/null | tr '>' '\n' \
-      | grep "$attr=\"$val\"" | grep -o 'bounds="\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]"' | tail -1)
+      | grep -E "$attr=\"[^\"]*$val[^\"]*\"" | grep -o 'bounds="\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]"' | tail -1)
   [ -n "$b" ] || return 1
   local x1 y1 x2 y2
   x1=$(echo "$b" | grep -oE '[0-9]+' | sed -n 1p)
@@ -177,15 +177,15 @@ case "$cmd" in
     echo "[2/4] 点开始（日常/作战预演/作战接管主按钮）"
     tap_node text "开始除草" || tap_node text "启动预演" || tap_node text "启动接管" || tap_node text "开始预演（不点屏）" || tap_node text "接管作战" || tap_node text "开始捕获"
     sleep 3
-    echo "[3/4] 授权弹窗：选「共享一个应用」→ 下一步"
-    "${A[@]}" shell input tap 784 1844
-    sleep 2
-    tap_node text "共享一个应用"
-    sleep 2
-    tap_node resource-id "android:id/button1"
+    echo "[3/4] 授权弹窗：选「共享一个应用」→ 下一步（兼容横竖屏）"
+    tap_node text "共享整个屏幕" || tap_node text "单个应用" || tap_node text "整个屏幕" || "${A[@]}" shell input tap 784 1844
+    sleep 1.5
+    tap_node text "共享一个应用" || true
+    sleep 1.5
+    tap_node resource-id "android:id/button1" || tap_node text "立即开始" || tap_node text "开始" || true
     sleep 3
     echo "[4/4] 选捕获目标：明日方舟"
-    tap_node content-desc "明日方舟"
+    tap_node content-desc "明日方舟" || tap_node text "明日方舟" || true
     sleep 8
     bc --es cmd status; sleep 0.6
     "${A[@]}" shell logcat -d -s Mower:I | grep "status:" | tail -1 ;;

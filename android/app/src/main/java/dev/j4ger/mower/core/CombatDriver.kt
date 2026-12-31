@@ -117,17 +117,18 @@ class CombatDriver(
             if (canTryOrt && ortModelPath != null) {
                 val ortLibPath = OrtRuntimeLoader.resolveLibPath(context)
                 created = try {
-                    label = "v7 INT8"
-                    CombatSession.newOrt(
+                    val s = CombatSession.newOrt(
                         ortLibPath = ortLibPath,
                         modelPath = ortModelPath,
                         config = targetCfg,
                     )
+                    label = formatBackendLabel(s.telemetry().backendName, "ORT INT8")
+                    s
                 } catch (e: CombatException.ModelLoadFailed) {
                     // 仅对明确模型加载损坏记入黑名单，InitFailed 等环境瞬态异常允许后续重试
                     lastFailedOrtKey = ortFileKey
                     Log.e(TAG, "CombatSession.newOrt 模型文件加载失败，降级为 Demo 预演: ${e.message}")
-                    RuntimeBus.log("v7 模型损坏或格式不兼容（${e.v1}），已降级为演示预演")
+                    RuntimeBus.log("作战模型损坏或格式不兼容（${e.v1}），已降级为演示预演")
                     currentExecMode = CombatExecMode.DRY_RUN
                     if (prevExec == CombatExecMode.TAKEOVER) cancelReason = "ort_fallback_to_demo"
                     RuntimeBus.update {
@@ -139,7 +140,7 @@ class CombatDriver(
                     null
                 } catch (e: Throwable) {
                     Log.e(TAG, "CombatSession.newOrt 初始化失败，降级为 Demo 预演: ${e.message}")
-                    RuntimeBus.log("v7 ORT 初始化失败（${e.message}），已安全降级为演示预演")
+                    RuntimeBus.log("作战 ORT 初始化失败（${e.message}），已安全降级为演示预演")
                     currentExecMode = CombatExecMode.DRY_RUN
                     if (prevExec == CombatExecMode.TAKEOVER) cancelReason = "ort_fallback_to_demo"
                     RuntimeBus.update {
@@ -319,9 +320,9 @@ class CombatDriver(
     /**
      * 处理单帧紧排 RGBA 图像：
      * - 外部高危信号直接 1 帧致命熔断；
-     * - `TAKEOVER` 模式严格门控于 `inBattle == true`（`battle_running`）：非战斗界面绝不注入触控，
-     *   离开战斗边沿立即取消在途手势，重入战斗边沿调用 `resync(resetMemory = false)` 推进多试次记忆；
-     * - `DRY_RUN` 模式保留全界面预演能力，方便在任何画面验证幽灵覆层与坐标对齐。
+     * - `DRY_RUN` 与 `TAKEOVER` 均严格门控于 `inBattle == true`（`battle_running`）：
+     *   非战斗界面（编队/关卡详情/结算）不步进 GRU、不画幽灵覆层、绝不盲点；
+     *   首次入战边沿 `resync(resetMemory = true)` 清零干净开局，后续重入 `resync(false)` 保留多试次记忆。
      */
     fun onFrame(
         rgba: ByteArray,
@@ -338,10 +339,10 @@ class CombatDriver(
         }
 
         val stateSnapshot = RuntimeBus.state.value
-        val isTakeoverUi = stateSnapshot.combatExecMode == CombatExecMode.TAKEOVER
+        val isDryRunUi = stateSnapshot.combatExecMode != CombatExecMode.TAKEOVER
 
-        // TAKEOVER 严禁在非 battle_running 界面盲点：离战即取消手势并进入安全等待态
-        if (isTakeoverUi && !inBattle) {
+        // 无论 DRY_RUN 还是 TAKEOVER，非 battle_running 界面均不步进 GRU、不画菜单幽灵框
+        if (!inBattle) {
             val leftBattleEdge = wasInBattle
             wasInBattle = false
             if (leftBattleEdge) {
@@ -357,7 +358,7 @@ class CombatDriver(
             RuntimeBus.updateCombatHud { cur ->
                 CombatHudState(
                     active = true,
-                    dryRun = false,
+                    dryRun = isDryRunUi,
                     backendTag = backendTag,
                     fps = cur.fps,
                     latencyMs = 0f,
@@ -378,13 +379,14 @@ class CombatDriver(
         rwLock.readLock().withLock {
             if (closed) return
             val s = session ?: return
-            // 重新进入 battle_running 边沿：保留 h_mem 推进 trial_idx，清零旧 FPS/冷却基线
+            // 进入 battle_running 边沿：首次入战强制清零基线与 h_mem，后续重入保留 h_mem 推进 trial_idx
             if (inBattle && !wasInBattle) {
                 wasInBattle = true
                 if (hasEnteredBattleOnce) {
                     s.resync(false)
                 } else {
                     hasEnteredBattleOnce = true
+                    s.resync(true)
                 }
             }
             snapshotBackend = backendTag
@@ -517,6 +519,16 @@ class CombatDriver(
             CombatExecMode.TAKEOVER -> CombatMode.ACTIVE_CONTROL
         }
 
+        private fun formatBackendLabel(backendName: String, fallback: String): String = when {
+            backendName.contains("ort-v11", ignoreCase = true) ->
+                if (backendName.contains("vobs", ignoreCase = true)) "V11 INT8·LCB" else "V11 INT8"
+            backendName.contains("ort-v7", ignoreCase = true) -> "V7 INT8"
+            backendName.contains("ort", ignoreCase = true) -> "ORT INT8"
+            backendName.contains("demo", ignoreCase = true) -> "演示模式"
+            backendName.isNotBlank() -> backendName
+            else -> fallback
+        }
+
         private fun projectDecisionToHud(
             decision: CombatDecision,
             fallbackBackendTag: String,
@@ -525,12 +537,7 @@ class CombatDriver(
         ): CombatHudState {
             val ghost = decision.ghost
             val tel = decision.telemetry
-            val displayBackend = when {
-                tel.backendName.contains("ort", ignoreCase = true) -> "v7 INT8"
-                tel.backendName.contains("demo", ignoreCase = true) -> "演示模式"
-                tel.backendName.isNotBlank() -> tel.backendName
-                else -> fallbackBackendTag
-            }
+            val displayBackend = formatBackendLabel(tel.backendName, fallbackBackendTag)
             val isDry = ghost?.dryRun ?: (execMode != CombatExecMode.TAKEOVER)
             return CombatHudState(
                 active = true,

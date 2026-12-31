@@ -29,9 +29,10 @@ pub use backend::{
 };
 pub use estimator::{BattleStateEstimator, CombatObsView, EstimatorStats, TileCoord, TrackedDeploy};
 pub use geometry::{
-    direction_drag_end, dock_slot_box, dock_slot_center, radial_retreat_point, radial_skill_point,
-    radial_target_box, resolve_tile_box, resolve_tile_center, sanitize_norm, tile_box, tile_center,
-    unity_scale, DockSpec, GridSpec, RadialSpec, ScreenLayout, TileProjectionTable,
+    direction_drag_end, dock_slot_box, dock_slot_box_phys, dock_slot_center,
+    dock_slot_center_phys, radial_retreat_point, radial_skill_point, radial_target_box,
+    resolve_tile_box, resolve_tile_center, sanitize_norm, tile_box, tile_center, unity_scale,
+    DockSpec, GridSpec, RadialSpec, ScreenLayout, TileProjectionTable, MAX_PHYS_DOCK_SLOTS,
 };
 pub use session::{
     default_combat_config, CombatSession, IntentToGesturePlanner, PlannedFrame, MIN_COOLDOWN_MS,

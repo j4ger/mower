@@ -56,7 +56,7 @@ object CombatModelStore {
             return ProbeResult(
                 status = CombatModelStatus.V7_INT8_READY,
                 modelPath = file.absolutePath,
-                summary = "v7 INT8 · ${formatSize(file.length())}$suffix",
+                summary = "作战 INT8 · ${formatSize(file.length())}$suffix",
             )
         }
         return ProbeResult(
@@ -116,7 +116,7 @@ object CombatModelStore {
         val result = ProbeResult(
             status = CombatModelStatus.V7_INT8_READY,
             modelPath = dstFile.absolutePath,
-            summary = "v7 INT8 · ${formatSize(totalBytes)}",
+            summary = "作战 INT8 · ${formatSize(totalBytes)}",
         )
         RuntimeBus.update {
             it.copy(

@@ -313,7 +313,7 @@ private fun ModelPackStatusCard(
 ) {
     val swiss = SwissTokens.current
     val (statusTitle, badgeText, badgeBg, badgeFg) = when (state.combatModelStatus) {
-        CombatModelStatus.V7_INT8_READY -> Quad("V7 INT8", "就绪", swiss.acid, swiss.onAcid)
+        CombatModelStatus.V7_INT8_READY -> Quad("ONNX INT8", "就绪", swiss.acid, swiss.onAcid)
         CombatModelStatus.DEMO_MOCK -> Quad(
             "演示模式",
             "演示",

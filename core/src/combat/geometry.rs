@@ -107,6 +107,9 @@ impl GridSpec {
     }
 }
 
+/// 底部右锚定待部署物理卡槽最大扫描数（明日方舟编队上限 12 人，高费居右 `p=0`、低费居左 `p=N-1`）。
+pub const MAX_PHYS_DOCK_SLOTS: usize = 12;
+
 /// 底部待部署干员槽位规格（右边缘锚定，全部尺寸以 Unity 短边尺度 `s` 为单位）。
 ///
 /// 为什么从右向左编号 `0..slot_count`：
@@ -669,6 +672,80 @@ pub fn dock_slot_box(
     }
 }
 
+/// 计算物理右锚定待部署槽位 `phys_slot`（`0..MAX_PHYS_DOCK_SLOTS`）的归一化中心点。
+///
+/// 为什么独立于 `dock_slot_center` 提供物理槽位版本：
+/// - 既有 `dock_slot_center` 以 `dock.slot_count`（默认 8）作为边界检查，保持 V7/V11 逻辑槽位测试语义不变；
+/// - 真机 9~12 人编队时低费先锋/狙击/快活位于 `phys_slot = 8..11`，需在有效视口左右边界内安全扩展至 12 槽，
+///   并在 4:3/竖屏超出屏幕左缘时自动返回 `None` 停止扫描。
+pub fn dock_slot_center_phys(
+    layout: &ScreenLayout,
+    dock: &DockSpec,
+    phys_slot: u8,
+) -> Option<(f32, f32)> {
+    dock.validate().ok()?;
+    if (phys_slot as usize) >= MAX_PHYS_DOCK_SLOTS {
+        return None;
+    }
+    let s = layout.scale;
+    let act_left = layout.act_x0 as f32;
+    let act_right = (layout.act_x0 + layout.act_w) as f32;
+    let act_bottom = (layout.act_y0 + layout.act_h) as f32;
+    let step_s = dock.slot_width_s + dock.slot_gap_s;
+    let right_px = act_right - (dock.right_margin_s + phys_slot as f32 * step_s) * s;
+    let left_px = right_px - dock.slot_width_s * s;
+    if !left_px.is_finite()
+        || !right_px.is_finite()
+        || left_px < act_left - 1.0
+        || right_px > act_right + 1.0
+    {
+        return None;
+    }
+    let cx = right_px - 0.5 * dock.slot_width_s * s;
+    let cy = act_bottom - dock.bottom_center_s * s;
+    let (nx, ny) = layout.px_to_norm(cx, cy);
+    sanitize_norm(nx, ny)
+}
+
+/// 计算物理右锚定待部署槽位 `phys_slot`（`0..MAX_PHYS_DOCK_SLOTS`）的归一化矩形框。
+pub fn dock_slot_box_phys(
+    layout: &ScreenLayout,
+    dock: &DockSpec,
+    phys_slot: u8,
+) -> Option<NormRect> {
+    dock.validate().ok()?;
+    if (phys_slot as usize) >= MAX_PHYS_DOCK_SLOTS {
+        return None;
+    }
+    let s = layout.scale;
+    let act_left = layout.act_x0 as f32;
+    let act_right = (layout.act_x0 + layout.act_w) as f32;
+    let act_bottom = (layout.act_y0 + layout.act_h) as f32;
+    let step_s = dock.slot_width_s + dock.slot_gap_s;
+    let right_px = act_right - (dock.right_margin_s + phys_slot as f32 * step_s) * s;
+    let left_px = right_px - dock.slot_width_s * s;
+    if !left_px.is_finite()
+        || !right_px.is_finite()
+        || left_px < act_left - 1.0
+        || right_px > act_right + 1.0
+    {
+        return None;
+    }
+    let left_clamped = left_px.max(act_left);
+    let right_clamped = right_px.min(act_right);
+    let cy = act_bottom - dock.bottom_center_s * s;
+    let half_h = 0.5 * dock.slot_height_s * s;
+    let (x0, y0) = layout.px_to_norm(left_clamped, cy - half_h);
+    let (x1, y1) = layout.px_to_norm(right_clamped, cy + half_h);
+    let (x0, y0) = sanitize_norm(x0, y0)?;
+    let (x1, y1) = sanitize_norm(x1, y1)?;
+    if x0 < x1 && y0 < y1 {
+        Some(NormRect { x0, y0, x1, y1 })
+    } else {
+        None
+    }
+}
+
 /// 在给定已校验格点中心的基础上叠加 Unity `s` 偏移，并对边缘格点收敛至安全触控边界内。
 ///
 /// 为什么必须在 `.clamp()` 之前显式检查 `is_finite()`：
@@ -925,6 +1002,53 @@ mod tests {
                     .is_none()
             );
             assert!(radial_target_box(&bad_layout, &radial, (0.5, 0.5)).is_none());
+        }
+    }
+
+    #[test]
+    fn dock_slot_phys_scans_up_to_12_cards_and_clamps_narrow_aspects() {
+        let dock = DockSpec::default();
+        assert_eq!(dock.slot_count, 8);
+
+        // 20:9 真机（2400×1080）：全部 12 张物理卡槽必须位于画面内且严格自右向左单调递减
+        let wide = ScreenLayout::new(2400, 1080).unwrap();
+        let mut prev_cx = 2.0f32;
+        for p in 0..MAX_PHYS_DOCK_SLOTS as u8 {
+            let (cx, cy) = dock_slot_center_phys(&wide, &dock, p)
+                .unwrap_or_else(|| panic!("2400x1080 phys slot {p} center must be Some"));
+            let bx = dock_slot_box_phys(&wide, &dock, p)
+                .unwrap_or_else(|| panic!("2400x1080 phys slot {p} box must be Some"));
+            assert!(cx < prev_cx, "phys slot {p} must shift strictly leftward");
+            assert!(bx.x0 < cx && cx < bx.x1);
+            assert!(bx.y0 < cy && cy < bx.y1);
+            assert!(bx.x0 >= 0.0 && bx.x1 <= 1.0);
+            if p < dock.slot_count {
+                // 0..8 必须与既有 dock_slot_box / dock_slot_center 像素完全一致
+                assert_eq!(bx, dock_slot_box(&wide, &dock, p).unwrap());
+                assert_eq!((cx, cy), dock_slot_center(&wide, &dock, p).unwrap());
+            }
+            prev_cx = cx;
+        }
+        assert!(dock_slot_box_phys(&wide, &dock, MAX_PHYS_DOCK_SLOTS as u8).is_none());
+        assert!(dock_slot_center_phys(&wide, &dock, MAX_PHYS_DOCK_SLOTS as u8).is_none());
+
+        // 4:3 平板（1600×1200）与竖屏（1080×2400）：超左边缘的高编号卡槽必须安全返回 None（绝不越界）
+        for (w, h) in [(1600u32, 1200u32), (1080, 2400)] {
+            let narrow = ScreenLayout::new(w, h).unwrap();
+            let mut valid_count = 0usize;
+            for p in 0..MAX_PHYS_DOCK_SLOTS as u8 {
+                match dock_slot_box_phys(&narrow, &dock, p) {
+                    Some(bx) => {
+                        assert!(bx.x0 >= 0.0 && bx.x1 <= 1.0);
+                        assert!(dock_slot_center_phys(&narrow, &dock, p).is_some());
+                        valid_count += 1;
+                    }
+                    None => {
+                        assert!(dock_slot_center_phys(&narrow, &dock, p).is_none());
+                    }
+                }
+            }
+            assert!(valid_count >= 8 && valid_count < MAX_PHYS_DOCK_SLOTS);
         }
     }
 }
