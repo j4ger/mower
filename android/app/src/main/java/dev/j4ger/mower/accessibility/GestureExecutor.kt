@@ -357,8 +357,12 @@ class GestureExecutor(
 
     companion object {
         private const val TAG = "Mower"
-        /** 全局手势发射冷却底线，与 Rust 规划器保持一致（双保险）。 */
-        const val MIN_COOLDOWN_MS = 500L
+        /**
+         * 端侧最小序列间隔保护底线（150ms）：
+         * 战术级冷却（>= 手势时长 + 200ms）统一由 Rust `IntentToGesturePlanner` 掌控，
+         * 避免端侧额外 500ms 静默丢弃手势造成 Rust↔Kotlin 站位与费用状态失步。
+         */
+        const val MIN_COOLDOWN_MS = 150L
 
         /** 普通动作消息共享令牌：取消时仅移除普通手势，绝不误删 1ms 防卡死抬指 Runnable。 */
         val ACTION_MSG_TOKEN = Any()

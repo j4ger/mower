@@ -1,6 +1,8 @@
 package dev.j4ger.mower
 
 import android.Manifest
+import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.Context
 import android.net.Uri
 import android.os.Build
@@ -102,6 +104,7 @@ class MainActivity : ComponentActivity() {
         }
         MowerPrefs.ensureLoaded(this)
         probeCombatModelOnLaunch()
+        handleDebugAutoStartIntent(intent)
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
             android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -135,6 +138,37 @@ class MainActivity : ComponentActivity() {
         super.onSaveInstanceState(outState)
         outState.putString(KEY_PENDING_CLIENT_PKG, pendingClient?.packageName)
         outState.putBoolean(KEY_RESUME_GUARD, resumeGuard)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDebugAutoStartIntent(intent)
+    }
+
+    /**
+     * 仅 Debug 包可用的 CLI 广播直控建流入口（由 ControlReceiver `cmd=start_capture` 触发）：
+     * 绕过对 Mower Compose UI 的坐标/uiautomator 模拟点击，直接走生产 `startFarming()` 授权链路。
+     */
+    private fun handleDebugAutoStartIntent(intent: Intent?) {
+        val isDebuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (!isDebuggable || intent == null) return
+        if (!intent.getBooleanExtra(EXTRA_DEBUG_AUTO_START, false)) return
+        intent.removeExtra(EXTRA_DEBUG_AUTO_START)
+        val pkgOverride = intent.getStringExtra(EXTRA_DEBUG_GAME_PKG)?.takeIf { it.isNotBlank() }
+        window.decorView.post {
+            val clients = GameLauncher.installed(this)
+            val chosen = if (pkgOverride != null) {
+                clients.firstOrNull { it.packageName == pkgOverride }
+            } else {
+                clients.firstOrNull()
+            }
+            if (chosen != null) {
+                selectClient(chosen)
+            } else {
+                startFarming()
+            }
+        }
     }
 
     override fun onResume() {
@@ -354,6 +388,8 @@ class MainActivity : ComponentActivity() {
         private const val MAX_ONNX_IMPORT_BYTES = 256L * 1024L * 1024L
         private const val KEY_PENDING_CLIENT_PKG = "pending_client_pkg"
         private const val KEY_RESUME_GUARD = "resume_guard"
+        const val EXTRA_DEBUG_AUTO_START = "mower_debug_auto_start"
+        const val EXTRA_DEBUG_GAME_PKG = "mower_debug_game_pkg"
 
         /** 应用级后台作用域：跨配置变更执行 SAF 文件拷贝与离线预演计算。 */
         private val appIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)

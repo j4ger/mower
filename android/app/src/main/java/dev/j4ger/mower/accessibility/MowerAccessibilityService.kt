@@ -222,6 +222,10 @@ class MowerAccessibilityService : AccessibilityService() {
         postInjectAction(0L) { dispatchTap(x, y) }
     }
 
+    /** 是否正在执行作战多步手势（供 Rust 侧识别子弹时间、跳过 bg_diff 与顺延策略步进）。 */
+    fun isCombatGestureBusy(): Boolean =
+        !destroyed && ::gestureExecutor.isInitialized && gestureExecutor.isBusy()
+
     /** 执行作战 AI 下发的多步手势序列（内含双重预演硬锁、冷却底线与防卡死抬指）。 */
     fun dispatchCombatSteps(
         steps: List<GestureStep>,
@@ -854,14 +858,18 @@ class MowerAccessibilityService : AccessibilityService() {
         }.onFailure { Log.w(TAG, "open panel failed: ${it.message}") }
     }
 
-    /** 人工触屏接管检测：在主动接管期间一旦用户手指点中屏幕任意位置，立即让权暂停并取消在途手势。 */
+    /** 人工触屏接管检测：仅在实际战斗接管期间用户点中屏幕才触发让权暂停，在编队/选关等待页点「开始行动」不误停。 */
     private fun handleOutsideHumanTouch() {
         val s = RuntimeBus.state.value
         if (!s.capturing || s.interactive) return
         if (s.workMode != WorkMode.COMBAT_AI || s.combatExecMode != CombatExecMode.TAKEOVER) return
         if (!s.combatInterruptOnTouch) return
+        val hudBadge = RuntimeBus.combatHud.value.badgeText
+        val activelyInBattle = s.lastScreen == "battle_running" ||
+            (hudBadge.isNotEmpty() && !hudBadge.startsWith("等待入战") && hudBadge != "待机" && hudBadge != "观察就绪")
+        if (!activelyInBattle) return
         if (::gestureExecutor.isInitialized && gestureExecutor.isWithinSyntheticTouchWindow()) return
-        Log.i(TAG, "ACTION_OUTSIDE detected during TAKEOVER → human interrupt")
+        Log.i(TAG, "ACTION_OUTSIDE detected during TAKEOVER battle → human interrupt")
         CaptureService.onHumanTouchInterrupt()
     }
 

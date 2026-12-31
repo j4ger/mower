@@ -3,14 +3,17 @@ package dev.j4ger.mower.input
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.util.Log
 import dev.j4ger.mower.CombatExecMode
 import dev.j4ger.mower.CombatModelStatus
+import dev.j4ger.mower.MainActivity
 import dev.j4ger.mower.MowerPrefs
 import dev.j4ger.mower.RuntimeBus
 import dev.j4ger.mower.WorkMode
 import dev.j4ger.mower.accessibility.MowerAccessibilityService
 import dev.j4ger.mower.capture.CaptureService
+import dev.j4ger.mower.core.CombatGameDataCatalog
 import dev.j4ger.mower.core.CombatModelStore
 import java.util.Locale
 
@@ -135,6 +138,28 @@ class ControlReceiver : BroadcastReceiver() {
                 MowerPrefs.saveConfig(context, RuntimeBus.state.value)
                 CaptureService.setCombatStage(stage)
                 RuntimeBus.log("CLI：切换作战关卡预设 → $stage")
+            }
+            "combat_diag" -> {
+                Log.i(TAG, "combat_diag: ${CaptureService.combatDiagSnapshot()}")
+            }
+            "combat_reload_catalog" -> {
+                CombatGameDataCatalog.invalidateCache()
+                val curStage = RuntimeBus.state.value.targetStage.ifBlank { "1-7" }
+                CaptureService.setCombatStage(curStage)
+                Log.i(TAG, "combat_reload_catalog: cache cleared, reloaded stage=$curStage")
+                RuntimeBus.log("CLI：已重载离线干员/关卡字典")
+            }
+            "start_capture" -> {
+                val isDebuggable = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+                if (!isDebuggable) return
+                val pkg = intent.getStringExtra("pkg")
+                val launch = Intent(context, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    putExtra(MainActivity.EXTRA_DEBUG_AUTO_START, true)
+                    if (!pkg.isNullOrBlank()) putExtra(MainActivity.EXTRA_DEBUG_GAME_PKG, pkg)
+                }
+                context.startActivity(launch)
+                Log.i(TAG, "start_capture: triggered MainActivity auto-start (pkg=${pkg ?: "auto"})")
             }
             "sanity" -> {
                 val v = intent.getIntExtra("value", 30)

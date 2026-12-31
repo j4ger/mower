@@ -35,9 +35,13 @@ import dev.j4ger.mower.RuntimeBus
 import dev.j4ger.mower.WorkMode
 import dev.j4ger.mower.accessibility.MowerAccessibilityService
 import dev.j4ger.mower.core.CombatDriver
+import dev.j4ger.mower.core.CombatGameDataCatalog
 import dev.j4ger.mower.core.OrtRuntimeLoader
 import uniffi.mower_core.Action
 import uniffi.mower_core.GestureStep
+import uniffi.mower_core.NamedOcrRoi
+import uniffi.mower_core.SquadCardVisualProbe
+import uniffi.mower_core.probeSquadCards
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -86,8 +90,15 @@ class CaptureService : Service() {
     private var screenOff = false
     private var targetBackgrounded = false
     private var combatFailSafeLatched = false
-    /** 战斗态短滞回计数：拖拽子弹时间暗屏/技能特效导致单帧识别为 null 时不误判离战，显式非战斗页或高危仍 1 帧即时中断。 */
+    /** 战斗态短滞回计数：技能特效/子弹时间导致单帧误判 home/null 时防重置，明确结算页或高危仍 1 帧即时退场。 */
     private var combatBattleGraceFrames = 0
+    /** 作战 AI 异步 OCR 节流状态（严格按 screen_epoch 防过期，零阻塞 4 FPS 捕获循环）。 */
+    private var lastCombatStageScanEpoch = -1L
+    private var lastCombatSquadScanEpoch = -1L
+    private var combatSquadStableFrames = 0
+    private var lastCombatDpOcrMonoMs = 0L
+    private var pendingSquadProbesEpoch = -1L
+    private var pendingSquadProbes: Map<Int, SquadCardVisualProbe> = emptyMap()
     private var surfaceAttached = false
     private var screenReceiverRegistered = false
     private var targetGamePackage: String? = null
@@ -970,14 +981,15 @@ class CaptureService : Service() {
         return state
     }
 
-    /** 构造仅运行 MowerUIEncoder 高危检测的轻量影子守卫（不启动 OCR 线程，不执行任何日常动作）。 */
+    /** 构造运行 MowerUIEncoder 高危检测 + 后台异步 PP-OCRv4 的轻量影子守卫（不执行任何日常动作）。 */
     private fun buildDangerWatchPipeline(): dev.j4ger.mower.core.PipelineDriver? {
         val modelDir = ensureUiModelDir() ?: return null
         val ortLibPath = OrtRuntimeLoader.resolveLibPath(this)
+        val ocrDir = ensureOcrModelDir()
         val driver = dev.j4ger.mower.core.PipelineDriver(
             ortLibPath = ortLibPath,
             uiModelDir = modelDir.absolutePath,
-            ocrModelDir = null,
+            ocrModelDir = ocrDir?.absolutePath,
             planJson = dev.j4ger.mower.core.PipelineDriver.buildDangerWatchPlanJson(),
             dispatch = {},
             onProgress = {},
@@ -986,7 +998,7 @@ class CaptureService : Service() {
             driver.close()
             return null
         }
-        Log.i(TAG, "Combat danger-watch UiEncoder ready")
+        Log.i(TAG, "Combat danger-watch UiEncoder ready (ocr=${ocrDir != null})")
         return driver
     }
 
@@ -1174,10 +1186,11 @@ class CaptureService : Service() {
                 dumpFrame(rgba, fw, fh, framesProcessed + 1)
             }
 
-            // 1. 实时作战 AI 路径（4.0 FPS）：复用 MowerUIEncoder 高危守卫 + 战斗态严格门控
+            // 1. 实时作战 AI 路径（4.0 FPS）：复用 MowerUIEncoder 高危守卫 + 后台异步 OCR + 双层离战滞回
             if (RuntimeBus.state.value.workMode == WorkMode.COMBAT_AI) {
                 framesProcessed++
-                val (externalDanger, detectedScreen) = dangerWatchPipeline?.probeDangerShadow(rgba, fw, fh)
+                val dw = dangerWatchPipeline
+                val (externalDanger, detectedScreen) = dw?.probeDangerShadow(rgba, fw, fh)
                     ?: (false to null)
                 if (detectedScreen != null && detectedScreen != lastReportedScreen) {
                     lastReportedScreen = detectedScreen
@@ -1185,22 +1198,36 @@ class CaptureService : Service() {
                 } else if (framesProcessed % 20L == 0L) {
                     RuntimeBus.update { it.copy(framesProcessed = framesProcessed) }
                 }
+
+                // 消费后台已完成异步 OCR 批次（关卡自动识别 / 编队 12+1 干员扫描 / 实时 DP 校准）
+                if (dw != null) {
+                    pollCombatOcrResults(dw)
+                }
+
+                val lastHudPresent = combatDriver?.isLastBattleHudPresent() == true
+                val isDefinitiveNonBattle = detectedScreen != null && detectedScreen in COMBAT_DEFINITIVE_EXIT_SCREENS
+
+                // H7 双层门控：
+                // 1) 手势门控（0 帧）：任何已知非战斗页立刻禁发手势，结算页零盲点；
+                // 2) 会话滞回：明确结算/编队页 1 帧退场；异常跳变（如技能闪光误判 home）在 battleHudPresent 为真时最多保活 4 帧。
                 val inBattle = when {
                     externalDanger -> {
                         combatBattleGraceFrames = 0
                         false
                     }
                     detectedScreen == "battle_running" -> {
-                        combatBattleGraceFrames = 2
+                        combatBattleGraceFrames = 4
                         true
+                    }
+                    isDefinitiveNonBattle -> {
+                        combatBattleGraceFrames = 0
+                        false
                     }
                     detectedScreen == null && combatBattleGraceFrames > 0 -> {
-                        // 演习模式红标/1X 按钮/子弹时间暗屏常使 UiEncoder 输出 null，保持战斗态直至识别出明确非战斗页或高危熔断
+                        // 演习模式红标/1X 按钮/子弹时间暗屏常使 UiEncoder 输出 null，保持战斗态直至明确退场或高危熔断
                         true
                     }
-                    combatBattleGraceFrames > 1 -> {
-                        // 战斗中多干员/技能特效偶发单帧误判非战斗页（如 home）：要求连续 2 帧明确非战斗页才退场，
-                        // 高危 externalDanger 仍走上方分支严格 1 帧零延迟熔断。
+                    combatBattleGraceFrames > 1 && lastHudPresent -> {
                         combatBattleGraceFrames -= 1
                         true
                     }
@@ -1209,6 +1236,12 @@ class CaptureService : Service() {
                         false
                     }
                 }
+                val allowGestures = !externalDanger && inBattle && (
+                    detectedScreen == "battle_running" ||
+                        (detectedScreen == null && lastHudPresent)
+                    )
+                val gestureBusy = MowerAccessibilityService.instance?.isCombatGestureBusy() == true
+
                 combatDriver?.onFrame(
                     rgba = rgba,
                     width = fw,
@@ -1217,7 +1250,23 @@ class CaptureService : Service() {
                     externalDanger = externalDanger,
                     inBattle = inBattle,
                     detectedScreen = detectedScreen,
+                    gestureBusy = gestureBusy,
+                    allowGestures = allowGestures,
                 )
+
+                // 低频后台提交异步 OCR（严格非阻塞，绝不拖慢 4 FPS 主循环与高危熔断）
+                if (!externalDanger && dw != null) {
+                    maybeSubmitCombatOcr(
+                        dw = dw,
+                        rgba = rgba,
+                        width = fw,
+                        height = fh,
+                        nowMonoMs = captured.monoMs,
+                        detectedScreen = detectedScreen,
+                        inBattle = inBattle,
+                        gestureBusy = gestureBusy,
+                    )
+                }
                 return
             }
 
@@ -1730,6 +1779,204 @@ class CaptureService : Service() {
         updateNotification()
     }
 
+    /** 消费后台已完成的作战异步 OCR 批次（严格匹配当前 screen_epoch，零阻塞 4 FPS 循环）。 */
+    private fun pollCombatOcrResults(dw: dev.j4ger.mower.core.PipelineDriver) {
+        val batches = dw.pollOcrBatches()
+        if (batches.isEmpty()) return
+        val curEpoch = dw.currentScreenEpoch()
+        for (batch in batches) {
+            if (batch.screenEpoch.toLong() != curEpoch) continue
+            when (batch.key) {
+                "combat_stage" -> {
+                    for (line in batch.lines) {
+                        if (line.score < 0.72f || line.text.isBlank()) continue
+                        val code = CombatGameDataCatalog.matchStageCodeFromOcr(this, line.text)
+                        if (code != null && code != combatDriver?.currentLoadedStageCode()) {
+                            Log.i(TAG, "Combat OCR auto-detected stage: $code (raw='${line.text}', score=${"%.2f".format(line.score)})")
+                            RuntimeBus.update { it.copy(targetStage = code) }
+                            combatDriver?.setStage(this, code)
+                            break
+                        }
+                    }
+                }
+                "combat_squad" -> {
+                    val probes = if (pendingSquadProbesEpoch == batch.screenEpoch.toLong()) {
+                        pendingSquadProbes
+                    } else {
+                        emptyMap()
+                    }
+                    val scanned = mutableListOf<CombatGameDataCatalog.ScannedSquadCard>()
+                    for (line in batch.lines) {
+                        val cardIdx = line.tag.removePrefix("c").toIntOrNull() ?: continue
+                        if (line.score < 0.55f || line.text.isBlank()) continue
+                        val op = CombatGameDataCatalog.matchOperator(this, line.text) ?: continue
+                        val probe = probes[cardIdx]
+                        scanned.add(
+                            CombatGameDataCatalog.ScannedSquadCard(
+                                cardIndex = cardIdx,
+                                op = op,
+                                eliteTier = probe?.eliteTier?.toInt() ?: 0,
+                                portraitDhash = probe?.portraitDhash?.toLong(),
+                                ocrScore = line.score,
+                            ),
+                        )
+                    }
+                    if (scanned.isNotEmpty()) {
+                        val stageCode = combatDriver?.currentLoadedStageCode()
+                            ?.takeIf { it.isNotEmpty() }
+                            ?: RuntimeBus.state.value.targetStage
+                        val sel = CombatGameDataCatalog.buildSmartSquadPresetsJson(this, scanned, stageCode)
+                        if (sel != null) {
+                            combatDriver?.setSquadPresets(sel.presetsJson, sel.selectedNames)
+                        }
+                        val rawPreview = batch.lines.joinToString(",") { "${it.tag}='${it.text}'" }
+                        Log.i(TAG, "Combat squad OCR matched ${scanned.size}/${batch.lines.size}: $rawPreview")
+                    } else {
+                        val preview = batch.lines.joinToString(",") { "${it.tag}='${it.text}'(${"%.2f".format(it.score)})" }
+                        Log.i(TAG, "Combat squad OCR returned 0 matched ops (lines=${batch.lines.size}): $preview")
+                    }
+                }
+                "combat_dp" -> {
+                    val line = batch.lines.firstOrNull() ?: continue
+                    if (line.score < 0.85f) continue
+                    val digits = line.text.trim()
+                    if (digits.matches(COMBAT_DP_REGEX)) {
+                        val dp = digits.toIntOrNull()
+                        if (dp != null && dp in 0..99) {
+                            combatDriver?.setOcrDpAt(dp.toFloat(), batch.capturedAtMs.toLong())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** 按界面状态与防抖节流向后台 `OcrWorker` 提交作战批 OCR（100% 非阻塞）。 */
+    private fun maybeSubmitCombatOcr(
+        dw: dev.j4ger.mower.core.PipelineDriver,
+        rgba: ByteArray,
+        width: Int,
+        height: Int,
+        nowMonoMs: Long,
+        detectedScreen: String?,
+        inBattle: Boolean,
+        gestureBusy: Boolean,
+    ) {
+        if (width <= 0 || height <= 0) return
+        val epoch = dw.currentScreenEpoch()
+
+        // 1) 关卡详情页：每 epoch 1 次自动识别关卡号并热切关卡预设
+        if (!inBattle && detectedScreen == "stage_detail" && epoch != lastCombatStageScanEpoch) {
+            val rois = buildStageCodeRois(width, height)
+            if (dw.submitOcrBatch(rgba, width, height, "combat_stage", rois, nowMonoMs)) {
+                lastCombatStageScanEpoch = epoch
+            }
+            return
+        }
+
+        // 2) 编队页：稳定 2 帧后每 epoch 1 次提交 12+1 张占用卡的 BatchRecRois + 同步采集头像 dHash/精英徽标
+        if (!inBattle && detectedScreen == "squad") {
+            combatSquadStableFrames = (combatSquadStableFrames + 1).coerceAtMost(10)
+            if (combatSquadStableFrames >= 2 && epoch != lastCombatSquadScanEpoch) {
+                val (cardBoxes, nameRois) = buildSquadCardAndNameRois(width, height)
+                val probes = runCatching {
+                    probeSquadCards(rgba, width.toUInt(), height.toUInt(), cardBoxes)
+                }.getOrDefault(emptyList())
+                val probeMap = probes.associateBy { it.index.toInt() }
+                // 仅把检测为已占用（或全部，若探针未命中）卡片送入 OCR，节省无效识别耗时
+                val activeNameRois = nameRois.filterIndexed { idx, _ ->
+                    probeMap[idx]?.occupied != false
+                }
+                if (activeNameRois.isNotEmpty() &&
+                    dw.submitOcrBatch(rgba, width, height, "combat_squad", activeNameRois, nowMonoMs)
+                ) {
+                    lastCombatSquadScanEpoch = epoch
+                    pendingSquadProbesEpoch = epoch
+                    pendingSquadProbes = probeMap
+                }
+            }
+            return
+        } else {
+            combatSquadStableFrames = 0
+        }
+
+        // 3) 战斗中（非手势子弹时间）：1 Hz 轻量单 ROI 识别右下角纯 DP 数字（避开 ◆ 图标）
+        if (inBattle && !gestureBusy && nowMonoMs - lastCombatDpOcrMonoMs >= COMBAT_DP_OCR_INTERVAL_MS) {
+            val dpRoi = buildBattleDpRoi(width, height)
+            if (dw.submitOcrBatch(rgba, width, height, "combat_dp", listOf(dpRoi), nowMonoMs)) {
+                lastCombatDpOcrMonoMs = nowMonoMs
+            }
+        }
+    }
+
+    /** Unity 16:9 居中画布坐标 -> 当前全帧归一化 X 坐标（自适应 16:9 / 19.5:9 / 20:9 / 21:9）。 */
+    private fun canvas169ToNormX(cx: Float, width: Int, height: Int): Float {
+        val w = width.toFloat().coerceAtLeast(1f)
+        val h = height.toFloat().coerceAtLeast(1f)
+        val canvasW = h * (16f / 9f)
+        val xOff = (w - canvasW) * 0.5f
+        return ((xOff + cx * canvasW) / w).coerceIn(0f, 1f)
+    }
+
+    /** 构造编队页 2×6 干员卡 + 第 13 张助战卡的完整卡盒与底部白字名字条 ROI。 */
+    private fun buildSquadCardAndNameRois(width: Int, height: Int): Pair<List<NamedOcrRoi>, List<NamedOcrRoi>> {
+        val cardBoxes = ArrayList<NamedOcrRoi>(13)
+        val nameRois = ArrayList<NamedOcrRoi>(13)
+        val cardW = 0.104f
+        val colStep = 0.12083f
+        val col0 = 0.0818f
+
+        fun addCard(idx: Int, col: Int, row: Int) {
+            val cx0 = col0 + col * colStep
+            val cx1 = cx0 + cardW
+            val cy0 = if (row == 0) 0.115f else 0.514f
+            val cy1 = if (row == 0) 0.488f else 0.888f
+            // 严格内缩避开卡片底部亮白边与上方技能框底边，确保半分辨率 540p 下 2 字/4 字白字均清晰
+            val ny0 = if (row == 0) 0.453f else 0.854f
+            val ny1 = if (row == 0) 0.483f else 0.883f
+
+            val nx0 = canvas169ToNormX(cx0, width, height)
+            val nx1 = canvas169ToNormX(cx1, width, height)
+            val nameX0 = canvas169ToNormX(cx0 + cardW * 0.20f, width, height)
+            val nameX1 = canvas169ToNormX(cx1 - cardW * 0.015f, width, height)
+
+            val tag = "c$idx"
+            cardBoxes.add(NamedOcrRoi(tag = tag, x0 = nx0, y0 = cy0, x1 = nx1, y1 = cy1))
+            nameRois.add(NamedOcrRoi(tag = tag, x0 = nameX0, y0 = ny0, x1 = nameX1, y1 = ny1))
+        }
+
+        var idx = 0
+        for (row in 0..1) {
+            for (col in 0..5) {
+                addCard(idx++, col, row)
+            }
+        }
+        // 第 13 张助战干员卡（第 7 列上行）
+        addCard(idx, 6, 0)
+        return cardBoxes to nameRois
+    }
+
+    /** 构造关卡详情页右侧标题区关卡代号 ROI（覆盖主线与资源/活动关右上角 `OPERATION X-Y`）。 */
+    private fun buildStageCodeRois(width: Int, height: Int): List<NamedOcrRoi> {
+        val w = width.toFloat().coerceAtLeast(1f)
+        val h = height.toFloat().coerceAtLeast(1f)
+        val x0 = (1f - 0.62f * (h / w)).coerceIn(0.45f, 0.78f)
+        val x1 = (1f - 0.12f * (h / w)).coerceIn(0.80f, 0.96f)
+        return listOf(
+            NamedOcrRoi(tag = "s0", x0 = x0, y0 = 0.095f, x1 = x1, y1 = 0.185f),
+            NamedOcrRoi(tag = "s1", x0 = x0, y0 = 0.18f, x1 = x1, y1 = 0.28f),
+        )
+    }
+
+    /** 构造战斗右下角纯 DP 数字框 ROI（严格避开左侧 ◆ 图标，按 rb 锚点自适应任意宽高比）。 */
+    private fun buildBattleDpRoi(width: Int, height: Int): NamedOcrRoi {
+        val w = width.toFloat().coerceAtLeast(1f)
+        val h = height.toFloat().coerceAtLeast(1f)
+        val x0 = (1f - 0.105f * (h / w)).coerceIn(0.82f, 0.97f)
+        val x1 = (1f - 0.012f * (h / w)).coerceIn(0.92f, 0.998f)
+        return NamedOcrRoi(tag = "dp", x0 = x0, y0 = 0.682f, x1 = x1, y1 = 0.752f)
+    }
+
     /** 防呆：面板忘收 10 分钟自动恢复（plan §4.2）。 */
     private fun scheduleAutoResume() {
         cancelAutoResume()
@@ -1783,6 +2030,19 @@ class CaptureService : Service() {
         private const val FG_FALLBACK_PROBE_MS = 2_000L
         private const val ORIENTATION_SETTLE_MS = 1500L  // 等待游戏完成横屏切换
         private const val AUTO_RESUME_MS = 10 * 60 * 1000L
+        private const val COMBAT_DP_OCR_INTERVAL_MS = 1_000L
+        private val COMBAT_DP_REGEX = Regex("""^\d{1,2}$""")
+        /** 明确终结/非战斗页集合：命中任意一个立刻 1 帧退场，结算页零盲点。 */
+        private val COMBAT_DEFINITIVE_EXIT_SCREENS = setOf(
+            "battle_result_win",
+            "battle_result_fail",
+            "battle_failed",
+            "battle_pause",
+            "squad",
+            "stage_detail",
+            "stage_map",
+            "level_up",
+        )
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         const val EXTRA_GAME_PACKAGE = "game_package"
@@ -1858,6 +2118,12 @@ class CaptureService : Service() {
             svc.captureHandler.post {
                 if (!svc.destroyed) svc.combatDriver?.setStage(svc, normalized)
             }
+        }
+
+        /** 查询当前作战会话的一行结构化诊断快照（供 Debug `combat_diag` 广播调用）。 */
+        fun combatDiagSnapshot(): String {
+            val svc = activeService ?: return "capture_not_running"
+            return svc.combatDriver?.diagnosticsSnapshot() ?: "combat_driver_inactive"
         }
 
         @Volatile

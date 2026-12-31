@@ -70,6 +70,54 @@ class CombatDriver(
     @Volatile
     private var loadedStageCode: String = ""
 
+    @Volatile
+    private var lastBattleHudPresent: Boolean = false
+
+    @Volatile
+    private var lastDetectedSpeedX: Int = 1
+
+    @Volatile
+    private var lastSquadSummary: String = ""
+
+    fun isLastBattleHudPresent(): Boolean = lastBattleHudPresent
+
+    fun currentLoadedStageCode(): String = loadedStageCode
+
+    /** 输出一行结构化作战诊断快照（供 Debug 广播 `cmd=combat_diag` 即时查询）。 */
+    fun diagnosticsSnapshot(): String {
+        val diag = rwLock.readLock().withLock {
+            if (closed) "closed" else runCatching { session?.diagnosticsSummary() }.getOrNull().orEmpty()
+        }.ifBlank { "-" }
+        val stage = loadedStageCode.ifBlank { "-" }
+        val squad = lastSquadSummary.ifBlank { "-" }
+        return "stage=$stage hud=$lastBattleHudPresent spd=${lastDetectedSpeedX}x backend=$backendTag squad=$squad | $diag"
+    }
+
+    /** 注入编队页实时 OCR 扫描出的干员静态先验 JSON（跨关卡切换保留，t=0 自动二分图匹配底栏）。 */
+    fun setSquadPresets(presetsJson: String, displayNames: List<String>): Int {
+        val count = rwLock.readLock().withLock {
+            if (closed) return 0
+            val s = session ?: return 0
+            runCatching { s.setSquadPresets(presetsJson).toInt() }
+                .onFailure { Log.w(TAG, "CombatDriver.setSquadPresets failed: ${it.message}") }
+                .getOrDefault(0)
+        }
+        if (count > 0) {
+            lastSquadSummary = displayNames.joinToString("·")
+            Log.i(TAG, "CombatDriver squad presets applied ($count ops): $lastSquadSummary")
+            RuntimeBus.log("已识别真实编队($count 人): $lastSquadSummary")
+        }
+        return count
+    }
+
+    /** 回填带抓帧时间戳的实时战斗 DP OCR 读数（Rust 侧自动丢弃早于部署扣费的过期读数）。 */
+    fun setOcrDpAt(dp: Float, capturedAtMs: Long) {
+        rwLock.readLock().withLock {
+            if (closed) return
+            session?.setOcrDpAt(dp, capturedAtMs.coerceAtLeast(0L).toULong())
+        }
+    }
+
     /** 当前已加载或明确损坏（`ModelLoadFailed`）的 ORT 文件指纹，防止损坏文件死循环重试。 */
     private var activeOrtKey: String? = null
     private var lastFailedOrtKey: String? = null
@@ -332,8 +380,11 @@ class CombatDriver(
         externalDanger: Boolean,
         inBattle: Boolean = true,
         detectedScreen: String? = null,
+        gestureBusy: Boolean = false,
+        allowGestures: Boolean = inBattle,
     ) {
         if (externalDanger) {
+            lastBattleHudPresent = false
             onFatalFailSafe("检测到高危/付费页面，1 帧熔断")
             return
         }
@@ -343,6 +394,7 @@ class CombatDriver(
 
         // 无论 DRY_RUN 还是 TAKEOVER，非 battle_running 界面均不步进 GRU、不画菜单幽灵框
         if (!inBattle) {
+            lastBattleHudPresent = false
             val leftBattleEdge = wasInBattle
             wasInBattle = false
             if (leftBattleEdge) {
@@ -355,6 +407,7 @@ class CombatDriver(
                 }
             }
             val screenTag = detectedScreen ?: "非战斗"
+            val squadTag = if (lastSquadSummary.isNotEmpty()) " · 已扫编队" else ""
             RuntimeBus.updateCombatHud { cur ->
                 CombatHudState(
                     active = true,
@@ -363,7 +416,7 @@ class CombatDriver(
                     fps = cur.fps,
                     latencyMs = 0f,
                     trialIdx = cur.trialIdx.coerceAtLeast(1),
-                    badgeText = "等待入战 ($screenTag)",
+                    badgeText = "等待入战 ($screenTag)$squadTag",
                     confidence = 0f,
                     timestampMs = System.currentTimeMillis(),
                 )
@@ -389,6 +442,7 @@ class CombatDriver(
                     s.resync(true)
                 }
             }
+            s.setGestureBusy(gestureBusy, nowMs.coerceAtLeast(0L).toULong())
             snapshotBackend = backendTag
             snapshotSessionExec = currentExecMode
             try {
@@ -400,6 +454,10 @@ class CombatDriver(
                     timestampMs = nowMs.toULong(),
                     externalDanger = false,
                 )
+                decision?.telemetry?.let { tel ->
+                    lastBattleHudPresent = tel.battleHudPresent
+                    lastDetectedSpeedX = tel.detectedSpeedX.toInt().coerceIn(1, 2)
+                }
                 val stepNo = decision?.telemetry?.stepCount ?: 0uL
                 if (stepNo > 0uL && stepNo % 16uL == 0uL) {
                     val diag = runCatching { s.diagnosticsSummary() }.getOrNull()
@@ -443,11 +501,13 @@ class CombatDriver(
             return
         }
 
-        // 双重预演硬锁 + 战斗界面门控 + 关卡预设校验：使用 ORT 后端时必须匹配当前关卡预设才允许 TAKEOVER
+        // 双重预演硬锁 + 战斗界面 0 帧门控 + 关卡预设校验：使用 ORT 后端时必须匹配当前关卡预设才允许 TAKEOVER
         val requestedStage = normalizeStageCode(latestState.targetStage)
         val stageMatched = !usingOrtBackend ||
             (loadedStageCode.isNotEmpty() && loadedStageCode == requestedStage)
         val allowTakeover = inBattle &&
+            allowGestures &&
+            !gestureBusy &&
             stageMatched &&
             latestState.combatExecMode == CombatExecMode.TAKEOVER &&
             snapshotSessionExec == CombatExecMode.TAKEOVER

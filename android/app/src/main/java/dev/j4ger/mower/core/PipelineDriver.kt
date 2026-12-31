@@ -10,6 +10,8 @@ import uniffi.mower_core.Action
 import uniffi.mower_core.EngineException
 import uniffi.mower_core.EngineTick
 import uniffi.mower_core.MowerEngine
+import uniffi.mower_core.NamedOcrRoi
+import uniffi.mower_core.OcrBatchResult
 
 /**
  * 除草机 v2 全日常流水线驱动（包装单一 UniFFI 门面 [MowerEngine]，ADR-0006）。
@@ -119,6 +121,37 @@ class PipelineDriver(
         val screen = tick.screen?.takeIf { it.isNotEmpty() }
         val isDanger = tick.cancelPending || screen?.startsWith("danger_") == true
         return isDanger to screen
+    }
+
+    /** 当前感知屏代数（用于作战 AI 异步 OCR 防过期）。 */
+    fun currentScreenEpoch(): Long = engine?.currentScreenEpoch()?.toLong() ?: 0L
+
+    /** 提交单个后台批处理 OCR 作业（影子模式下同样可用，零阻塞 4 FPS 主循环）。 */
+    fun submitOcrBatch(
+        rgba: ByteArray,
+        width: Int,
+        height: Int,
+        key: String,
+        rois: List<NamedOcrRoi>,
+        capturedAtMs: Long,
+    ): Boolean {
+        val eng = engine ?: return false
+        return runCatching {
+            eng.submitOcrBatch(
+                rgba = rgba,
+                width = width.toUInt(),
+                height = height.toUInt(),
+                key = key,
+                rois = rois,
+                capturedAtMs = capturedAtMs.coerceAtLeast(0L).toULong(),
+            )
+        }.getOrDefault(false)
+    }
+
+    /** 非阻塞拉取当前 screen_epoch 内已完成的全部批处理 OCR 结果。 */
+    fun pollOcrBatches(): List<OcrBatchResult> {
+        val eng = engine ?: return emptyList()
+        return runCatching { eng.pollOcrBatches() }.getOrDefault(emptyList())
     }
 
     private fun handle(tick: EngineTick) {

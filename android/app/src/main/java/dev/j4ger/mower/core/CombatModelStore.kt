@@ -156,6 +156,9 @@ object CombatModelStore {
             }
         }
 
+        // 优先查询离线全量精简关卡字典（支持外部 combat/gamedata/ 热覆盖，覆盖 600+ 具备 3D 相机校准的官卡）
+        CombatGameDataCatalog.buildStagePresetJson(app, code)?.let { return it }
+
         val assetRead = { targetCode: String ->
             runCatching {
                 app.assets.open("$STAGE_ASSETS_DIR/$targetCode.json").bufferedReader(Charsets.UTF_8).use {
@@ -166,8 +169,8 @@ object CombatModelStore {
 
         assetRead(code)?.let { return it }
 
-        // 严禁静默回落到 1-7.json，避免在未配置关卡上套用错误 3D 透视相机矩阵乱拖手势
-        Log.w(TAG, "未找到关卡预设 $code.json（拒绝静默回落默认图）")
+        // 严禁静默回落到 1-7.json，避免在未配置/缺相机校准关卡上套用错误 3D 透视相机矩阵乱拖手势
+        Log.w(TAG, "未找到已校准关卡预设 $code（拒绝静默回落默认图）")
         return null
     }
 

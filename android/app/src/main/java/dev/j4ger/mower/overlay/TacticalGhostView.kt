@@ -467,7 +467,13 @@ class TacticalGhostView(context: Context) : View(context) {
             }
         }
 
-        drawCornerBadge(canvas, w, accentColor, s.failSafeReason != null)
+        // 非战斗等待态（编队/选关页）隐藏左上角徽标：避免被 MediaProjection 录屏遮挡 0 号干员卡且与悬浮胶囊重复
+        val hideNonBattleBadge = !isPreview &&
+            s.failSafeReason == null &&
+            s.badgeText.startsWith("等待入战")
+        if (!hideNonBattleBadge) {
+            drawCornerBadge(canvas, w, accentColor, s.failSafeReason != null)
+        }
 
         if (needsNextFrame) {
             postInvalidateOnAnimation()
