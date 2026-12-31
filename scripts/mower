@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Mower 统一开发与实机调试 CLI（零第三方依赖，纯 Python 3 stdlib）。
 
-为什么在现有 mowerctl.sh 之外提供统一 `scripts/mower`：
-- 聚合 Waydroid 生命周期、APK 部署、无障碍自愈、非破坏性建流、实时作战诊断仪表盘与字典/模型热推送；
-- 在 Waydroid 上建流避开 `uiautomator dump` 反复踢掉无障碍浮窗的已知坑点；
-- 将杂乱的 logcat 汇总成可读的作战指标（识别编队、em/ok/miss、DP、倍速、vobs、离战与熔断事件）。
+核心原则：
+- 全程走显式有序广播（`am broadcast --include-stopped-packages`）与同步 `result/data` 回传，
+  告别盲 `sleep`、`logcat -c` 竞态、`uiautomator dump` 与模拟点击 Mower UI；
+- 聚合 Waydroid 生命周期、APK 部署、无障碍自愈、非破坏性建流、实时作战诊断与日常/字典/模型热控。
 """
 
 from __future__ import annotations
@@ -17,8 +17,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PKG = "dev.j4ger.mower"
@@ -31,6 +31,16 @@ GAME_ACTIVITIES = [
     "com.hypergryph.arknights.bilibili/com.u8.sdk.U8UnityContext",
     "com.hypergryph.arknights/com.u8.sdk.U8UnityContext",
 ]
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+BROADCAST_RE = re.compile(r'Broadcast completed:\s*result=(-?\d+)(?:,\s*data="(.*)")?', re.DOTALL)
+
+
+@dataclass
+class BroadcastResult:
+    ok: bool
+    result_code: int
+    data: str
+    raw: str
 
 
 def resolve_adb() -> str:
@@ -87,11 +97,50 @@ class AdbClient:
     def shell(self, *args: str, timeout: int | None = 30) -> str:
         return self.cmd("shell", *args, timeout=timeout).stdout
 
-    def broadcast(self, cmd_name: str, extras: list[str] | None = None) -> None:
-        full = ["am", "broadcast", "-n", CTRL_RECV, "-a", CTRL_ACTION, "--es", "cmd", cmd_name]
+    def broadcast(
+        self,
+        cmd_name: str,
+        extras: list[str] | None = None,
+        *,
+        timeout: int = 15,
+    ) -> BroadcastResult:
+        full = [
+            "am",
+            "broadcast",
+            "--include-stopped-packages",
+            "-n",
+            CTRL_RECV,
+            "-a",
+            CTRL_ACTION,
+            "--es",
+            "cmd",
+            cmd_name,
+        ]
         if extras:
             full.extend(extras)
-        self.shell(*full)
+        res = self.cmd("shell", *full, timeout=timeout)
+        raw = (res.stdout + ("\n" + res.stderr if res.stderr else "")).strip()
+        m = BROADCAST_RE.search(raw)
+        if not m:
+            return BroadcastResult(ok=False, result_code=res.returncode or 1, data="", raw=raw)
+        code = int(m.group(1))
+        data = (m.group(2) or "").strip()
+        # Activity.RESULT_OK == -1；旧版未调用 setResult 的 receiver 默认 result=0
+        ok = code in (-1, 0) and not data.startswith("err:")
+        return BroadcastResult(ok=ok, result_code=code, data=data, raw=raw)
+
+    def broadcast_or_die(
+        self,
+        cmd_name: str,
+        extras: list[str] | None = None,
+        *,
+        timeout: int = 15,
+    ) -> BroadcastResult:
+        res = self.broadcast(cmd_name, extras, timeout=timeout)
+        if not res.ok:
+            detail = res.data or res.raw or f"result={res.result_code}"
+            sys.exit(f"广播失败 ({cmd_name}): {detail}")
+        return res
 
     def logcat_mower(self, level: str = "D") -> list[str]:
         out = self.cmd("logcat", "-d", "-v", "time", "-s", f"Mower:{level}", timeout=15).stdout
@@ -109,6 +158,7 @@ class AdbClient:
     def ensure_a11y(self) -> bool:
         cur = self.shell("settings", "get", "secure", "enabled_accessibility_services").strip()
         if A11Y_SERVICE not in cur:
+            # 实测 MIUI 会吞掉多服务拼接写法，仅写本服务最稳妥
             self.shell("settings", "put", "secure", "enabled_accessibility_services", A11Y_SERVICE)
             self.shell("settings", "put", "secure", "accessibility_enabled", "1")
             time.sleep(0.8)
@@ -118,10 +168,25 @@ class AdbClient:
 
     def screenshot(self, out_path: Path) -> Path:
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        remote = "/sdcard/_mower_cli_shot.png"
+        # 优先使用无落盘 `exec-out screencap -p`（跳过 Waydroid 偶发打到 stdout 的驱动告警前缀）
+        proc = subprocess.run(
+            [self.adb, "-s", self.serial, "exec-out", "screencap", "-p"],
+            capture_output=True,
+            timeout=20,
+            check=False,
+        )
+        raw = proc.stdout
+        png_idx = raw.find(PNG_MAGIC)
+        if proc.returncode == 0 and png_idx >= 0 and len(raw) - png_idx > 1024:
+            out_path.write_bytes(raw[png_idx:])
+            return out_path
+        # 兜底：PID 隔离的临时路径，避免并发截屏互相覆盖或残留
+        remote = f"/sdcard/_mower_cli_shot_{os.getpid()}.png"
         self.shell("screencap", "-p", remote)
-        self.cmd("pull", remote, str(out_path), check=True)
-        self.shell("rm", "-f", remote)
+        try:
+            self.cmd("pull", remote, str(out_path), check=True)
+        finally:
+            self.shell("rm", "-f", remote)
         return out_path
 
 
@@ -131,7 +196,6 @@ def parse_status_line(line: str) -> dict[str, str]:
         return {}
     payload = line[idx + len("status:") :].strip()
     out: dict[str, str] = {}
-    # 兼容 msg= 后带空格的尾段
     m_msg = re.search(r"\bmsg=(.*)$", payload)
     if m_msg:
         out["msg"] = m_msg.group(1).strip()
@@ -142,18 +206,21 @@ def parse_status_line(line: str) -> dict[str, str]:
 
 
 def fetch_status(client: AdbClient) -> tuple[str, dict[str, str]]:
-    client.broadcast("status")
-    time.sleep(0.55)
-    lines = client.logcat_mower("I")
-    for line in reversed(lines):
-        if "status:" in line:
-            return line, parse_status_line(line)
-    return "", {}
+    res = client.broadcast("status")
+    if res.data and "status:" in res.data:
+        return res.data, parse_status_line(res.data)
+    # 兼容尚未升级同步回传的旧包
+    if res.result_code == 0 and not res.data:
+        time.sleep(0.45)
+        for line in reversed(client.logcat_mower("I")):
+            if "status:" in line:
+                return line, parse_status_line(line)
+    return res.data or res.raw, {}
 
 
 def print_status_card(kv: dict[str, str], raw: str, diag_line: str = "", squad_line: str = "") -> None:
     if not kv:
-        print("(未获取到 Mower status，App 是否正在运行？)")
+        print("(未获取到 Mower status，App 是否已安装并可唤醒？)")
         if raw:
             print(raw)
         return
@@ -181,9 +248,14 @@ def cmd_status(client: AdbClient, args: argparse.Namespace) -> None:
     if args.raw:
         print(raw)
         return
-    lines = client.logcat_mower("I")
-    diag = next((l.split("Mower", 1)[-1].lstrip(": ") for l in reversed(lines) if "diag[" in l or "battle-end diag:" in l), "")
-    squad = next((l.split("squad presets applied", 1)[-1].strip() for l in reversed(lines) if "squad presets applied" in l), "")
+    diag_res = client.broadcast("combat_diag")
+    diag_live = diag_res.data if diag_res.ok and diag_res.data not in ("capture_not_running", "combat_driver_inactive") else ""
+    squad = ""
+    diag = diag_live
+    if not diag_live:
+        lines = client.logcat_mower("I")
+        diag = next((l.split("Mower", 1)[-1].lstrip(": ") for l in reversed(lines) if "diag[" in l or "battle-end diag:" in l), "")
+        squad = next((l.split("squad presets applied", 1)[-1].strip() for l in reversed(lines) if "squad presets applied" in l), "")
     print_status_card(kv, raw, diag, squad)
 
 
@@ -192,12 +264,11 @@ def cmd_watch(client: AdbClient, args: argparse.Namespace) -> None:
     try:
         while True:
             raw, kv = fetch_status(client)
-            lines = client.logcat_mower("I")
-            diag = next((l.split("diag", 1)[-1].strip() for l in reversed(lines) if "diag[" in l or "battle-end diag:" in l), "")
-            squad = next((l.split("applied", 1)[-1].strip() for l in reversed(lines) if "squad presets applied" in l), "")
+            diag_res = client.broadcast("combat_diag")
+            diag = diag_res.data if diag_res.ok and diag_res.data not in ("capture_not_running", "combat_driver_inactive") else ""
             ts = time.strftime("%H:%M:%S")
             print(f"\n--- {ts} ---")
-            print_status_card(kv, raw, diag, squad)
+            print_status_card(kv, raw, diag)
             time.sleep(interval)
     except KeyboardInterrupt:
         pass
@@ -205,17 +276,14 @@ def cmd_watch(client: AdbClient, args: argparse.Namespace) -> None:
 
 def cmd_diag(client: AdbClient, args: argparse.Namespace) -> None:
     if not args.history:
-        client.broadcast("combat_diag")
-        time.sleep(0.45)
-        lines = client.logcat_mower("I")
-        live = next((l.split("combat_diag:", 1)[-1].strip() for l in reversed(lines) if "combat_diag:" in l), "")
-        if live:
-            print(f"[Live] {live}")
+        res = client.broadcast("combat_diag")
+        if res.ok and res.data:
+            print(f"[Live] {res.data}")
             if not args.verbose:
                 return
     lines = client.logcat_mower("I")
     pat = re.compile(
-        r"CombatGameDataCatalog|作战关卡预设已加载|CombatDriver|Combat OCR|Combat squad OCR|"
+        r"CombatGameDataCatalog|作战关卡预设已加载|CombatDriver|Combat OCR|Combat squad OCR|Combat t=0 dock costs|"
         r"diag\[|battle-end diag|combat_diag:|ACTION_OUTSIDE|FAIL_SAFE|left_battle|INTERACTIVE:|capture started"
     )
     matched = [l for l in lines if pat.search(l)]
@@ -235,20 +303,28 @@ def cmd_shot(client: AdbClient, args: argparse.Namespace) -> None:
 
 
 def cmd_cap(client: AdbClient, args: argparse.Namespace) -> None:
-    """纯广播直达启动捕获：零模拟点击 Mower UI，先预授 PROJECT_MEDIA 再发 `start_capture` 广播。"""
+    """纯广播直达启动捕获：零模拟点击 Mower UI，先自愈无障碍并预授 PROJECT_MEDIA，再发幂等 `start_capture` 广播。"""
     client.ensure_a11y()
-    # Debug 测试环境预授 PROJECT_MEDIA（部分 ROM 需手动点一次系统弹窗，失败不影响后续广播）
     client.shell("appops", "set", PKG, "PROJECT_MEDIA", "allow")
-    extras = ["--es", "pkg", args.pkg] if getattr(args, "pkg", None) else None
-    client.broadcast("start_capture", extras)
-    for _ in range(8):
-        time.sleep(0.8)
+    extras: list[str] = []
+    if getattr(args, "pkg", None):
+        extras.extend(["--es", "pkg", args.pkg])
+    if getattr(args, "force", False):
+        extras.extend(["--ez", "force", "true"])
+    res = client.broadcast_or_die("start_capture", extras or None)
+    if res.data == "ok:already_capturing":
+        print("捕获已在运行中（幂等跳过重复拉起）")
+        raw, kv = fetch_status(client)
+        print_status_card(kv, raw)
+        return
+    for _ in range(12):
+        time.sleep(0.5)
         raw, kv = fetch_status(client)
         if kv.get("capturing") == "true":
             print("捕获已启动（纯广播直控，零模拟点击 Mower UI）")
             print_status_card(kv, raw)
             return
-    print("已下发 start_capture 广播；若系统首次弹出 MediaProjection 授权框，请在设备上确认或运行 `scripts/mowerctl.sh capture`。")
+    print("已下发 start_capture 广播；若系统首次弹出 MediaProjection 授权框，请在设备上确认。")
     raw, kv = fetch_status(client)
     print_status_card(kv, raw)
 
@@ -256,29 +332,30 @@ def cmd_cap(client: AdbClient, args: argparse.Namespace) -> None:
 def cmd_combat(client: AdbClient, args: argparse.Namespace) -> None:
     sub = args.action
     if sub == "on":
-        client.broadcast("combat_on")
-        print("工作模式 → COMBAT_AI")
+        print(client.broadcast_or_die("combat_on").data or "工作模式 → COMBAT_AI")
     elif sub == "off":
-        client.broadcast("combat_off")
-        print("工作模式 → DAILY")
+        print(client.broadcast_or_die("combat_off").data or "工作模式 → DAILY")
     elif sub in ("dry", "dry_run", "dry-run"):
-        client.broadcast("combat_dry_run")
-        print("作战执行档位 → DRY_RUN")
+        print(client.broadcast_or_die("combat_dry_run").data or "作战执行档位 → DRY_RUN")
     elif sub == "takeover":
-        client.broadcast("combat_takeover")
-        print("作战执行档位 → TAKEOVER")
+        print(client.broadcast_or_die("combat_takeover").data or "作战执行档位 → TAKEOVER")
+    elif sub == "ghost":
+        if args.arg not in ("on", "off"):
+            sys.exit("用法: mower combat ghost <on|off>")
+        print(client.broadcast_or_die("combat_ghost_on" if args.arg == "on" else "combat_ghost_off").data)
+    elif sub == "demo":
+        print(client.broadcast_or_die("combat_demo").data)
     elif sub == "stage":
         if not args.arg:
             sys.exit("用法: mower combat stage <关卡代号，如 0-1>")
-        client.broadcast("combat_stage", ["--es", "stage", args.arg])
-        print(f"作战关卡预设 → {args.arg}")
+        print(client.broadcast_or_die("combat_stage", ["--es", "stage", args.arg]).data)
     elif sub == "push":
         if not args.arg or not Path(args.arg).is_file():
             sys.exit(f"错误: ONNX 文件不存在: {args.arg}")
         client.shell("mkdir", "-p", f"{EXT_FILES}/models/combat_v7")
-        client.cmd("push", args.arg, f"{EXT_FILES}/models/combat_v7/combat.onnx", capture=False, check=True)
-        client.broadcast("combat_reload")
-        print("已热推并重载 combat.onnx")
+        client.cmd("push", args.arg, f"{EXT_FILES}/models/combat_v7/combat.onnx", capture=False, check=True, timeout=120)
+        res = client.broadcast_or_die("combat_reload")
+        print(f"已热推并重载 combat.onnx ({res.data})")
     elif sub == "catalog":
         src_dir = Path(args.arg) if args.arg else (REPO_ROOT / "android/app/src/main/assets/combat/gamedata")
         if not src_dir.is_dir():
@@ -290,20 +367,16 @@ def cmd_combat(client: AdbClient, args: argparse.Namespace) -> None:
             if f.is_file():
                 client.cmd("push", str(f), f"{EXT_FILES}/combat/gamedata/{name}", capture=False, check=True)
                 pushed += 1
-        client.broadcast("combat_reload_catalog")
-        print(f"已热推 {pushed} 个字典文件到 {EXT_FILES}/combat/gamedata/ 并广播热重载")
+        res = client.broadcast_or_die("combat_reload_catalog")
+        print(f"已热推 {pushed} 个字典文件到 {EXT_FILES}/combat/gamedata/ ({res.data})")
     elif sub == "reload":
-        client.broadcast("combat_reload")
-        print("已请求重载作战模型")
+        print(client.broadcast_or_die("combat_reload").data)
     elif sub == "stop":
-        client.broadcast("stop")
-        print("已停止捕获")
+        print(client.broadcast_or_die("stop").data)
     elif sub == "pause":
-        client.broadcast("pause")
-        print("已暂停（INTERACTIVE）")
+        print(client.broadcast_or_die("pause").data)
     elif sub == "resume":
-        client.broadcast("resume")
-        print("已恢复（强制重同步）")
+        print(client.broadcast_or_die("resume").data)
     else:
         sys.exit(f"未知 combat 动作: {sub}")
 
@@ -340,12 +413,17 @@ def cmd_wd(adb: str, args: argparse.Namespace) -> None:
     elif sub == "game":
         serial = resolve_device(adb, args.device)
         client = AdbClient(adb, serial)
+        # 优先走 ControlReceiver `launch_game` 广播（覆盖全部 5 个服的 GameLauncher 探测）
+        res = client.broadcast("launch_game")
+        if res.ok and res.data.startswith("ok:launched="):
+            print(f"已通过广播拉起游戏: {res.data.split('=', 1)[1]}")
+            return
         for act in GAME_ACTIVITIES:
             out = client.shell("am", "start", "-n", act)
             if "Error" not in out:
                 print(f"已拉起游戏: {act}")
                 return
-        sys.exit("未找到已安装的明日方舟包")
+        sys.exit(f"未找到已安装的明日方舟包 ({res.data or 'no_game'})")
 
 
 def cmd_deploy(adb: str, args: argparse.Namespace) -> None:
@@ -366,7 +444,15 @@ def cmd_deploy(adb: str, args: argparse.Namespace) -> None:
     serial = resolve_device(adb, args.device)
     client = AdbClient(adb, serial)
     client.cmd("install", "-r", str(apk), capture=False, check=True, timeout=120)
+    # 必须先拉起一次 App 让系统注册无障碍服务记录，再用同步 status 广播轮询就绪（告别盲 sleep）
+    client.shell("am", "start", "-n", f"{PKG}/.MainActivity")
+    for _ in range(12):
+        res = client.broadcast("status")
+        if res.ok and "status:" in res.data:
+            break
+        time.sleep(0.5)
     ok = client.ensure_a11y()
+    client.shell("appops", "set", PKG, "PROJECT_MEDIA", "allow")
     print(f"安装完成 ({serial}), a11y={'OK' if ok else 'WARN'}")
     if args.onnx:
         ns = argparse.Namespace(action="push", arg=args.onnx)
@@ -390,47 +476,254 @@ def cmd_wait(client: AdbClient, args: argparse.Namespace) -> None:
     sys.exit(f"等待 {sorted(targets)} 超时（最后识别屏={last_scr or 'UNKNOWN'}）")
 
 
+def _dispatch_input_broadcast(client: AdbClient, cmd_name: str, extras: list[str] | None = None) -> BroadcastResult:
+    """所有触控注入严格走无障碍广播通道（零 `adb shell input tap`）；无障碍掉线时自动自愈重试一次。"""
+    res = client.broadcast(cmd_name, extras)
+    if not res.ok and "accessibility_not_connected" in res.data:
+        if client.ensure_a11y():
+            time.sleep(0.4)
+            res = client.broadcast(cmd_name, extras)
+    if not res.ok:
+        sys.exit(f"输入广播失败 ({cmd_name}): {res.data or res.raw}")
+    return res
+
+
 def cmd_tap(client: AdbClient, args: argparse.Namespace) -> None:
-    client.shell("input", "tap", str(args.x), str(args.y))
-    print(f"tap ({args.x}, {args.y})")
+    res = _dispatch_input_broadcast(client, "tap", ["--ei", "x", str(args.x), "--ei", "y", str(args.y)])
+    print(res.data or f"ok:tap({args.x},{args.y})")
+
+
+def cmd_swipe(client: AdbClient, args: argparse.Namespace) -> None:
+    extras = [
+        "--ei", "x0", str(args.x0),
+        "--ei", "y0", str(args.y0),
+        "--ei", "x1", str(args.x1),
+        "--ei", "y1", str(args.y1),
+        "--ei", "ms", str(args.ms),
+    ]
+    res = _dispatch_input_broadcast(client, "swipe", extras)
+    print(res.data)
+
+
+def cmd_back(client: AdbClient, _args: argparse.Namespace) -> None:
+    res = _dispatch_input_broadcast(client, "back")
+    print(res.data)
+
+
+def cmd_ping(client: AdbClient, _args: argparse.Namespace) -> None:
+    res = client.broadcast("ping", timeout=10)
+    print(res.data or res.raw)
+    if not res.ok:
+        sys.exit(1)
+
+
+def cmd_screen(client: AdbClient, _args: argparse.Namespace) -> None:
+    print(client.broadcast_or_die("screen").data)
+
+
+def cmd_events(client: AdbClient, args: argparse.Namespace) -> None:
+    if args.clear:
+        print(client.broadcast_or_die("clear_events").data)
+        return
+    res = client.broadcast_or_die("events", ["--ei", "value", str(args.limit)])
+    if res.data == "<empty>":
+        print("(暂无事件流水)")
+    else:
+        for line in res.data.split("\\n"):
+            print(line)
+
+
+def cmd_dump(client: AdbClient, args: argparse.Namespace) -> None:
+    res = client.broadcast_or_die("dump", ["--ez", "sync", "true", "--ei", "timeout_ms", "3000"], timeout=10)
+    remote_path = res.data
+    if not args.out:
+        print(remote_path)
+        return
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    client.cmd("pull", remote_path, str(out_path), check=True)
+    if not args.keep:
+        client.shell("rm", "-f", remote_path)
+    print(f"转储帧已拉取: {out_path} ({out_path.stat().st_size / 1024:.1f} KB)")
+
+
+def cmd_mode(client: AdbClient, args: argparse.Namespace) -> None:
+    print(client.broadcast_or_die("set_mode", ["--es", "mode", args.mode]).data)
+
+
+def cmd_combat_config(client: AdbClient, args: argparse.Namespace) -> None:
+    extras: list[str] = []
+    for attr, key in (
+        ("retry_mem", "retry_mem"),
+        ("grid", "grid"),
+        ("log_dry", "log_dry"),
+        ("touch_interrupt", "touch_interrupt"),
+        ("ghost", "ghost"),
+    ):
+        val = getattr(args, attr, None)
+        if val is not None:
+            extras.extend(["--ez", key, "true" if val else "false"])
+    if not extras:
+        sys.exit("请至少传入一个开关（如 --retry-mem on / --grid off / --ghost on）")
+    print(client.broadcast_or_die("combat_config", extras).data)
+
+
+def cmd_plan(client: AdbClient, args: argparse.Namespace) -> None:
+    extras: list[str] = []
+    if args.stage is not None:
+        extras.extend(["--es", "stage", args.stage])
+    for attr, key in (
+        ("checkin", "checkin"),
+        ("recruit", "recruit"),
+        ("recruit_refresh", "recruit_refresh"),
+        ("base", "base"),
+        ("mall", "mall"),
+        ("farm", "farm"),
+        ("refill", "refill"),
+        ("daily_overlay", "daily_overlay"),
+    ):
+        val = getattr(args, attr, None)
+        if val is not None:
+            extras.extend(["--ez", key, "true" if val else "false"])
+    print(client.broadcast_or_die("plan", extras or None).data)
+
+
+def cmd_fail(client: AdbClient, args: argparse.Namespace) -> None:
+    out_dir = Path(args.out) if args.out else Path(tempfile.gettempdir()) / "mower-fail"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ls_out = client.shell("sh", "-c", f"ls -t {EXT_FILES}/fail_*.txt 2>/dev/null | head -1").strip()
+    if not ls_out:
+        sys.exit("设备上没有失败现场（fail_*.txt）")
+    base = Path(ls_out).stem
+    files = client.shell(
+        "sh", "-c", f"ls {EXT_FILES}/{base}.txt {EXT_FILES}/{base}_events.jsonl {EXT_FILES}/{base}_*.png 2>/dev/null"
+    ).splitlines()
+    for remote in files:
+        r = remote.strip()
+        if r:
+            client.cmd("pull", r, str(out_dir) + "/", check=False)
+    print(f"失败现场 → {out_dir}")
+    txt = out_dir / f"{base}.txt"
+    if txt.is_file():
+        print(txt.read_text(encoding="utf-8", errors="replace"))
+
+
+def cmd_sync(client: AdbClient, args: argparse.Namespace) -> None:
+    src = Path(args.overlay)
+    if not src.is_file():
+        sys.exit(f"文件不存在: {src}")
+    client.shell("mkdir", "-p", f"{EXT_FILES}/models/ui_encoder")
+    client.cmd("push", str(src), f"{EXT_FILES}/models/ui_encoder/overlay_prototypes.json", check=True)
+    print("已推送 overlay_prototypes.json（下次建流生效）")
+
+
+def _parse_bool_flag(v: str) -> bool:
+    low = v.strip().lower()
+    if low in ("1", "true", "on", "yes"):
+        return True
+    if low in ("0", "false", "off", "no"):
+        return False
+    raise argparse.ArgumentTypeError(f"期望 on/off 或 true/false，收到: {v}")
 
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="mower",
-        description="除草机 (Mower) 一站式开发与实机调试 CLI",
+        description="除草机 (Mower) 一站式纯广播开发与实机调试 CLI",
     )
     ap.add_argument("-d", "--device", help="指定 ADB 设备序列号（默认自动探测或 $DEV）")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_st = sub.add_parser("status", help="查看当前状态摘要、已扫编队与最新战斗诊断")
-    p_st.add_argument("--raw", action="store_true", help="输出原始 logcat status 行")
+    p_st = sub.add_parser("status", help="同步广播查询状态摘要与最新作战诊断")
+    p_st.add_argument("--raw", action="store_true", help="输出原始 status 字符串")
 
     p_w = sub.add_parser("watch", help="实时刷新的作战状态仪表盘")
     p_w.add_argument("-i", "--interval", type=float, default=2.0, help="刷新间隔秒数（默认 2.0）")
 
-    p_dg = sub.add_parser("diag", help="实时广播查询作战诊断快照（--history 查看完整历史事件）")
+    p_dg = sub.add_parser("diag", help="同步广播查询作战诊断快照（--history 查看过滤后历史日志）")
     p_dg.add_argument("-n", "--limit", type=int, default=40, help="历史模式最多显示条数（默认 40）")
     p_dg.add_argument("--history", action="store_true", help="查看过滤后的完整作战/OCR历史日志")
     p_dg.add_argument("-v", "--verbose", action="store_true", help="同时打印实时快照与历史日志")
 
-    p_sh = sub.add_parser("shot", help="一键截屏并拉取到本地")
+    p_sh = sub.add_parser("shot", help="无落盘截屏并保存到本地")
     p_sh.add_argument("out", nargs="?", help="输出 PNG 路径（默认 /tmp/mower_HHMMSS.png）")
 
-    p_cp = sub.add_parser("cap", help="纯广播直达启动捕获（零模拟点击 Mower UI）")
+    p_cp = sub.add_parser("cap", help="幂等纯广播直达启动捕获（零模拟点击 Mower UI）")
     p_cp.add_argument("--pkg", help="可选：指定目标游戏包名（多服共存时生效）")
+    p_cp.add_argument("--force", action="store_true", help="即使已在捕获中也强制重新触发建流")
 
-    p_cb = sub.add_parser("combat", help="作战控制：on/off/dry/takeover/stage/push/catalog/reload/pause/resume/stop")
+    p_md = sub.add_parser("mode", help="一步切换模式：daily / combat_dry / combat_takeover")
+    p_md.add_argument("mode", choices=["daily", "combat_dry", "combat_takeover"])
+
+    p_cb = sub.add_parser("combat", help="作战控制：on/off/dry/takeover/ghost/demo/stage/push/catalog/reload/pause/resume/stop")
     p_cb.add_argument(
         "action",
-        choices=["on", "off", "dry", "dry_run", "dry-run", "takeover", "stage", "push", "catalog", "reload", "pause", "resume", "stop"],
+        choices=["on", "off", "dry", "dry_run", "dry-run", "takeover", "ghost", "demo", "stage", "push", "catalog", "reload", "pause", "resume", "stop"],
     )
-    p_cb.add_argument("arg", nargs="?", help="stage 代号 / onnx 路径 / catalog 目录")
+    p_cb.add_argument("arg", nargs="?", help="stage 代号 / on|off / onnx 路径 / catalog 目录")
+
+    p_cc = sub.add_parser("combat-config", help="热修改并持久化作战运行开关")
+    p_cc.add_argument("--retry-mem", type=_parse_bool_flag, default=None)
+    p_cc.add_argument("--grid", type=_parse_bool_flag, default=None)
+    p_cc.add_argument("--log-dry", type=_parse_bool_flag, default=None)
+    p_cc.add_argument("--touch-interrupt", type=_parse_bool_flag, default=None)
+    p_cc.add_argument("--ghost", type=_parse_bool_flag, default=None)
+
+    p_rs = sub.add_parser("resync", help="强制重同步全部引擎（递增 screen_epoch）")
+    p_rs.add_argument("--reset-memory", action="store_true", help="同时清空作战 GRU 记忆")
+
+    sub.add_parser("reset-trial", help="重置作战试次视觉基线（保留多试次记忆开关语义）")
+    sub.add_parser("clear-failsafe", help="解除作战熔断锁存并恢复预演态重同步")
+
+    p_lg = sub.add_parser("launch-game", help="通过机内 GameLauncher 广播拉起明日方舟（覆盖 5 服）")
+    p_lg.add_argument("--pkg", help="可选指定包名")
+
+    p_pl = sub.add_parser("plan", help="热更新并持久化日常计划")
+    p_pl.add_argument("--stage", default=None)
+    p_pl.add_argument("--checkin", type=_parse_bool_flag, default=None)
+    p_pl.add_argument("--recruit", type=_parse_bool_flag, default=None)
+    p_pl.add_argument("--recruit-refresh", type=_parse_bool_flag, default=None)
+    p_pl.add_argument("--base", type=_parse_bool_flag, default=None)
+    p_pl.add_argument("--mall", type=_parse_bool_flag, default=None)
+    p_pl.add_argument("--farm", type=_parse_bool_flag, default=None)
+    p_pl.add_argument("--refill", type=_parse_bool_flag, default=None)
+    p_pl.add_argument("--daily-overlay", type=_parse_bool_flag, default=None)
+
+    p_sd = sub.add_parser("shadow", help="开关日常影子模式（只识别不点屏）")
+    p_sd.add_argument("state", choices=["on", "off"])
+
+    p_sn = sub.add_parser("sanity", help="设置入场理智并热更新")
+    p_sn.add_argument("value", type=int)
+
+    p_rd = sub.add_parser("rounds", help="设置刷理智最大轮数并热更新")
+    p_rd.add_argument("value", type=int)
+
+    p_dm = sub.add_parser("dump", help="同步转储引擎看到的下一帧 PNG（可选直接拉取到本地）")
+    p_dm.add_argument("-o", "--out", help="本地输出 PNG 路径")
+    p_dm.add_argument("--keep", action="store_true", help="拉取后保留设备端临时 PNG")
+
+    sub.add_parser("screen", help="同步广播查询当前识别屏与最近转储路径")
+
+    p_ev = sub.add_parser("events", help="同步广播查询或清空机内事件流水")
+    p_ev.add_argument("-n", "--limit", type=int, default=20)
+    p_ev.add_argument("--clear", action="store_true", help="清空机内事件流水")
+
+    sub.add_parser("ping", help="同步探测无障碍服务真实可用性（probeBack）")
+
+    p_fl = sub.add_parser("fail", help="拉取最近一次停机失败现场（fail_*.txt + 帧 + events.jsonl）")
+    p_fl.add_argument("-o", "--out", help="输出目录（默认 /tmp/mower-fail）")
+
+    p_sy = sub.add_parser("sync", help="推送增量原型 overlay_prototypes.json 到设备")
+    p_sy.add_argument("overlay", help="本地 overlay_prototypes.json 路径")
+
+    p_lg2 = sub.add_parser("logs", help="查看最近 n 条 Mower 日志")
+    p_lg2.add_argument("-n", "--limit", type=int, default=40)
+    sub.add_parser("follow", help="持续跟踪 Mower logcat（Ctrl-C 退出）")
 
     p_wd = sub.add_parser("wd", help="Waydroid 快捷管理：up / down / status / game")
     p_wd.add_argument("action", choices=["up", "down", "status", "game"])
 
-    p_dp = sub.add_parser("deploy", help="安装 Debug APK 并自动恢复无障碍（可选 --build / --build-core / --onnx）")
+    p_dp = sub.add_parser("deploy", help="安装 Debug APK、唤醒验证并恢复无障碍（可选 --build / --build-core / --onnx）")
     p_dp.add_argument("--build-core", action="store_true", help="先编译 Rust core 与 UniFFI 绑定")
     p_dp.add_argument("--x86", action="store_true", help="配合 --build-core 同时构建 x86_64（Waydroid）")
     p_dp.add_argument("--build", action="store_true", help="先执行 Gradle assembleDebug")
@@ -444,9 +737,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_wt.add_argument("-t", "--timeout", type=float, default=60.0, help="超时秒数（默认 60）")
     p_wt.add_argument("-i", "--interval", type=float, default=1.0, help="轮询间隔秒数（默认 1.0）")
 
-    p_tp = sub.add_parser("tap", help="快速点击屏幕坐标 (x, y)")
+    p_tp = sub.add_parser("tap", help="经无障碍广播立即点击坐标 (x, y)（自动无障碍自愈）")
     p_tp.add_argument("x", type=int)
     p_tp.add_argument("y", type=int)
+
+    p_sw = sub.add_parser("swipe", help="经无障碍广播滑动 (x0, y0) -> (x1, y1)")
+    p_sw.add_argument("x0", type=int)
+    p_sw.add_argument("y0", type=int)
+    p_sw.add_argument("x1", type=int)
+    p_sw.add_argument("y1", type=int)
+    p_sw.add_argument("ms", type=int, nargs="?", default=300)
+
+    sub.add_parser("back", help="经无障碍广播触发系统返回键")
     return ap
 
 
@@ -465,28 +767,55 @@ def main() -> None:
     serial = resolve_device(adb, args.device)
     client = AdbClient(adb, serial)
 
-    if args.cmd == "status":
-        cmd_status(client, args)
-    elif args.cmd == "watch":
-        cmd_watch(client, args)
-    elif args.cmd == "diag":
-        cmd_diag(client, args)
-    elif args.cmd == "shot":
-        cmd_shot(client, args)
-    elif args.cmd == "cap":
-        cmd_cap(client, args)
-    elif args.cmd == "combat":
-        cmd_combat(client, args)
+    dispatch = {
+        "status": cmd_status,
+        "watch": cmd_watch,
+        "diag": cmd_diag,
+        "shot": cmd_shot,
+        "cap": cmd_cap,
+        "mode": cmd_mode,
+        "combat": cmd_combat,
+        "combat-config": cmd_combat_config,
+        "plan": cmd_plan,
+        "dump": cmd_dump,
+        "screen": cmd_screen,
+        "events": cmd_events,
+        "ping": cmd_ping,
+        "fail": cmd_fail,
+        "sync": cmd_sync,
+        "wait": cmd_wait,
+        "tap": cmd_tap,
+        "swipe": cmd_swipe,
+        "back": cmd_back,
+    }
+    if args.cmd in dispatch:
+        dispatch[args.cmd](client, args)
+    elif args.cmd == "resync":
+        extras = ["--ez", "reset_memory", "true"] if args.reset_memory else None
+        print(client.broadcast_or_die("resync", extras).data)
+    elif args.cmd == "reset-trial":
+        print(client.broadcast_or_die("reset_trial").data)
+    elif args.cmd == "clear-failsafe":
+        print(client.broadcast_or_die("clear_fail_safe").data)
+    elif args.cmd == "launch-game":
+        extras = ["--es", "pkg", args.pkg] if args.pkg else None
+        print(client.broadcast_or_die("launch_game", extras).data)
+    elif args.cmd == "shadow":
+        print(client.broadcast_or_die("shadow_on" if args.state == "on" else "shadow_off").data)
+    elif args.cmd == "sanity":
+        print(client.broadcast_or_die("sanity", ["--ei", "value", str(args.value)]).data)
+    elif args.cmd == "rounds":
+        print(client.broadcast_or_die("rounds", ["--ei", "value", str(args.value)]).data)
+    elif args.cmd == "logs":
+        for l in client.logcat_mower("I")[-args.limit :]:
+            print(l)
+    elif args.cmd == "follow":
+        subprocess.run([adb, "-s", serial, "logcat", "-s", "Mower:I"], check=False)
     elif args.cmd == "a11y":
         ok = client.ensure_a11y()
         print("无障碍正常" if ok else "无障碍恢复失败，需在系统设置中手动勾选")
     elif args.cmd == "stop":
-        client.broadcast("stop")
-        print("已停止捕获")
-    elif args.cmd == "wait":
-        cmd_wait(client, args)
-    elif args.cmd == "tap":
-        cmd_tap(client, args)
+        print(client.broadcast_or_die("stop").data)
 
 
 if __name__ == "__main__":

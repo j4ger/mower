@@ -97,6 +97,9 @@ class CaptureService : Service() {
     private var lastCombatSquadScanEpoch = -1L
     private var combatSquadStableFrames = 0
     private var lastCombatDpOcrMonoMs = 0L
+    private var lastCombatDockCostsMonoMs = 0L
+    private var combatDockCostsDone = false
+    private var combatDockCostsAttempts = 0
     private var pendingSquadProbesEpoch = -1L
     private var pendingSquadProbes: Map<Int, SquadCardVisualProbe> = emptyMap()
     private var surfaceAttached = false
@@ -109,9 +112,13 @@ class CaptureService : Service() {
     private var suspendedWatchdogArmed = false
     private var lastFgFallbackProbeMonoMs = 0L
     private var nextPollMonoMs = 0L
-    /** 手动转储请求（调试页 / CLI dump）：下一帧无条件落盘。 */
+    /** 手动转储请求（调试页 / CLI dump）：下一帧无条件落盘，可选同步等待落盘路径。 */
     @Volatile
     private var dumpRequested = false
+    @Volatile
+    private var dumpWaitLatch: CountDownLatch? = null
+    @Volatile
+    private var dumpWaitPath: String? = null
     /** 最近一次上报到 RuntimeBus 的屏幕 id（变化才更新/记流水，避免每帧刷写）。 */
     private var lastReportedScreen: String? = null
     /** 授权结果暂存（拉起游戏后异步建流时使用；MediaProjection 授权有时效）。 */
@@ -603,6 +610,10 @@ class CaptureService : Service() {
         projection = null
         clearFailRing()
         framePool.clear()
+        dumpRequested = false
+        dumpWaitPath = null
+        dumpWaitLatch?.countDown()
+        dumpWaitLatch = null
     }
 
     /**
@@ -1384,7 +1395,13 @@ class CaptureService : Service() {
             RuntimeBus.update { it.copy(lastDumpPath = f.absolutePath) }
             RuntimeBus.log("转储帧 #$n → ${f.name}")
             bmp.recycle()
-        }.onFailure { Log.w(TAG, "dumpFrame failed: ${it.message}") }
+            dumpWaitPath = f.absolutePath
+        }.onFailure {
+            Log.w(TAG, "dumpFrame failed: ${it.message}")
+            dumpWaitPath = null
+        }
+        dumpWaitLatch?.countDown()
+        dumpWaitLatch = null
     }
 
     /**
@@ -1663,6 +1680,54 @@ class CaptureService : Service() {
         RuntimeBus.log("已请求转储下一帧")
     }
 
+    /** 同步请求并等待下一帧落盘，供 Debug 广播 `cmd=dump --ez sync true` 直接返回路径（绝不在捕获线程调用）。 */
+    fun dumpNextFrameSync(timeoutMs: Long = 2_000L): String? {
+        if (destroyed || projection == null || interactivePaused || screenOff || targetBackgrounded || combatFailSafeLatched) {
+            return null
+        }
+        val latch = CountDownLatch(1)
+        dumpWaitPath = null
+        dumpWaitLatch = latch
+        dumpRequested = true
+        RuntimeBus.log("已请求同步转储下一帧")
+        val ok = runCatching { latch.await(timeoutMs.coerceIn(200L, 5_000L), TimeUnit.MILLISECONDS) }
+            .getOrDefault(false)
+        if (!ok) {
+            if (dumpWaitLatch === latch) dumpWaitLatch = null
+            return null
+        }
+        return dumpWaitPath
+    }
+
+    /** 解除作战熔断锁存并强制重同步恢复捕获（仅供调试广播 `cmd=clear_fail_safe` 使用，保持 DRY_RUN 安全起步）。 */
+    private fun clearFailSafeInternal() {
+        if (destroyed) return
+        combatFailSafeLatched = false
+        interactivePaused = false
+        cancelAutoResume()
+        RuntimeBus.update {
+            it.copy(
+                combatExecMode = CombatExecMode.DRY_RUN,
+                border = BorderMode.MOWING,
+                stopReason = null,
+                stopHint = null,
+                interactive = false,
+                message = "已解除熔断锁存并重同步（预演态）",
+            )
+        }
+        MowerPrefs.saveConfig(this, RuntimeBus.state.value)
+        syncSurfaceAttachment()
+        resyncAllEngines(resetCombatMemory = true)
+        val fg = !screenOff && !targetBackgrounded && !a11yWasDown
+        pipeline?.setForeground(fg)
+        combatDriver?.setForeground(fg)
+        runCatching { MowerAccessibilityService.instance?.setBorder(BorderMode.MOWING) }
+        ensurePollingSchedule()
+        updateNotification()
+        RuntimeBus.log("CLI：已解除熔断锁存并重同步")
+        Log.i(TAG, "clearFailSafeInternal: latch cleared and resynced (fg=$fg)")
+    }
+
     /** 热更新日常计划：严格投递回 captureHandler 串行执行，杜绝跨线程操作 failRing / framePool。 */
     fun reloadFarm() {
         if (destroyed) return
@@ -1817,6 +1882,13 @@ class CaptureService : Service() {
                                 op = op,
                                 eliteTier = probe?.eliteTier?.toInt() ?: 0,
                                 portraitDhash = probe?.portraitDhash?.toLong(),
+                                portraitRgb = probe?.let {
+                                    Triple(
+                                        it.portraitR.toInt(),
+                                        it.portraitG.toInt(),
+                                        it.portraitB.toInt(),
+                                    )
+                                },
                                 ocrScore = line.score,
                             ),
                         )
@@ -1845,6 +1917,31 @@ class CaptureService : Service() {
                         if (dp != null && dp in 0..99) {
                             combatDriver?.setOcrDpAt(dp.toFloat(), batch.capturedAtMs.toLong())
                         }
+                    }
+                }
+                "combat_dock_costs" -> {
+                    val costs = MutableList(12) { -1 }
+                    var validCount = 0
+                    for (line in batch.lines) {
+                        val p = line.tag.removePrefix("p").toIntOrNull() ?: continue
+                        if (p !in 0..11 || line.score < 0.55f) continue
+                        // 过滤偶发混入的小菱形误识前缀，仅提取末 1..2 位纯数字（明日方舟干员费用 1..45）
+                        val tailDigits = Regex("""(\d{1,2})$""").find(line.text.trim())?.groupValues?.get(1) ?: continue
+                        val c = tailDigits.toIntOrNull() ?: continue
+                        if (c in 1..45) {
+                            costs[p] = c
+                            validCount++
+                        }
+                    }
+                    if (validCount >= 2) {
+                        combatDriver?.setDockCostsAt(costs, batch.capturedAtMs.toLong())
+                        if (validCount >= 4) {
+                            combatDockCostsDone = true
+                        }
+                        Log.i(TAG, "Combat t=0 dock costs OCR ($validCount/12): ${costs.joinToString(",")}")
+                    } else {
+                        val rawPreview = batch.lines.joinToString(",") { "${it.tag}='${it.text}'(${"%.2f".format(it.score)})" }
+                        Log.i(TAG, "Combat t=0 dock costs OCR weak ($validCount/12): $rawPreview")
                     }
                 }
             }
@@ -1900,7 +1997,31 @@ class CaptureService : Service() {
             combatSquadStableFrames = 0
         }
 
-        // 3) 战斗中（非手势子弹时间）：1 Hz 轻量单 ROI 识别右下角纯 DP 数字（避开 ◆ 图标）
+        if (!inBattle) {
+            combatDockCostsDone = false
+            combatDockCostsAttempts = 0
+            lastCombatDockCostsMonoMs = 0L
+        }
+
+        // 3) 战斗开局 t=0（等战斗 HUD 亮起后按每局最多 4 次重试，避免切场过渡帧或单帧失焦吞掉 1-shot）：
+        //    批扫底栏 12 卡右上角真实 DP 数字用于高精度二分图绑定
+        val hudReady = combatDriver?.isLastBattleHudPresent() == true
+        if (inBattle && hudReady && !gestureBusy && !combatDockCostsDone &&
+            combatDockCostsAttempts < 4 &&
+            nowMonoMs - lastCombatDockCostsMonoMs >= 1_500L &&
+            detectedScreen == "battle_running"
+        ) {
+            val dockRois = buildBattleDockCostRois(width, height)
+            if (dockRois.isNotEmpty() &&
+                dw.submitOcrBatch(rgba, width, height, "combat_dock_costs", dockRois, nowMonoMs)
+            ) {
+                lastCombatDockCostsMonoMs = nowMonoMs
+                combatDockCostsAttempts++
+                return
+            }
+        }
+
+        // 4) 战斗中（非手势子弹时间）：1 Hz 轻量单 ROI 识别右下角纯 DP 数字（避开 ◆ 图标）
         if (inBattle && !gestureBusy && nowMonoMs - lastCombatDpOcrMonoMs >= COMBAT_DP_OCR_INTERVAL_MS) {
             val dpRoi = buildBattleDpRoi(width, height)
             if (dw.submitOcrBatch(rgba, width, height, "combat_dp", listOf(dpRoi), nowMonoMs)) {
@@ -1966,6 +2087,36 @@ class CaptureService : Service() {
             NamedOcrRoi(tag = "s0", x0 = x0, y0 = 0.095f, x1 = x1, y1 = 0.185f),
             NamedOcrRoi(tag = "s1", x0 = x0, y0 = 0.18f, x1 = x1, y1 = 0.28f),
         )
+    }
+
+    /** 构造战斗底栏 12 张物理卡槽（p=0..11 右对齐）右上角 DP 数字区 ROI，与 `DockSpec::default()` 同构。 */
+    private fun buildBattleDockCostRois(width: Int, height: Int): List<NamedOcrRoi> {
+        val w = width.toFloat().coerceAtLeast(1f)
+        val h = height.toFloat().coerceAtLeast(1f)
+        val s = kotlin.math.min(h, w * (9f / 16f))
+        val rightMarginS = 0.002f
+        val bottomCenterS = 0.088f
+        val slotW = 0.162f
+        val slotH = 0.172f
+        val stepS = slotW + 0.002f
+        val out = ArrayList<NamedOcrRoi>(12)
+        for (p in 0 until 12) {
+            val rPx = w - (rightMarginS + p * stepS) * s
+            val lPx = rPx - slotW * s
+            if (lPx < -1f) break
+            val cy = h - bottomCenterS * s
+            val y0 = cy - 0.5f * slotH * s
+            val y1 = cy + 0.5f * slotH * s
+            // 精测实机 2400×1080（半分辨率 1200×540）：x ∈ [40%..98%] 完整包住贴右边的两位数字（如 27/18/15）
+            val nx0 = ((lPx + (rPx - lPx) * 0.40f) / w).coerceIn(0f, 1f)
+            val nx1 = ((lPx + (rPx - lPx) * 0.98f) / w).coerceIn(0f, 1f)
+            val ny0 = ((y0 + (y1 - y0) * 0.03f) / h).coerceIn(0f, 1f)
+            val ny1 = ((y0 + (y1 - y0) * 0.28f) / h).coerceIn(0f, 1f)
+            if (nx1 > nx0 && ny1 > ny0) {
+                out.add(NamedOcrRoi(tag = "p$p", x0 = nx0, y0 = ny0, x1 = nx1, y1 = ny1))
+            }
+        }
+        return out
     }
 
     /** 构造战斗右下角纯 DP 数字框 ROI（严格避开左侧 ◆ 图标，按 rb 锚点自适应任意宽高比）。 */
@@ -2069,6 +2220,43 @@ class CaptureService : Service() {
         fun dumpNextFrame(): Boolean {
             val svc = activeService ?: return false
             svc.dumpNextFrame()
+            return true
+        }
+
+        /** 同步等待下一帧落盘并返回绝对路径（超时或服务未运行时返回 null）。 */
+        fun dumpNextFrameSync(timeoutMs: Long = 2_000L): String? {
+            val svc = activeService ?: return null
+            return svc.dumpNextFrameSync(timeoutMs)
+        }
+
+        /** 强制重同步全部引擎（递增 screen_epoch、丢弃过期差分与 OCR，可选重置作战记忆）。 */
+        fun resyncAll(resetCombatMemory: Boolean = false): Boolean {
+            val svc = activeService ?: return false
+            svc.captureHandler.post {
+                if (!svc.destroyed) {
+                    svc.resyncAllEngines(resetCombatMemory = resetCombatMemory)
+                    RuntimeBus.log("CLI：已重同步全部引擎（resetMem=$resetCombatMemory）")
+                }
+            }
+            return true
+        }
+
+        /** 重置作战试次基线与事件银行（不重建 ONNX Session）。 */
+        fun resetCombatTrial(): Boolean {
+            val svc = activeService ?: return false
+            svc.captureHandler.post {
+                if (!svc.destroyed) {
+                    svc.combatDriver?.resetTrial()
+                    RuntimeBus.log("CLI：已重置作战试次")
+                }
+            }
+            return true
+        }
+
+        /** 解除作战熔断锁存并恢复预演态重同步。 */
+        fun clearFailSafe(): Boolean {
+            val svc = activeService ?: return false
+            svc.captureHandler.post { svc.clearFailSafeInternal() }
             return true
         }
 
