@@ -21,8 +21,8 @@ use crate::combat::estimator::{BattleStateEstimator, CombatObsView, TrackedDeplo
 use crate::combat::geometry::{
     detect_active_viewport, direction_drag_end, dock_slot_box_phys, dock_slot_center_phys,
     radial_retreat_point, radial_skill_point, radial_target_box, resolve_tile_box,
-    resolve_tile_center, resolve_tile_side_center, sanitize_norm, DockSpec, GridSpec, RadialSpec,
-    ScreenLayout, TileProjectionTable,
+    resolve_tile_center, resolve_tile_deploy_center, resolve_tile_side_center, sanitize_norm,
+    DockSpec, GridSpec, RadialSpec, ScreenLayout, TileProjectionTable,
 };
 use crate::combat::stage::SquadSlotPreset;
 use crate::combat::types::{
@@ -47,10 +47,11 @@ const DEPLOY_MISS_BACKOFF_MAX_TIER: u8 = 4;
 const DEATH_CHECK_GRACE_MS: u64 = 2500;
 const DEATH_CONFIRM_EMPTY_FRAMES: u8 = 6;
 
-/// 部署三段式手势时序常量（毫秒）。
-const DEPLOY_DRAG_TO_TILE_MS: u32 = 220;
-const DEPLOY_PAUSE_MS: u32 = 90;
-const DEPLOY_DRAG_DIR_MS: u32 = 160;
+/// 部署三段式手势时序常量（毫秒）：拖出卡片时游戏会切至 10° 侧视角 (`view_side`)，
+/// 280ms 拖至侧视角格点确保相机平移完全落定再抬指，随后 100ms 展开朝向菱形、180ms 划出朝向。
+const DEPLOY_DRAG_TO_TILE_MS: u32 = 280;
+const DEPLOY_PAUSE_MS: u32 = 100;
+const DEPLOY_DRAG_DIR_MS: u32 = 180;
 
 /// 轮盘交互（技能/撤退）三段式手势时序常量（毫秒）。
 const RADIAL_TAP_HOLD_MS: u32 = 50;
@@ -524,26 +525,37 @@ impl IntentToGesturePlanner {
                 else {
                     return Self::fail_safe(format!("部署地块框体非法: ({row}, {col})"));
                 };
+                // 关键实机物理规律：手指从底栏拖出干员卡瞬间，明日方舟展开左侧干员面板并将相机切至 10° 侧视角 (`view_side`)，
+                // 全图地块整体向右平移约 1 格（~160–210px @ 2400×1080，但不触发点选已部署干员的 0.56 相机居中）。
+                // 因此实际落点与划向起点必须锚定在纯 `view_side` 格点，而 `tile_box` 保持正常视角以对齐预演观察画面。
+                let (drop_x, drop_y) =
+                    resolve_tile_deploy_center(layout, &config.grid, tile_proj, *row, *col)
+                        .unwrap_or((tile_x, tile_y));
                 let Some((dir_x, dir_y)) =
-                    direction_drag_end(layout, &config.radial, (tile_x, tile_y), *dir)
+                    direction_drag_end(layout, &config.radial, (drop_x, drop_y), *dir)
                 else {
                     return Self::fail_safe("部署朝向终点坐标非法");
+                };
+                let Some((ghost_dir_x, ghost_dir_y)) =
+                    direction_drag_end(layout, &config.radial, (tile_x, tile_y), *dir)
+                else {
+                    return Self::fail_safe("幽灵朝向终点坐标非法");
                 };
 
                 let steps = vec![
                     GestureStep::Drag {
                         x1: dock_x,
                         y1: dock_y,
-                        x2: tile_x,
-                        y2: tile_y,
+                        x2: drop_x,
+                        y2: drop_y,
                         duration_ms: DEPLOY_DRAG_TO_TILE_MS,
                     },
                     GestureStep::Pause {
                         ms: DEPLOY_PAUSE_MS,
                     },
                     GestureStep::Drag {
-                        x1: tile_x,
-                        y1: tile_y,
+                        x1: drop_x,
+                        y1: drop_y,
                         x2: dir_x,
                         y2: dir_y,
                         duration_ms: DEPLOY_DRAG_DIR_MS,
@@ -573,8 +585,8 @@ impl IntentToGesturePlanner {
                     dir_vector: Some(NormArrow {
                         x1: tile_x,
                         y1: tile_y,
-                        x2: dir_x,
-                        y2: dir_y,
+                        x2: ghost_dir_x,
+                        y2: ghost_dir_y,
                     }),
                     radial_target: None,
                     badge_text,
@@ -1684,6 +1696,22 @@ impl CombatSession {
         }
     }
 
+    /// 注入开局 `t=0` 异步批 OCR 读到的底栏各物理卡槽费用（`p=0..11`，无效或未识别槽填 `-1`）。
+    pub fn set_dock_costs_at(&self, phys_costs: Vec<i32>, _captured_at_ms: u64) {
+        let mut arr = [None; crate::combat::geometry::MAX_PHYS_DOCK_SLOTS];
+        for (p, &v) in phys_costs
+            .iter()
+            .take(crate::combat::geometry::MAX_PHYS_DOCK_SLOTS)
+            .enumerate()
+        {
+            if (1..=99).contains(&v) {
+                arr[p] = Some(v as u8);
+            }
+        }
+        let mut slot = self.backend_slot.lock().unwrap_or_else(|e| e.into_inner());
+        slot.estimator.set_dock_costs(arr);
+    }
+
     /// 通知无障碍手势执行器进入/退出在途忙状态（子弹时间期间延后策略步并暂停 `bg_diff`/倍速采样）。
     pub fn set_gesture_busy(&self, busy: bool, _now_ms: u64) {
         {
@@ -1715,9 +1743,9 @@ impl CombatSession {
                 st.detected_speed_x,
             )
         };
-        let est = {
+        let (est, bind_summary) = {
             let slot = self.backend_slot.lock().unwrap_or_else(|e| e.into_inner());
-            slot.estimator.stats()
+            (slot.estimator.stats(), slot.estimator.dock_binding_summary())
         };
         let mut summary = format!(
             "dp={:.1} dep={} em={} ok={} miss={} died={} sk={} ret={} remaps={} foes={} sr={} ev={}(prev={}) psteps={}",
@@ -1743,10 +1771,11 @@ impl CombatSession {
             }
             let _ = write!(
                 &mut summary,
-                " hud={} spd={}x dock={}",
+                " hud={} spd={}x dock={} bind={}",
                 if hud { 1 } else { 0 },
                 spd,
-                est.detected_dock_count
+                est.detected_dock_count,
+                bind_summary,
             );
         }
         summary
@@ -1988,19 +2017,19 @@ mod tests {
             },
         ]);
         let sess2 = CombatSession::with_backend(Box::new(backend2), active_cfg).unwrap();
-        // t=1000ms: slot 0 真实部署（470ms -> 子弹时间延后至 1620ms，冷却对齐至 1670ms）
+        // t=1000ms: slot 0 真实部署（560ms -> 子弹时间延后至 1710ms，冷却对齐至 1760ms）
         let a1 = sess2
             .on_frame_slice(&frame, 320, 180, 0, 1000, false)
             .unwrap();
         assert_eq!(a1.steps.len(), 3);
-        // t=1640ms（手势已结束但仍 < 670ms 对齐冷却）：slot 2 被冷却抑制，steps=[] 且不写入 deployed_slots
+        // t=1720ms（手势已结束但仍 < 760ms 对齐冷却）：slot 2 被冷却抑制，steps=[] 且不写入 deployed_slots
         let a2 = sess2
-            .on_frame_slice(&frame, 320, 180, 0, 1640, false)
+            .on_frame_slice(&frame, 320, 180, 0, 1720, false)
             .unwrap();
         assert!(a2.steps.is_empty());
-        // t=1700ms (>= 670ms 冷却)：SkillOn slot 2 找不到已部署站位 -> FailSafe
+        // t=1780ms (>= 760ms 冷却)：SkillOn slot 2 找不到已部署站位 -> FailSafe
         let a3 = sess2
-            .on_frame_slice(&frame, 320, 180, 0, 1700, false)
+            .on_frame_slice(&frame, 320, 180, 0, 1780, false)
             .unwrap();
         assert!(matches!(a3.intent, CombatIntent::FailSafe { .. }));
         assert!(a3.cancel_pending);
@@ -2047,7 +2076,7 @@ mod tests {
         let session = CombatSession::with_backend(Box::new(backend), cfg).unwrap();
         let frame = vec![0u8; 320 * 180 * 4];
 
-        // 1) t=1000ms: Deploy 正常发射 3 段手势（Drag 220ms -> Pause 90ms -> Drag 160ms）
+        // 1) t=1000ms: Deploy 正常发射 3 段手势（Drag 280ms -> Pause 100ms -> Drag 180ms）
         let d1 = session
             .on_frame_slice(&frame, 320, 180, 0, 1000, false)
             .unwrap();
@@ -2055,15 +2084,15 @@ mod tests {
         assert!(matches!(
             d1.steps[0],
             GestureStep::Drag {
-                duration_ms: 220,
+                duration_ms: 280,
                 ..
             }
         ));
-        assert_eq!(d1.steps[1], GestureStep::Pause { ms: 90 });
+        assert_eq!(d1.steps[1], GestureStep::Pause { ms: 100 });
         assert!(matches!(
             d1.steps[2],
             GestureStep::Drag {
-                duration_ms: 160,
+                duration_ms: 180,
                 ..
             }
         ));
@@ -2074,9 +2103,9 @@ mod tests {
         // 幂等 set_mode(ActiveControl) 绝不能重置冷却计时器
         session.set_mode(CombatMode::ActiveControl);
 
-        // 2) t=1640ms（手势在途 620ms 已过，但距 t=1000ms 仍 < 670ms 对齐冷却）：手势被抑制为空，但 ghost 仍正常更新
+        // 2) t=1720ms（手势在途 710ms 已过，但距 t=1000ms 仍 < 760ms 对齐冷却）：手势被抑制为空，但 ghost 仍正常更新
         let d2 = session
-            .on_frame_slice(&frame, 320, 180, 0, 1640, false)
+            .on_frame_slice(&frame, 320, 180, 0, 1720, false)
             .unwrap();
         assert!(matches!(d2.intent, CombatIntent::SkillOn { slot: 1 }));
         assert!(
@@ -2088,9 +2117,9 @@ mod tests {
             "ghost preview must stay smooth during cooldown"
         );
 
-        // 3) t=1700ms（距 t=1000ms 已满 700ms >= 670ms）：Retreat 发射 3 段轮盘手势（Tap 50ms -> Pause 110ms -> Tap 50ms）
+        // 3) t=1780ms（距 t=1000ms 已满 780ms >= 760ms）：Retreat 发射 3 段轮盘手势（Tap 50ms -> Pause 110ms -> Tap 50ms）
         let d3 = session
-            .on_frame_slice(&frame, 320, 180, 0, 1700, false)
+            .on_frame_slice(&frame, 320, 180, 0, 1780, false)
             .unwrap();
         assert!(matches!(d3.intent, CombatIntent::Retreat { slot: 1 }));
         assert_eq!(d3.steps.len(), 3);
@@ -3372,7 +3401,7 @@ mod tests {
         // 验证 diagnostics_summary 末尾追加 dock= 且不破坏既有字段
         let sess = CombatSession::new_demo(default_combat_config()).unwrap();
         let diag = sess.diagnostics_summary();
-        assert!(diag.ends_with(" dock=0"), "unexpected diagnostics_summary: {diag}");
+        assert!(diag.contains(" dock=0 bind="), "unexpected diagnostics_summary: {diag}");
         assert!(diag.contains("hud=0 spd=1x"), "expected hud & spd in diagnostics_summary: {diag}");
     }
 
@@ -3570,9 +3599,66 @@ mod tests {
         let em = act_sess.on_frame_slice(&f1x, w, h, 0, 1000, false).unwrap();
         assert_eq!(em.steps.len(), 3);
         assert!(em.telemetry.battle_hud_present);
-        // t=1500ms (< 1000 + 470 + 150 = 1620ms): 仍在拖拽在途窗口，绝不提前推进 GRU
+        // t=1500ms (< 1000 + 560 + 150 = 1710ms): 仍在拖拽在途窗口，绝不提前推进 GRU
         let mid = act_sess.on_frame_slice(&f1x, w, h, 0, 1500, false).unwrap();
         assert_eq!(act_calls.load(Ordering::SeqCst), 1);
         assert!(mid.steps.is_empty());
+    }
+
+    #[test]
+    fn deploy_gesture_targets_view_side_while_ghost_stays_on_normal_view() {
+        let mut cfg = default_combat_config();
+        cfg.mode = CombatMode::ActiveControl;
+        cfg.grid = GridSpec::with_dimensions(6, 9);
+        let layout = ScreenLayout::new(2400, 1080).unwrap();
+        let proj = TileProjectionTable {
+            frame_w: 2400,
+            frame_h: 1080,
+            rows: 6,
+            cols: 9,
+            centers: vec![Some((0.291, 0.523)); 54],
+            side_centers: vec![Some((0.378, 0.554)); 54],
+            boxes: vec![
+                Some(NormRect {
+                    x0: 0.26,
+                    y0: 0.48,
+                    x1: 0.32,
+                    y1: 0.56,
+                });
+                54
+            ],
+        };
+        let raw = RawCombatOutput {
+            intent: CombatIntent::Deploy {
+                slot: 3,
+                row: 2,
+                col: 1,
+                dir: CombatDirection::Right,
+            },
+            confidence: 0.92,
+            target_tile: Some((2, 1)),
+            latency_ms: 4.0,
+            note: None,
+            v_obs: None,
+        };
+        let mut planner = IntentToGesturePlanner::new();
+        let planned =
+            planner.plan_with_projection(&raw, &cfg, &layout, Some(&proj), 1000, true, false);
+        assert_eq!(planned.steps.len(), 3);
+        match (&planned.steps[0], &planned.steps[2]) {
+            (
+                GestureStep::Drag { x2: d1_x, y2: d1_y, .. },
+                GestureStep::Drag { x1: d2_x, y1: d2_y, .. },
+            ) => {
+                assert!((*d1_x - 0.378).abs() < 1e-4, "drop x must target view_side");
+                assert!((*d1_y - 0.554).abs() < 1e-4, "drop y must target view_side");
+                assert!((*d2_x - 0.378).abs() < 1e-4, "dir swipe origin must start at view_side");
+                assert!((*d2_y - 0.554).abs() < 1e-4, "dir swipe origin must start at view_side");
+            }
+            other => panic!("unexpected steps: {other:?}"),
+        }
+        let ghost = planned.ghost.unwrap();
+        let arrow = ghost.drag_arrow.unwrap();
+        assert!((arrow.x2 - 0.291).abs() < 1e-4, "ghost arrow keeps normal-view tile alignment");
     }
 }

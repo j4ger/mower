@@ -118,6 +118,14 @@ class CombatDriver(
         }
     }
 
+    /** 注入开局 `t=0` 底栏 12 张物理卡槽实测 DP 数字（`-1` 表示未识别），触发 Rust 侧高精度二分图绑定。 */
+    fun setDockCostsAt(physCosts: List<Int>, capturedAtMs: Long) {
+        rwLock.readLock().withLock {
+            if (closed) return
+            session?.setDockCostsAt(physCosts, capturedAtMs.coerceAtLeast(0L).toULong())
+        }
+    }
+
     /** 当前已加载或明确损坏（`ModelLoadFailed`）的 ORT 文件指纹，防止损坏文件死循环重试。 */
     private var activeOrtKey: String? = null
     private var lastFailedOrtKey: String? = null

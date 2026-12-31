@@ -101,6 +101,7 @@ object CombatGameDataCatalog {
         val op: OpEntry,
         val eliteTier: Int,
         val portraitDhash: Long?,
+        val portraitRgb: Triple<Int, Int, Int>? = null,
         val ocrScore: Float,
     )
 
@@ -311,7 +312,17 @@ object CombatGameDataCatalog {
             selectBalanced8OfN(pool, stageMeta)
         }
 
-        // 按该精英阶段真实费用降序排布，与明日方舟底栏右贵左便宜排序一致，作为 t=0 二分图匹配先验
+        // 先对全部扫描到的编队干员（最多 12 人）按费用降序计算真实底栏先验位次 0..N-1，
+        // 确保 12 选 8 跳过高费未入选卡（如 27 费炎熔）时，其余干员的 expected_dock_rank 仍对齐真实底栏下标！
+        val fullOrdered = pool.sortedWith(
+            compareByDescending<ScannedSquadCard> { phaseFor(it).cost }
+                .thenByDescending { it.op.rarity }
+                .thenBy { it.cardIndex },
+        )
+        val fullRankByOpId = HashMap<String, Int>(fullOrdered.size)
+        fullOrdered.forEachIndexed { idx, card -> fullRankByOpId[card.op.id] = idx }
+
+        // 按该精英阶段真实费用降序排布，与明日方舟底栏右贵左便宜排序一致
         val ordered = chosen.sortedWith(
             compareByDescending<ScannedSquadCard> { phaseFor(it).cost }
                 .thenByDescending { it.op.rarity }
@@ -356,7 +367,15 @@ object CombatGameDataCatalog {
                     // Rust serde_json u64 需以无符号数字写入，避免负数溢出
                     put("portrait_dhash", java.lang.Long.toUnsignedString(card.portraitDhash).toBigInteger())
                 }
+                card.portraitRgb?.let { (r, g, b) ->
+                    put("portrait_rgb", JSONArray().apply {
+                        put(r.coerceIn(0, 255))
+                        put(g.coerceIn(0, 255))
+                        put(b.coerceIn(0, 255))
+                    })
+                }
                 put("skill_verified", false)
+                fullRankByOpId[op.id]?.let { put("expected_dock_rank", it) }
                 put("cost", ph.cost.toDouble())
                 put("is_melee", op.pos == "MELEE" || op.pos == "ALL")
                 put("is_ranged", op.pos == "RANGED" || op.pos == "ALL")

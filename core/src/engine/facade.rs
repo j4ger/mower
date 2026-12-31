@@ -77,6 +77,9 @@ pub struct SquadCardVisualProbe {
     pub occupied: bool,
     pub portrait_dhash: u64,
     pub elite_tier: u8,
+    pub portrait_r: u8,
+    pub portrait_g: u8,
+    pub portrait_b: u8,
     pub class_r: u8,
     pub class_g: u8,
     pub class_b: u8,
@@ -219,6 +222,9 @@ fn probe_squad_cards_slice(
                 occupied: false,
                 portrait_dhash: 0,
                 elite_tier: 0,
+                portrait_r: 0,
+                portrait_g: 0,
+                portrait_b: 0,
                 class_r: 0,
                 class_g: 0,
                 class_b: 0,
@@ -237,6 +243,9 @@ fn probe_squad_cards_slice(
                 occupied: false,
                 portrait_dhash: 0,
                 elite_tier: 0,
+                portrait_r: 0,
+                portrait_g: 0,
+                portrait_b: 0,
                 class_r: 0,
                 class_g: 0,
                 class_b: 0,
@@ -261,6 +270,12 @@ fn probe_squad_cards_slice(
             compute_dhash_rgba(rgba, width, height, stride, portrait_rect)
         } else {
             0
+        };
+
+        let (portrait_r, portrait_g, portrait_b) = if occupied {
+            sample_rect_mean_rgb_u8(rgba, width, height, stride, portrait_rect, 6)
+        } else {
+            (0, 0, 0)
         };
 
         // 2) 左下 LV 圆上方精英化徽标探测（x: 4%..34%, y: 54%..72%）：
@@ -292,6 +307,9 @@ fn probe_squad_cards_slice(
             occupied,
             portrait_dhash,
             elite_tier,
+            portrait_r,
+            portrait_g,
+            portrait_b,
             class_r,
             class_g,
             class_b,
@@ -376,7 +394,7 @@ fn probe_elite_chevron_tier(
             let luma = 0.299 * r + 0.587 * g + 0.114 * b;
             let chroma = r.max(g).max(b) - r.min(g).min(b);
             lumas[iy][ix] = luma;
-            if luma >= 0.74 && chroma <= 0.30 {
+            if luma >= 0.80 && chroma <= 0.14 {
                 bright_px += 1;
             }
         }
@@ -396,7 +414,7 @@ fn probe_elite_chevron_tier(
             } else {
                 0.0
             };
-            if (cur >= 0.68 || dx.max(dy) >= 0.28) && dx.max(dy) >= 0.22 {
+            if (cur >= 0.72 || dx.max(dy) >= 0.30) && dx.max(dy) >= 0.24 {
                 edge_px += 1;
             }
         }
@@ -405,10 +423,10 @@ fn probe_elite_chevron_tier(
     let total = (NX * NY) as f32;
     let bright_ratio = bright_px as f32 / total;
     let edge_ratio = edge_px as f32 / total;
-    // 保守阈值：均匀纯白衣物 edge_ratio 极低被滤除；仅高密度清晰亮边判定 E2，防止 E0 误报 E2
-    if (0.16..=0.65).contains(&bright_ratio) && edge_ratio >= 0.15 {
+    // 保守阈值：要求纯白低色度亮像素 + 极高局部锐边密度（仅真正金属白徽标触发），避免浅发/白衣误判 E1
+    if (0.16..=0.58).contains(&bright_ratio) && edge_ratio >= 0.18 {
         2
-    } else if (0.06..=0.55).contains(&bright_ratio) && edge_ratio >= 0.06 {
+    } else if (0.11..=0.42).contains(&bright_ratio) && edge_ratio >= 0.13 {
         1
     } else {
         0

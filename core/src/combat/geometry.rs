@@ -513,6 +513,28 @@ pub fn resolve_tile_center(
     tile_center(layout, grid, row, col)
 }
 
+/// 优先从精确 3D 投影表解析拖拽部署时的侧视角 (`view_side`) `(row, col)` 中心点（无左侧面板 `0.56` 平移下限）。
+///
+/// 为什么与 [resolve_tile_side_center] 区分：
+/// - 从底栏拖出干员卡时游戏直接切到固定 10° 侧视角 `view_side`，全图地块右移约 1 格但不做单格相机居中；
+/// - 点选已部署干员开技能/撤退时游戏还会额外平移相机把目标格推至 `>= 0.56 * act_w`（由 `resolve_tile_side_center` 处理）。
+pub fn resolve_tile_deploy_center(
+    layout: &ScreenLayout,
+    grid: &GridSpec,
+    proj: Option<&TileProjectionTable>,
+    row: u8,
+    col: u8,
+) -> Option<(f32, f32)> {
+    if let Some(table) = proj {
+        if table.matches_frame(layout.frame_w, layout.frame_h) {
+            return table
+                .tile_side_center(row, col)
+                .or_else(|| table.tile_center(row, col));
+        }
+    }
+    tile_center(layout, grid, row, col)
+}
+
 /// 优先从精确 3D 投影表解析选中干员侧视角 (`view_side`) 下的 `(row, col)` 中心点，供技能/撤退轮盘锚定。
 ///
 /// 为什么对左侧干员施加 `x >= act_x0 + 0.56 * act_w` 相机平移下限：

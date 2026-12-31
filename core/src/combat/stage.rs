@@ -221,9 +221,15 @@ pub struct SquadSlotPreset {
     /// 编队界面预采集的立绘 64-bit dHash（供开局 `t=0` 二分图卡槽匹配）。
     #[serde(default)]
     pub portrait_dhash: Option<u64>,
+    /// 编队界面预采集的立绘主色 RGB（用于同费干员如灰狼斑点 vs 粉毛安赛尔的零开销消歧）。
+    #[serde(default)]
+    pub portrait_rgb: Option<[u8; 3]>,
     /// 技能机制是否已由编队识别校验（未校验时连续 3 帧命中金色皇冠将允许安全兜底开启手动技能）。
     #[serde(default)]
     pub skill_verified: bool,
+    /// 在编队页全部扫描到的干员（最多 12 人）中按费用降序排的真实先验位次 `0..11`（解决 12 选 8 时未入选高费卡占位偏移）。
+    #[serde(default)]
+    pub expected_dock_rank: Option<u8>,
 }
 
 impl SquadSlotPreset {
@@ -404,7 +410,9 @@ impl SquadSlotPreset {
                 op_id: String::new(),
                 name_zh: String::new(),
                 portrait_dhash: None,
+                portrait_rgb: None,
                 skill_verified: false,
+                expected_dock_rank: None,
             },
             Self {
                 role: "sniper".into(),
@@ -456,7 +464,9 @@ impl SquadSlotPreset {
                 op_id: String::new(),
                 name_zh: String::new(),
                 portrait_dhash: None,
+                portrait_rgb: None,
                 skill_verified: false,
+                expected_dock_rank: None,
             },
             Self {
                 role: "caster".into(),
@@ -508,7 +518,9 @@ impl SquadSlotPreset {
                 op_id: String::new(),
                 name_zh: String::new(),
                 portrait_dhash: None,
+                portrait_rgb: None,
                 skill_verified: false,
+                expected_dock_rank: None,
             },
             Self {
                 role: "guard".into(),
@@ -555,7 +567,9 @@ impl SquadSlotPreset {
                 op_id: String::new(),
                 name_zh: String::new(),
                 portrait_dhash: None,
+                portrait_rgb: None,
                 skill_verified: false,
+                expected_dock_rank: None,
             },
             Self {
                 role: "defender".into(),
@@ -602,7 +616,9 @@ impl SquadSlotPreset {
                 op_id: String::new(),
                 name_zh: String::new(),
                 portrait_dhash: None,
+                portrait_rgb: None,
                 skill_verified: false,
+                expected_dock_rank: None,
             },
             Self {
                 role: "medic".into(),
@@ -654,7 +670,9 @@ impl SquadSlotPreset {
                 op_id: String::new(),
                 name_zh: String::new(),
                 portrait_dhash: None,
+                portrait_rgb: None,
                 skill_verified: false,
+                expected_dock_rank: None,
             },
             Self {
                 role: "supporter".into(),
@@ -706,7 +724,9 @@ impl SquadSlotPreset {
                 op_id: String::new(),
                 name_zh: String::new(),
                 portrait_dhash: None,
+                portrait_rgb: None,
                 skill_verified: false,
+                expected_dock_rank: None,
             },
             Self {
                 role: "specialist".into(),
@@ -753,7 +773,9 @@ impl SquadSlotPreset {
                 op_id: String::new(),
                 name_zh: String::new(),
                 portrait_dhash: None,
+                portrait_rgb: None,
                 skill_verified: false,
+                expected_dock_rank: None,
             },
         ]
     }

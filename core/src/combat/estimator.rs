@@ -169,6 +169,10 @@ pub struct BattleStateEstimator {
     /// 是否已完成 `t=0` 立绘二分图匹配初始化及其当时的可见卡数。
     dock_initialized: bool,
     dock_init_vis_count: u8,
+    /// `t=0` 异步批 OCR 读到的底栏各物理槽位真实费用（`p=0..11`，高费居右）。
+    dock_ocr_costs: [Option<u8>; MAX_PHYS_DOCK_SLOTS],
+    /// 是否已拿到至少 1 份有效底栏 OCR 费用并等待精细二分图重校准。
+    dock_ocr_costs_dirty: bool,
     /// 当前帧「逻辑槽位 -> 物理卡槽下标」映射；`None` 表示该干员当前不在底部手牌栏中。
     logical_to_physical_dock: [Option<u8>; V7_SQUAD_SLOTS],
     /// 当前帧在底部右对齐手牌栏中探测到的可见干员卡片数（1..=12，用于日志观测 `dock=N`）。
@@ -286,6 +290,8 @@ impl BattleStateEstimator {
             dock_initial_phys: [None; V7_SQUAD_SLOTS],
             dock_initialized: false,
             dock_init_vis_count: 0,
+            dock_ocr_costs: [None; MAX_PHYS_DOCK_SLOTS],
+            dock_ocr_costs_dirty: false,
             logical_to_physical_dock: [None; V7_SQUAD_SLOTS],
             detected_dock_count: 0,
             dock_remap_hits: 0,
@@ -369,11 +375,41 @@ impl BattleStateEstimator {
         self.dock_initial_phys.fill(None);
         self.dock_initialized = false;
         self.dock_init_vis_count = 0;
+        self.dock_ocr_costs = [None; MAX_PHYS_DOCK_SLOTS];
+        self.dock_ocr_costs_dirty = false;
         self.logical_to_physical_dock.fill(None);
         self.slot_crown_streak.fill(0);
         self.rebuild_squad_and_reach();
         if self.preset.is_some() {
             self.seed_static_tensors();
+        }
+    }
+
+    /// 注入开局 `t=0` 后台批 OCR 识别到的底部物理卡槽实时费用（`p=0..11`，最右为 0），
+    /// 触发下一帧高精度二分图重匹配并自动修正潜能减费或精英阶估算偏差。
+    pub fn set_dock_costs(&mut self, phys_costs: [Option<u8>; MAX_PHYS_DOCK_SLOTS]) {
+        if phys_costs.iter().any(|c| c.is_some()) {
+            self.dock_ocr_costs = phys_costs;
+            self.dock_ocr_costs_dirty = true;
+        }
+    }
+
+    /// 导出当前逻辑槽位到物理底栏下标的紧凑绑定摘要（如 `1,2,3,4,6,7,8,10`）。
+    pub fn dock_binding_summary(&self) -> String {
+        let mut parts = Vec::with_capacity(V7_SQUAD_SLOTS);
+        for k in 0..V7_SQUAD_SLOTS {
+            if !self.slot_active[k] {
+                continue;
+            }
+            match self.logical_to_physical_dock[k].or(self.dock_initial_phys[k]) {
+                Some(p) => parts.push(p.to_string()),
+                None => parts.push("-".to_string()),
+            }
+        }
+        if parts.is_empty() {
+            "-".to_string()
+        } else {
+            parts.join(",")
         }
     }
 
@@ -951,6 +987,8 @@ impl BattleStateEstimator {
         self.dock_initial_phys.fill(None);
         self.dock_initialized = false;
         self.dock_init_vis_count = 0;
+        self.dock_ocr_costs = [None; MAX_PHYS_DOCK_SLOTS];
+        self.dock_ocr_costs_dirty = false;
         self.logical_to_physical_dock.fill(None);
         self.detected_dock_count = 0;
         self.battle_hud_present = false;
@@ -1301,6 +1339,7 @@ impl BattleStateEstimator {
         let mut phys_deployable = [false; MAX_PHYS_DOCK_SLOTS];
         let mut phys_visible = [false; MAX_PHYS_DOCK_SLOTS];
         let mut phys_hashes = [0u64; MAX_PHYS_DOCK_SLOTS];
+        let mut phys_rgbs = [[0u8; 3]; MAX_PHYS_DOCK_SLOTS];
         for p in 0..max_phys {
             if let Some(rect) = dock_slot_box_phys(layout, dock, p as u8) {
                 let (mean_luma, mean_chroma) =
@@ -1320,6 +1359,12 @@ impl BattleStateEstimator {
                     let portrait_rect = dock_portrait_rect(rect);
                     phys_hashes[p] =
                         compute_dhash_rgba(rgba, width, height, stride_bytes, portrait_rect);
+                    let rgb = sample_rect_mean_rgb(rgba, width, height, stride_bytes, portrait_rect, 5);
+                    phys_rgbs[p] = [
+                        (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    ];
                 }
                 // 真实干员卡片（哪怕缺费灰化）必含非零立绘 2D 梯度或显著色度/高亮徽章；
                 // 排除纯色暗灰背景（如合成单测底色 chroma==0 && dHash==0），避免空栏被误计为 10~12 张手牌。
@@ -1354,9 +1399,11 @@ impl BattleStateEstimator {
                 }
             }
 
-            if has_any_preset_dhash && n_vis > 0 && active_n > 0 {
-                // B1 修复：开局 t=0 使用立绘 dHash 汉明距离 + 费用降序秩先验的精确最小权二分图匹配，
-                // 彻底消除潜能减费导致的费用乱序与同费干员位置互换。
+            let has_dock_ocr_costs = self.dock_ocr_costs.iter().any(|c| c.is_some());
+            if (has_any_preset_dhash || has_dock_ocr_costs) && n_vis > 0 && active_n > 0 {
+                // B1 + t=0 底栏实测费用精匹配：
+                // 优先使用全 12 人先验位次 `expected_dock_rank` + `t=0` 实测底栏 DP 数字 + 立绘 dHash，
+                // 彻底消除 12 选 8 时未入选高费卡占位、潜能减费乱序与同费干员位置互换。
                 let mut vis_phys = [0usize; MAX_PHYS_DOCK_SLOTS];
                 let mut vis_n = 0usize;
                 for p in 0..max_phys {
@@ -1365,7 +1412,10 @@ impl BattleStateEstimator {
                         vis_n += 1;
                     }
                 }
-                if (!self.dock_initialized || (vis_n as u8) > self.dock_init_vis_count) && vis_n > 0 {
+                let need_assign = !self.dock_initialized
+                    || (vis_n as u8) > self.dock_init_vis_count
+                    || self.dock_ocr_costs_dirty;
+                if need_assign && vis_n > 0 {
                     let mut cost_order = active_slots;
                     cost_order[..active_n].sort_by(|&a, &b| {
                         let ca = self.squad_presets.get(a).map_or(0.0, |op| op.cost);
@@ -1374,7 +1424,13 @@ impl BattleStateEstimator {
                     });
                     let mut expected_rank_p = [0.0f32; V7_SQUAD_SLOTS];
                     for (rank, &logical_k) in cost_order[..active_n].iter().enumerate() {
-                        expected_rank_p[logical_k] = if active_n <= 1 || vis_n <= 1 {
+                        expected_rank_p[logical_k] = if let Some(r) = self
+                            .squad_presets
+                            .get(logical_k)
+                            .and_then(|op| op.expected_dock_rank)
+                        {
+                            (r as f32).min((vis_n.saturating_sub(1)) as f32)
+                        } else if active_n <= 1 || vis_n <= 1 {
                             0.0
                         } else {
                             (rank as f32) * ((vis_n - 1) as f32) / ((active_n - 1) as f32)
@@ -1386,20 +1442,44 @@ impl BattleStateEstimator {
                     for i in 0..active_n {
                         let k = active_slots[i];
                         let preset_h = self.squad_presets.get(k).and_then(|op| op.portrait_dhash);
+                        let preset_rgb = self.squad_presets.get(k).and_then(|op| op.portrait_rgb);
+                        let preset_cost = self.squad_presets.get(k).map_or(15.0, |op| op.cost);
                         for j in 0..vis_n {
                             let p = vis_phys[j];
                             let hamming = match preset_h {
                                 Some(ref_h) => (ref_h ^ phys_hashes[p]).count_ones() as f32,
                                 None => 32.0,
                             };
-                            cost_mat[i][j] =
-                                hamming + 2.0 * (expected_rank_p[k] - p as f32).abs();
+                            // 立绘主色 RGB L1 距离（同费干员如灰狼斑点 vs 粉毛安赛尔区分度极强，且对缺费变暗做比例归一化）
+                            let rgb_pen = if let Some(prgb) = preset_rgb {
+                                let lrgb = phys_rgbs[p];
+                                let ps = (prgb[0] as f32 + prgb[1] as f32 + prgb[2] as f32).max(1.0);
+                                let ls = (lrgb[0] as f32 + lrgb[1] as f32 + lrgb[2] as f32).max(1.0);
+                                let dr = (prgb[0] as f32 / ps - lrgb[0] as f32 / ls).abs();
+                                let dg = (prgb[1] as f32 / ps - lrgb[1] as f32 / ls).abs();
+                                let db = (prgb[2] as f32 / ps - lrgb[2] as f32 / ls).abs();
+                                let chroma_dist = (dr + dg + db) * 60.0;
+                                let luma_dist = ((ps - ls).abs() / 765.0) * 18.0;
+                                chroma_dist + luma_dist
+                            } else {
+                                0.0
+                            };
+                            let rank_pen = (expected_rank_p[k] - p as f32).abs();
+                            if let Some(live_c) = self.dock_ocr_costs[p] {
+                                // 有实测底栏费用时：费用匹配占绝对主导（15×/费），再用主色色度与秩先验精确消歧同费干员
+                                let cost_diff = (preset_cost - live_c as f32).abs();
+                                cost_mat[i][j] =
+                                    15.0 * cost_diff + 2.5 * rank_pen + rgb_pen + 0.35 * hamming;
+                            } else {
+                                cost_mat[i][j] = hamming + rgb_pen + 2.5 * rank_pen;
+                            }
                         }
                     }
 
                     let assign = solve_min_cost_assignment(&cost_mat, dim);
                     self.dock_initial_phys.fill(None);
                     self.dock_ref_hashes.fill(None);
+                    let mut any_cost_updated = false;
                     for i in 0..active_n {
                         let j = assign[i];
                         if j < vis_n {
@@ -1409,10 +1489,32 @@ impl BattleStateEstimator {
                             if phys_hashes[p] != 0 {
                                 self.dock_ref_hashes[k] = Some(phys_hashes[p]);
                             }
+                            if let Some(live_c) = self.dock_ocr_costs[p] {
+                                if let Some(op) = self.squad_presets.get_mut(k) {
+                                    let live_f = live_c as f32;
+                                    if (op.cost - live_f).abs() <= 4.0 && (op.cost - live_f).abs() >= 0.5 {
+                                        op.cost = live_f;
+                                        let norm_c = (live_f / 35.0).clamp(0.0, 2.0);
+                                        self.static_squad_feats[k][0] = norm_c;
+                                        self.static_v11_squad_feats[k][0] = norm_c;
+                                        any_cost_updated = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if any_cost_updated {
+                        for k in 0..V7_SQUAD_SLOTS {
+                            if self.slot_active[k] {
+                                self.batch.squad[k * V7_SQUAD_FEAT] = self.static_squad_feats[k][0];
+                                self.v11_batch.squad[k * V11_SQUAD_FEAT] =
+                                    self.static_v11_squad_feats[k][0];
+                            }
                         }
                     }
                     self.dock_initialized = true;
                     self.dock_init_vis_count = vis_n as u8;
+                    self.dock_ocr_costs_dirty = false;
                 } else {
                     // 已锚定初始物理槽位：仅在卡面亮化时刷新 live dHash，绝不覆盖二分图匹配结果
                     for &k in &active_slots[..active_n] {
@@ -3337,6 +3439,41 @@ fn sample_rect_luma_chroma(
 }
 
 #[inline]
+fn sample_rect_mean_rgb(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    stride: usize,
+    rect: NormRect,
+    n: usize,
+) -> [f32; 3] {
+    let sw = w as usize;
+    let sh = h as usize;
+    let x0 = ((rect.x0 * w as f32).floor() as usize).min(sw.saturating_sub(1));
+    let y0 = ((rect.y0 * h as f32).floor() as usize).min(sh.saturating_sub(1));
+    let x1 = ((rect.x1 * w as f32).ceil() as usize).clamp(x0 + 1, sw);
+    let y1 = ((rect.y1 * h as f32).ceil() as usize).clamp(y0 + 1, sh);
+    let span_x = x1 - x0;
+    let span_y = y1 - y0;
+    let n = n.max(1);
+    let mut sr = 0.0f32;
+    let mut sg = 0.0f32;
+    let mut sb = 0.0f32;
+    for iy in 0..n {
+        let py = (y0 + (iy * span_y + span_y / 2) / n).min(y1 - 1);
+        let row_off = py * stride;
+        for ix in 0..n {
+            let px = (x0 + (ix * span_x + span_x / 2) / n).min(x1 - 1);
+            let idx = row_off + px * 4;
+            sr += rgba[idx] as f32 * (1.0 / 255.0);
+            sg += rgba[idx + 1] as f32 * (1.0 / 255.0);
+            sb += rgba[idx + 2] as f32 * (1.0 / 255.0);
+        }
+    }
+    let inv = 1.0 / (n * n) as f32;
+    [sr * inv, sg * inv, sb * inv]
+}
+
 fn sample_rect_max_luma(
     rgba: &[u8],
     w: u32,
@@ -4563,5 +4700,54 @@ mod tests {
             }
             assert_eq!(s1_mask, 0.0, "verified non-manual skill must never be overridden");
         }
+    }
+
+    #[test]
+    fn t0_dock_ocr_costs_and_full_rank_prevent_unselected_high_cost_mismatch() {
+        let mut est = BattleStateEstimator::new();
+        est.load_stage_preset(&synthetic_1_7_json()).unwrap();
+        let w = 1200u32;
+        let h = 540u32;
+        let stride = (w as usize) * 4;
+        let layout = ScreenLayout::new(w, h).unwrap();
+        let dock = DockSpec::default();
+
+        // 模拟 12 人手牌中最高费 p=0 (27费炎熔) 未入选 8 槽；入选 8 槽从 p=1 (18费阿米娅) 开始
+        let mut presets = SquadSlotPreset::standard_8op_defaults();
+        let selected_costs = [20.0, 17.0, 17.0, 16.0, 15.0, 14.0, 10.0, 9.0];
+        let full_ranks = [1u8, 2, 3, 4, 5, 7, 8, 10];
+        for (k, p) in presets.iter_mut().enumerate() {
+            p.cost = selected_costs[k];
+            p.expected_dock_rank = Some(full_ranks[k]);
+            p.portrait_dhash = Some(0x1111_2222_3333_4444u64 ^ ((k as u64) << 12));
+        }
+        est.set_squad_presets(presets);
+
+        // 构造 12 张可见底栏卡（含未入选 p=0 炎熔27、p=6、p=9、p=11）
+        let mut frame = vec![60u8; (h as usize) * stride];
+        for p in 0..12u8 {
+            let rect = dock_slot_box_phys(&layout, &dock, p).unwrap();
+            paint_rect(&mut frame, w, h, stride, rect, [120 + p * 8, 90 + p * 5, 140, 255]);
+        }
+
+        // 先跑 1 帧初始化，再注入 t=0 实测底栏 12 卡 DP 数字（p=0 为 27，p=1 为 18）
+        let tracked = [None; V7_SQUAD_SLOTS];
+        let _ = est.update_from_frame_versioned(
+            &frame, w, h, stride, &layout, &dock, 0.25, Some(10.0), &tracked, None,
+            &[false; V7_SQUAD_SLOTS], false,
+        );
+        est.set_dock_costs([
+            Some(27), Some(18), Some(17), Some(17), Some(16), Some(15),
+            Some(15), Some(14), Some(10), Some(9), Some(9), Some(7),
+        ]);
+        let _ = est.update_from_frame_versioned(
+            &frame, w, h, stride, &layout, &dock, 0.25, Some(10.0), &tracked, None,
+            &[false; V7_SQUAD_SLOTS], false,
+        );
+
+        let map = est.logical_to_physical_dock();
+        assert_eq!(map[0], Some(1), "阿米娅(20->18) 必须精确绑定到 p=1 而绝不误绑到 p=0(27费炎熔)");
+        assert_eq!(map[6], Some(8), "苇草(10) 必须精确绑定到 p=8");
+        assert!((est.squad_presets[0].cost - 18.0).abs() < 1e-3, "阿米娅预设费用应被实测底栏自动校准为 18");
     }
 }
