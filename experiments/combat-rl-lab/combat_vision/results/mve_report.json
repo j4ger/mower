@@ -1,0 +1,168 @@
+{
+  "n_params": 138338,
+  "fp32_kb": 544.8,
+  "int8_kb": 215.7,
+  "cpu4_int8_p50_ms": 2.03,
+  "cpu4_int8_p95_ms": 2.23,
+  "baseline_val_4stages": {
+    "label": "RGB_Heuristic_val_4stages",
+    "n_frames": 12,
+    "ground_prec": 0.6,
+    "ground_rec": 0.237,
+    "ground_f1": 0.34,
+    "ground_tp_fp_fn": [
+      9,
+      6,
+      29
+    ],
+    "ground_pos_mae": 0.842,
+    "stack_ge2_mae": 1.667,
+    "vfx_fp_per_frame": 1.0,
+    "air_prec": 0.0,
+    "air_rec": 0.0,
+    "air_f1": 0.0,
+    "air_tp_fp_fn": [
+      0,
+      0,
+      26
+    ]
+  },
+  "baseline_unseen_01": {
+    "label": "RGB_Heuristic_unseen_0-1_Waydroid",
+    "n_frames": 10,
+    "ground_prec": 0.5,
+    "ground_rec": 0.045,
+    "ground_f1": 0.083,
+    "ground_tp_fp_fn": [
+      1,
+      1,
+      21
+    ],
+    "ground_pos_mae": 1.0,
+    "stack_ge2_mae": 2.0,
+    "vfx_fp_per_frame": 0.0,
+    "air_prec": 0.0,
+    "air_rec": 0.0,
+    "air_f1": 0.0,
+    "air_tp_fp_fn": [
+      0,
+      0,
+      0
+    ]
+  },
+  "fp32_val_4stages": {
+    "label": "DensityNet_FP32_val_4stages",
+    "n_frames": 12,
+    "ground_prec": 0.778,
+    "ground_rec": 0.553,
+    "ground_f1": 0.646,
+    "ground_tp_fp_fn": [
+      21,
+      6,
+      17
+    ],
+    "ground_pos_mae": 0.61,
+    "stack_ge2_mae": 1.349,
+    "vfx_fp_per_frame": 0.667,
+    "air_prec": 0.818,
+    "air_rec": 0.692,
+    "air_f1": 0.75,
+    "air_tp_fp_fn": [
+      18,
+      4,
+      8
+    ]
+  },
+  "fp32_unseen_01": {
+    "label": "DensityNet_FP32_UNSEEN_0-1_Waydroid",
+    "n_frames": 10,
+    "ground_prec": 1.0,
+    "ground_rec": 0.182,
+    "ground_f1": 0.308,
+    "ground_tp_fp_fn": [
+      4,
+      0,
+      18
+    ],
+    "ground_pos_mae": 0.837,
+    "stack_ge2_mae": 1.978,
+    "vfx_fp_per_frame": 0.0,
+    "air_prec": 0.0,
+    "air_rec": 0.0,
+    "air_f1": 0.0,
+    "air_tp_fp_fn": [
+      0,
+      0,
+      0
+    ]
+  },
+  "fp32_unseen_01_nodiff": {
+    "label": "DensityNet_FP32_UNSEEN_0-1_NoDiff",
+    "n_frames": 10,
+    "ground_prec": 1.0,
+    "ground_rec": 0.318,
+    "ground_f1": 0.483,
+    "ground_tp_fp_fn": [
+      7,
+      0,
+      15
+    ],
+    "ground_pos_mae": 0.801,
+    "stack_ge2_mae": 1.919,
+    "vfx_fp_per_frame": 0.0,
+    "air_prec": 0.0,
+    "air_rec": 0.0,
+    "air_f1": 0.0,
+    "air_tp_fp_fn": [
+      0,
+      0,
+      0
+    ]
+  },
+  "int8_val_4stages": {
+    "label": "DensityNet_INT8_val_4stages",
+    "n_frames": 12,
+    "ground_prec": 0.808,
+    "ground_rec": 0.553,
+    "ground_f1": 0.656,
+    "ground_tp_fp_fn": [
+      21,
+      5,
+      17
+    ],
+    "ground_pos_mae": 0.611,
+    "stack_ge2_mae": 1.341,
+    "vfx_fp_per_frame": 0.667,
+    "air_prec": 0.818,
+    "air_rec": 0.692,
+    "air_f1": 0.75,
+    "air_tp_fp_fn": [
+      18,
+      4,
+      8
+    ]
+  },
+  "int8_unseen_01": {
+    "label": "DensityNet_INT8_UNSEEN_0-1_Waydroid",
+    "n_frames": 10,
+    "ground_prec": 1.0,
+    "ground_rec": 0.136,
+    "ground_f1": 0.24,
+    "ground_tp_fp_fn": [
+      3,
+      0,
+      19
+    ],
+    "ground_pos_mae": 0.84,
+    "stack_ge2_mae": 1.974,
+    "vfx_fp_per_frame": 0.0,
+    "air_prec": 0.0,
+    "air_rec": 0.0,
+    "air_f1": 0.0,
+    "air_tp_fp_fn": [
+      0,
+      0,
+      0
+    ]
+  }
+}

@@ -1,0 +1,900 @@
+{
+  "version": "v12.0",
+  "device": "cuda",
+  "gpu_name": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "test_1_model_apc_range_grid": {
+    "elapsed_s": 1.95,
+    "mini_M": 15.95,
+    "full_M": 87.88,
+    "moe_parity": 5e-07,
+    "cuda_bf16_gmm_ok": true,
+    "prior_std": 0.137,
+    "role_cov_counts": [
+      30,
+      136,
+      61,
+      195,
+      136,
+      174,
+      13,
+      224,
+      92,
+      182
+    ]
+  },
+  "test_2_aux_dr_sil_klein4_vtrace": {
+    "elapsed_s": 0.33,
+    "sil_stats": {
+      "total": 24,
+      "t1_chunks": 24,
+      "t2_chunks": 0,
+      "bc_chunks": 6,
+      "min_bc_chunks": 6,
+      "bc_frac": 0.25,
+      "hindsight_chunks": 0,
+      "stages": 23
+    },
+    "vtrace_clip_frac": 0.0
+  },
+  "test_3_draft_v12_dynamic_m_grpo": {
+    "elapsed_s": 0.7,
+    "tested_ms": [
+      24,
+      64,
+      216,
+      512
+    ],
+    "grpo_metrics": {
+      "pg_loss": 2.086162567138672e-07,
+      "pg_op": 1.043081283569336e-07,
+      "pg_sk": 1.043081283569336e-07,
+      "ent_op": 4.065873146057129,
+      "ent_sk": 0.5428009033203125,
+      "approx_kl": 0.0,
+      "kl_bc": -2.145028821232131e-09,
+      "adv_abs_mean": 1.2465959787368774
+    }
+  },
+  "test_4_export_v12_zero_leak_parity": {
+    "elapsed_s": 8.61,
+    "export_no_vobs": {
+      "export_v_obs": false,
+      "pt_vs_fp32_max_abs_diff": 1.3e-06,
+      "rewrite": {
+        "rewritten_gather_matmuls": 16,
+        "quantized_3d_tables": 8,
+        "shared_dql_nodes": 12,
+        "excluded_fp32_nodes": [
+          "/action_head/action_head.0/Gemm",
+          "/action_head/action_head.0/Gemm_MatMul",
+          "/action_head/action_head.2/Gemm",
+          "/action_head/action_head.2/Gemm_MatMul",
+          "/blocks.2/ffn/router/Gemm",
+          "/blocks.2/ffn/router/Gemm_MatMul",
+          "/blocks.3/ffn/router/Gemm",
+          "/blocks.3/ffn/router/Gemm_MatMul",
+          "/blocks.4/ffn/router/Gemm",
+          "/blocks.4/ffn/router/Gemm_MatMul",
+          "/blocks.5/ffn/router/Gemm",
+          "/blocks.5/ffn/router/Gemm_MatMul",
+          "/grid_back_attn/MatMul",
+          "/grid_back_attn/MatMul_1",
+          "/grid_back_attn/k_proj/MatMul",
+          "/grid_back_attn/o_proj/MatMul",
+          "/grid_back_attn/q_proj/MatMul",
+          "/grid_back_attn/v_proj/MatMul",
+          "/range_enc/conv1/Conv",
+          "/range_enc/conv2/Conv",
+          "/range_enc/fc/Gemm",
+          "/range_enc/fc/Gemm_MatMul",
+          "/risk_head/risk_head.0/Gemm",
+          "/risk_head/risk_head.0/Gemm_MatMul",
+          "/risk_head/risk_head.2/Gemm",
+          "/risk_head/risk_head.2/Gemm_MatMul",
+          "/slot_k/MatMul",
+          "/slot_q/Gemm",
+          "/slot_q/Gemm_MatMul",
+          "/td_geom_proj/MatMul",
+          "/td_geom_skip/MatMul",
+          "/td_gr_proj/MatMul",
+          "/td_out/MatMul",
+          "/td_sq_gate/Gemm",
+          "/td_sq_gate/Gemm_MatMul",
+          "/tile_k/MatMul",
+          "/tile_q/Gemm",
+          "/tile_q/Gemm_MatMul"
+        ]
+      },
+      "combat_fp32": {
+        "file_mb": 48.63,
+        "n_inputs": 15,
+        "input_shapes": {
+          "grid": [
+            1,
+            38,
+            10,
+            14
+          ],
+          "squad": [
+            1,
+            12,
+            74
+          ],
+          "glob": [
+            1,
+            36
+          ],
+          "entities": [
+            1,
+            16,
+            18
+          ],
+          "entity_tiles": [
+            1,
+            16
+          ],
+          "events": [
+            1,
+            64,
+            15
+          ],
+          "event_tiles": [
+            1,
+            64
+          ],
+          "squad_tiles": [
+            1,
+            12
+          ],
+          "range_grid": [
+            1,
+            12,
+            2,
+            9,
+            11
+          ],
+          "mask_type": [
+            1,
+            4
+          ],
+          "mask_slot": [
+            1,
+            4,
+            12
+          ],
+          "mask_tile": [
+            1,
+            12,
+            140
+          ],
+          "dir_bias": [
+            1,
+            12,
+            140,
+            4,
+            12
+          ],
+          "pair_bias": [
+            1,
+            140,
+            140,
+            4
+          ],
+          "h_in": [
+            1,
+            16,
+            224
+          ]
+        },
+        "output_names": [
+          "act5_logits",
+          "slot_logits",
+          "td_logits",
+          "h_out"
+        ],
+        "MatMul_fp32": 142,
+        "Gemm_fp32": 16,
+        "MatMulInteger": 0,
+        "ConvInteger": 0,
+        "DequantizeLinear": 0,
+        "DynamicQuantizeLinear": 0,
+        "Gather": 69,
+        "dtype_mb": {
+          "FLOAT": 48.41
+        },
+        "big_u8_count": 0,
+        "big_s8_count": 0,
+        "big_fp32_count": 108,
+        "fp32_router_weights": 4,
+        "quantized_router_weights": 0,
+        "quantized_head_weights": 0,
+        "quantized_draft_ptr_weights": 0,
+        "quantized_excluded_ops": 0,
+        "leaked_training_items": 0
+      },
+      "combat_int8_u8u8": {
+        "file_mb": 15.39,
+        "n_inputs": 15,
+        "input_shapes": {
+          "grid": [
+            1,
+            38,
+            10,
+            14
+          ],
+          "squad": [
+            1,
+            12,
+            74
+          ],
+          "glob": [
+            1,
+            36
+          ],
+          "entities": [
+            1,
+            16,
+            18
+          ],
+          "entity_tiles": [
+            1,
+            16
+          ],
+          "events": [
+            1,
+            64,
+            15
+          ],
+          "event_tiles": [
+            1,
+            64
+          ],
+          "squad_tiles": [
+            1,
+            12
+          ],
+          "range_grid": [
+            1,
+            12,
+            2,
+            9,
+            11
+          ],
+          "mask_type": [
+            1,
+            4
+          ],
+          "mask_slot": [
+            1,
+            4,
+            12
+          ],
+          "mask_tile": [
+            1,
+            12,
+            140
+          ],
+          "dir_bias": [
+            1,
+            12,
+            140,
+            4,
+            12
+          ],
+          "pair_bias": [
+            1,
+            140,
+            140,
+            4
+          ],
+          "h_in": [
+            1,
+            16,
+            224
+          ]
+        },
+        "output_names": [
+          "act5_logits",
+          "slot_logits",
+          "td_logits",
+          "h_out"
+        ],
+        "MatMul_fp32": 52,
+        "Gemm_fp32": 0,
+        "MatMulInteger": 106,
+        "ConvInteger": 10,
+        "DequantizeLinear": 0,
+        "DynamicQuantizeLinear": 86,
+        "Gather": 101,
+        "dtype_mb": {
+          "FLOAT": 3.77,
+          "UINT8": 11.2,
+          "INT64": 0.0
+        },
+        "big_u8_count": 99,
+        "big_s8_count": 0,
+        "big_fp32_count": 9,
+        "fp32_router_weights": 4,
+        "quantized_router_weights": 0,
+        "quantized_head_weights": 0,
+        "quantized_draft_ptr_weights": 0,
+        "quantized_excluded_ops": 0,
+        "leaked_training_items": 0
+      },
+      "dir_bias_5d_dynamic_slot_gather": {
+        "slots_tested": 12,
+        "pt_vs_fp32_td_max_diff": 2e-06,
+        "fp32_top1_exact": 1.0,
+        "int8_top1_exact": 1.0,
+        "distinct_td_picks": 12,
+        "passed": true
+      },
+      "parity_gate": {
+        "n_frames": 16,
+        "act5_top1": 1.0,
+        "td_top1": 1.0,
+        "max_kl_a5": 1e-06,
+        "max_kl_td": 0.002167,
+        "max_kl": 0.002167,
+        "mean_h_out_rel_l2": 0.0217,
+        "passed": true
+      },
+      "draft_encode_int8": {
+        "file_mb": 5.02,
+        "n_inputs": 10,
+        "input_shapes": {
+          "grid0": [
+            1,
+            38,
+            10,
+            14
+          ],
+          "stage_preview": [
+            1,
+            16
+          ],
+          "cand_feats": [
+            1,
+            "M",
+            64
+          ],
+          "cand_valid": [
+            1,
+            "M"
+          ],
+          "skill_feats": [
+            1,
+            "M",
+            3,
+            32
+          ],
+          "skill_mask": [
+            1,
+            "M",
+            3
+          ],
+          "cand_range_grid": [
+            1,
+            "M",
+            3,
+            2,
+            9,
+            11
+          ],
+          "events": [
+            1,
+            64,
+            15
+          ],
+          "event_tiles": [
+            1,
+            64
+          ],
+          "pair_bias": [
+            1,
+            140,
+            140,
+            4
+          ]
+        },
+        "output_names": [
+          "h_cand",
+          "h_skills",
+          "ctx_tokens"
+        ],
+        "MatMul_fp32": 15,
+        "Gemm_fp32": 0,
+        "MatMulInteger": 50,
+        "ConvInteger": 10,
+        "DequantizeLinear": 0,
+        "DynamicQuantizeLinear": 50,
+        "Gather": 10,
+        "dtype_mb": {
+          "FLOAT": 1.42,
+          "UINT8": 3.36,
+          "INT64": 0.0
+        },
+        "big_u8_count": 51,
+        "big_s8_count": 0,
+        "big_fp32_count": 1,
+        "fp32_router_weights": 0,
+        "quantized_router_weights": 0,
+        "quantized_head_weights": 0,
+        "quantized_draft_ptr_weights": 0,
+        "quantized_excluded_ops": 0,
+        "leaked_training_items": 0,
+        "excluded_fp32_nodes": [
+          "/range_enc/conv1/Conv",
+          "/range_enc/conv2/Conv",
+          "/range_enc/fc/Gemm",
+          "/range_enc/fc/Gemm_MatMul"
+        ]
+      },
+      "draft_step_int8": {
+        "file_mb": 1.66,
+        "n_inputs": 9,
+        "input_shapes": {
+          "h_cand": [
+            1,
+            "M",
+            224
+          ],
+          "h_skills": [
+            1,
+            "M",
+            3,
+            224
+          ],
+          "skill_mask": [
+            1,
+            "M",
+            3
+          ],
+          "ctx_tokens": [
+            1,
+            21,
+            224
+          ],
+          "selected_embs": [
+            1,
+            12,
+            224
+          ],
+          "selected_valid": [
+            1,
+            12
+          ],
+          "avail_op_mask": [
+            1,
+            "M"
+          ],
+          "step_idx": [
+            1
+          ],
+          "role_cov": [
+            1,
+            10
+          ]
+        },
+        "output_names": [
+          "op_logits",
+          "skill_logits",
+          "chosen_pair_emb"
+        ],
+        "MatMul_fp32": 11,
+        "Gemm_fp32": 0,
+        "MatMulInteger": 13,
+        "ConvInteger": 0,
+        "DequantizeLinear": 0,
+        "DynamicQuantizeLinear": 11,
+        "Gather": 8,
+        "dtype_mb": {
+          "FLOAT": 0.83,
+          "UINT8": 0.75
+        },
+        "big_u8_count": 12,
+        "big_s8_count": 0,
+        "big_fp32_count": 4,
+        "fp32_router_weights": 0,
+        "quantized_router_weights": 0,
+        "quantized_head_weights": 0,
+        "quantized_draft_ptr_weights": 0,
+        "quantized_excluded_ops": 0,
+        "leaked_training_items": 0,
+        "excluded_fp32_nodes": [
+          "/MatMul",
+          "/MatMul_1",
+          "/ptr_k/MatMul",
+          "/ptr_q/Gemm",
+          "/ptr_q/Gemm_MatMul",
+          "/skill_direct_bias/MatMul",
+          "/skill_ptr_k/MatMul",
+          "/skill_ptr_q/Gemm",
+          "/skill_ptr_q/Gemm_MatMul"
+        ]
+      },
+      "draft_dynamic_m_parity": {
+        "M=64": {
+          "encode_pt_fp32_diff": 2.4e-06,
+          "step_pt_fp32_diff": 2e-07,
+          "op_kl_max": 2e-06,
+          "sk_kl_max": 0.0,
+          "op_top1": 1.0,
+          "sk_top1": 1.0
+        },
+        "M=216": {
+          "encode_pt_fp32_diff": 2.9e-06,
+          "step_pt_fp32_diff": 2e-07,
+          "op_kl_max": 2e-06,
+          "sk_kl_max": 1.2e-05,
+          "op_top1": 1.0,
+          "sk_top1": 1.0
+        },
+        "M=512": {
+          "encode_pt_fp32_diff": 2.4e-06,
+          "step_pt_fp32_diff": 3e-07,
+          "op_kl_max": 2e-06,
+          "sk_kl_max": 2e-06,
+          "op_top1": 1.0,
+          "sk_top1": 1.0
+        }
+      }
+    },
+    "export_with_vobs": {
+      "export_v_obs": true,
+      "pt_vs_fp32_max_abs_diff": 1.3e-06,
+      "rewrite": {
+        "rewritten_gather_matmuls": 16,
+        "quantized_3d_tables": 8,
+        "shared_dql_nodes": 12,
+        "excluded_fp32_nodes": [
+          "/action_head/action_head.0/Gemm",
+          "/action_head/action_head.0/Gemm_MatMul",
+          "/action_head/action_head.2/Gemm",
+          "/action_head/action_head.2/Gemm_MatMul",
+          "/blocks.2/ffn/router/Gemm",
+          "/blocks.2/ffn/router/Gemm_MatMul",
+          "/blocks.3/ffn/router/Gemm",
+          "/blocks.3/ffn/router/Gemm_MatMul",
+          "/blocks.4/ffn/router/Gemm",
+          "/blocks.4/ffn/router/Gemm_MatMul",
+          "/blocks.5/ffn/router/Gemm",
+          "/blocks.5/ffn/router/Gemm_MatMul",
+          "/grid_back_attn/MatMul",
+          "/grid_back_attn/MatMul_1",
+          "/grid_back_attn/k_proj/MatMul",
+          "/grid_back_attn/o_proj/MatMul",
+          "/grid_back_attn/q_proj/MatMul",
+          "/grid_back_attn/v_proj/MatMul",
+          "/range_enc/conv1/Conv",
+          "/range_enc/conv2/Conv",
+          "/range_enc/fc/Gemm",
+          "/range_enc/fc/Gemm_MatMul",
+          "/risk_head/risk_head.0/Gemm",
+          "/risk_head/risk_head.0/Gemm_MatMul",
+          "/risk_head/risk_head.2/Gemm",
+          "/risk_head/risk_head.2/Gemm_MatMul",
+          "/slot_k/MatMul",
+          "/slot_q/Gemm",
+          "/slot_q/Gemm_MatMul",
+          "/td_geom_proj/MatMul",
+          "/td_geom_skip/MatMul",
+          "/td_gr_proj/MatMul",
+          "/td_out/MatMul",
+          "/td_sq_gate/Gemm",
+          "/td_sq_gate/Gemm_MatMul",
+          "/tile_k/MatMul",
+          "/tile_q/Gemm",
+          "/tile_q/Gemm_MatMul",
+          "/v_obs_1/v_obs_1.0/Gemm",
+          "/v_obs_1/v_obs_1.0/Gemm_MatMul",
+          "/v_obs_1/v_obs_1.3/Gemm",
+          "/v_obs_1/v_obs_1.3/Gemm_MatMul",
+          "/v_obs_2/v_obs_2.0/Gemm",
+          "/v_obs_2/v_obs_2.0/Gemm_MatMul",
+          "/v_obs_2/v_obs_2.3/Gemm",
+          "/v_obs_2/v_obs_2.3/Gemm_MatMul",
+          "/v_obs_prior_1/v_obs_prior_1.0/Gemm",
+          "/v_obs_prior_1/v_obs_prior_1.0/Gemm_MatMul",
+          "/v_obs_prior_1/v_obs_prior_1.2/Gemm",
+          "/v_obs_prior_1/v_obs_prior_1.2/Gemm_MatMul",
+          "/v_obs_prior_2/v_obs_prior_2.0/Gemm",
+          "/v_obs_prior_2/v_obs_prior_2.0/Gemm_MatMul",
+          "/v_obs_prior_2/v_obs_prior_2.2/Gemm",
+          "/v_obs_prior_2/v_obs_prior_2.2/Gemm_MatMul"
+        ]
+      },
+      "combat_fp32": {
+        "file_mb": 49.55,
+        "n_inputs": 15,
+        "input_shapes": {
+          "grid": [
+            1,
+            38,
+            10,
+            14
+          ],
+          "squad": [
+            1,
+            12,
+            74
+          ],
+          "glob": [
+            1,
+            36
+          ],
+          "entities": [
+            1,
+            16,
+            18
+          ],
+          "entity_tiles": [
+            1,
+            16
+          ],
+          "events": [
+            1,
+            64,
+            15
+          ],
+          "event_tiles": [
+            1,
+            64
+          ],
+          "squad_tiles": [
+            1,
+            12
+          ],
+          "range_grid": [
+            1,
+            12,
+            2,
+            9,
+            11
+          ],
+          "mask_type": [
+            1,
+            4
+          ],
+          "mask_slot": [
+            1,
+            4,
+            12
+          ],
+          "mask_tile": [
+            1,
+            12,
+            140
+          ],
+          "dir_bias": [
+            1,
+            12,
+            140,
+            4,
+            12
+          ],
+          "pair_bias": [
+            1,
+            140,
+            140,
+            4
+          ],
+          "h_in": [
+            1,
+            16,
+            224
+          ]
+        },
+        "output_names": [
+          "act5_logits",
+          "slot_logits",
+          "td_logits",
+          "h_out",
+          "v_obs_mean",
+          "v_obs_std"
+        ],
+        "MatMul_fp32": 142,
+        "Gemm_fp32": 24,
+        "MatMulInteger": 0,
+        "ConvInteger": 0,
+        "DequantizeLinear": 0,
+        "DynamicQuantizeLinear": 0,
+        "Gather": 69,
+        "dtype_mb": {
+          "FLOAT": 49.32
+        },
+        "big_u8_count": 0,
+        "big_s8_count": 0,
+        "big_fp32_count": 110,
+        "fp32_router_weights": 4,
+        "quantized_router_weights": 0,
+        "quantized_head_weights": 0,
+        "quantized_draft_ptr_weights": 0,
+        "quantized_excluded_ops": 0,
+        "leaked_training_items": 0
+      },
+      "combat_int8_u8u8": {
+        "file_mb": 16.32,
+        "n_inputs": 15,
+        "input_shapes": {
+          "grid": [
+            1,
+            38,
+            10,
+            14
+          ],
+          "squad": [
+            1,
+            12,
+            74
+          ],
+          "glob": [
+            1,
+            36
+          ],
+          "entities": [
+            1,
+            16,
+            18
+          ],
+          "entity_tiles": [
+            1,
+            16
+          ],
+          "events": [
+            1,
+            64,
+            15
+          ],
+          "event_tiles": [
+            1,
+            64
+          ],
+          "squad_tiles": [
+            1,
+            12
+          ],
+          "range_grid": [
+            1,
+            12,
+            2,
+            9,
+            11
+          ],
+          "mask_type": [
+            1,
+            4
+          ],
+          "mask_slot": [
+            1,
+            4,
+            12
+          ],
+          "mask_tile": [
+            1,
+            12,
+            140
+          ],
+          "dir_bias": [
+            1,
+            12,
+            140,
+            4,
+            12
+          ],
+          "pair_bias": [
+            1,
+            140,
+            140,
+            4
+          ],
+          "h_in": [
+            1,
+            16,
+            224
+          ]
+        },
+        "output_names": [
+          "act5_logits",
+          "slot_logits",
+          "td_logits",
+          "h_out",
+          "v_obs_mean",
+          "v_obs_std"
+        ],
+        "MatMul_fp32": 60,
+        "Gemm_fp32": 0,
+        "MatMulInteger": 106,
+        "ConvInteger": 10,
+        "DequantizeLinear": 0,
+        "DynamicQuantizeLinear": 86,
+        "Gather": 101,
+        "dtype_mb": {
+          "FLOAT": 4.67,
+          "UINT8": 11.2,
+          "INT64": 0.0
+        },
+        "big_u8_count": 99,
+        "big_s8_count": 0,
+        "big_fp32_count": 11,
+        "fp32_router_weights": 4,
+        "quantized_router_weights": 0,
+        "quantized_head_weights": 0,
+        "quantized_draft_ptr_weights": 0,
+        "quantized_excluded_ops": 0,
+        "leaked_training_items": 0
+      },
+      "dir_bias_5d_dynamic_slot_gather": {
+        "slots_tested": 12,
+        "pt_vs_fp32_td_max_diff": 2e-06,
+        "fp32_top1_exact": 1.0,
+        "int8_top1_exact": 1.0,
+        "distinct_td_picks": 12,
+        "passed": true
+      },
+      "parity_gate": {
+        "n_frames": 16,
+        "act5_top1": 1.0,
+        "td_top1": 1.0,
+        "max_kl_a5": 1e-06,
+        "max_kl_td": 0.002167,
+        "max_kl": 0.002167,
+        "mean_h_out_rel_l2": 0.0217,
+        "passed": true,
+        "v_obs_mean_max_abs_diff": 0.00997,
+        "v_obs_std_max_abs_diff": 0.08402
+      }
+    }
+  },
+  "test_6_audit_e230_parity_and_keepalive": {
+    "elapsed_s": 6.43,
+    "e230_bit_identical": true,
+    "legacy_s3_unlocked": 6,
+    "keepalive_py_compile": true
+  },
+  "test_5_e2e_mini_async_appo_and_ladder": {
+    "elapsed_s": 283.2,
+    "train_elapsed_s": 222.7,
+    "ladder_elapsed_s": 60.4,
+    "n_metric_entries": 3,
+    "ladder_tiers": [
+      "baseline_t1_fixed",
+      "ckpt",
+      "elapsed_s",
+      "n_seeds",
+      "n_slots",
+      "n_stages",
+      "pbrs_scale",
+      "preset",
+      "t0_excluded_ids",
+      "tier1a_rarity_budget_24",
+      "tier1b_unrestricted_24",
+      "tier2_tactical_purity_34",
+      "tier3_2x0_balanced_24",
+      "tier3_legacy_16_e1",
+      "version"
+    ],
+    "ladder_tier1a_k1": {
+      "n": 2,
+      "win_rate": 0.0,
+      "three_star_rate": 0.0,
+      "avg_kills_ratio": 0.053,
+      "avg_return": -8.94
+    },
+    "train_tail_stdout": [
+      "  [DRAFT-FAIR-PROBE upd  0] val_seen_budget24 n=1 win=100.0% 3*= 0.0% ret=-2.47 (score=+0.451) | [REPORT-ONLY unseen_budget24 n=2 win= 0.0% 3*= 0.0% ret=-8.94]",
+      "  [DRAFT-FAIR-PROBE upd  1] val_seen_budget24 n=1 win=100.0% 3*= 0.0% ret=-2.47 (score=+0.451) | [REPORT-ONLY unseen_budget24 n=2 win= 0.0% 3*= 0.0% ret=-8.94]",
+      "  [DRAFT-GRPO V12  1/1] ret=-1.40 win=25.0% 3*=25.0% t2(1g)= 0.0% | ent_op=2.70 ent_sk=0.68 kl=0.0008 kl_bc=0.0022 (9.1s)",
+      "  [STAGE 2 COMPLETE] Restored best val_seen_budget24 draft_head from upd 0 (score=+0.451; held-out unseen was report-only)",
+      "",
+      "=== STAGE 3: SAFE CO-EVOLUTION V12 (2 updates | 25% Fair-Ladder Drafted (1) + 75% Random/Remix (3) | lr=1.5e-05->5.0e-06 | active_sil_refresh=1) ===",
+      "  [STAGE3-COEV V12  1/2] lr=1.5e-05 win= 0.0% 3*= 0.0% kl=0.0000 redraft=1 sil+0 (2.4s)",
+      "  [STAGE3-COEV V12  2/2] lr=5.0e-06 win= 0.0% 3*= 0.0% kl=0.0000 redraft=1 sil+0 (3.2s)",
+      "  >>> [STAGE3 FINAL EVAL v12_smoke in 40.8s] SEEN16: win=100% 3*=100% ret=+17.76 | U-V4: win=100% 3*=100% | U-NEW: win=0% kr=27.1% | 2x0-16: T1=0%(-8.58) -> LCB-K4=0%(-8.07)",
+      "[v12_smoke] COMPLETE in 204.7s | Peak VRAM: alloc=2.94GB reserved=3.06GB!"
+    ]
+  },
+  "total_elapsed_s": 301.2,
+  "peak_vram_alloc_gb": 0.5,
+  "peak_vram_reserved_gb": 0.561
+}

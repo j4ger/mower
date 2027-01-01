@@ -1,0 +1,239 @@
+{
+  "int8_kb": 815.5,
+  "p50_ms": 6.65,
+  "p95_ms": 9.46,
+  "int8": {
+    "val_29stages": {
+      "label": "INT8_V21_HR512_val_29stages",
+      "n_frames": 125,
+      "ground_f1": 0.797,
+      "ground_prec": 0.745,
+      "ground_rec": 0.857,
+      "ground_tp_fp_fn": [
+        348,
+        119,
+        58
+      ],
+      "air_f1": 0.687,
+      "air_prec": 0.588,
+      "air_rec": 0.826,
+      "air_tp_fp_fn": [
+        90,
+        63,
+        19
+      ],
+      "boss_f1": 0.568,
+      "boss_prec": 0.481,
+      "boss_rec": 0.694,
+      "boss_tp_fp_fn": [
+        25,
+        27,
+        11
+      ],
+      "ally_f1": 0.947,
+      "ally_prec": 0.926,
+      "ally_rec": 0.969,
+      "ally_tp_fp_fn": [
+        709,
+        57,
+        23
+      ],
+      "skill_f1": 0.822,
+      "skill_prec": 0.746,
+      "skill_rec": 0.915,
+      "skill_tp_fp_fn": [
+        182,
+        62,
+        17
+      ],
+      "box_f1": 0.878,
+      "box_prec": 0.783,
+      "box_rec": 1.0,
+      "box_tp_fp_fn": [
+        18,
+        5,
+        0
+      ],
+      "ground_f1_tol1": 0.845,
+      "air_f1_tol1": 0.763,
+      "ground_pos_mae": 0.262,
+      "stack_ge2_mae": 1.059,
+      "frame_cnt_mae_g": 0.829,
+      "vfx_fp_per_frame": 1.286
+    },
+    "UNSEEN_0-1_Waydroid": {
+      "label": "INT8_V21_HR512_UNSEEN_0-1_Waydroid",
+      "n_frames": 10,
+      "ground_f1": 0.769,
+      "ground_prec": 0.882,
+      "ground_rec": 0.682,
+      "ground_tp_fp_fn": [
+        15,
+        2,
+        7
+      ],
+      "air_f1": 0.0,
+      "air_prec": 0.0,
+      "air_rec": 0.0,
+      "air_tp_fp_fn": [
+        0,
+        0,
+        0
+      ],
+      "boss_f1": 0.0,
+      "boss_prec": 0.0,
+      "boss_rec": 0.0,
+      "boss_tp_fp_fn": [
+        0,
+        0,
+        0
+      ],
+      "ally_f1": 1.0,
+      "ally_prec": 1.0,
+      "ally_rec": 1.0,
+      "ally_tp_fp_fn": [
+        13,
+        0,
+        0
+      ],
+      "skill_f1": 0.0,
+      "skill_prec": 0.0,
+      "skill_rec": 0.0,
+      "skill_tp_fp_fn": [
+        0,
+        0,
+        0
+      ],
+      "box_f1": 0.0,
+      "box_prec": 0.0,
+      "box_rec": 0.0,
+      "box_tp_fp_fn": [
+        0,
+        0,
+        0
+      ],
+      "ground_f1_tol1": 0.769,
+      "air_f1_tol1": 0.0,
+      "ground_pos_mae": 0.387,
+      "stack_ge2_mae": 0.919,
+      "frame_cnt_mae_g": 0.633,
+      "vfx_fp_per_frame": 0.0
+    },
+    "UNSEEN_CE-6": {
+      "label": "INT8_V21_HR512_UNSEEN_CE-6",
+      "n_frames": 16,
+      "ground_f1": 0.812,
+      "ground_prec": 0.696,
+      "ground_rec": 0.975,
+      "ground_tp_fp_fn": [
+        39,
+        17,
+        1
+      ],
+      "air_f1": 0.0,
+      "air_prec": 0.0,
+      "air_rec": 0.0,
+      "air_tp_fp_fn": [
+        0,
+        0,
+        0
+      ],
+      "boss_f1": 0.0,
+      "boss_prec": 0.0,
+      "boss_rec": 0.0,
+      "boss_tp_fp_fn": [
+        0,
+        3,
+        0
+      ],
+      "ally_f1": 0.973,
+      "ally_prec": 0.982,
+      "ally_rec": 0.965,
+      "ally_tp_fp_fn": [
+        110,
+        2,
+        4
+      ],
+      "skill_f1": 0.776,
+      "skill_prec": 0.743,
+      "skill_rec": 0.812,
+      "skill_tp_fp_fn": [
+        26,
+        9,
+        6
+      ],
+      "box_f1": 0.0,
+      "box_prec": 0.0,
+      "box_rec": 0.0,
+      "box_tp_fp_fn": [
+        0,
+        0,
+        0
+      ],
+      "ground_f1_tol1": 0.833,
+      "air_f1_tol1": 0.0,
+      "ground_pos_mae": 0.167,
+      "stack_ge2_mae": 1.084,
+      "frame_cnt_mae_g": 0.917,
+      "vfx_fp_per_frame": 2.75
+    },
+    "UNSEEN_CA-4": {
+      "label": "INT8_V21_HR512_UNSEEN_CA-4",
+      "n_frames": 21,
+      "ground_f1": 0.643,
+      "ground_prec": 0.562,
+      "ground_rec": 0.75,
+      "ground_tp_fp_fn": [
+        18,
+        14,
+        6
+      ],
+      "air_f1": 0.565,
+      "air_prec": 0.511,
+      "air_rec": 0.632,
+      "air_tp_fp_fn": [
+        24,
+        23,
+        14
+      ],
+      "boss_f1": 0.0,
+      "boss_prec": 0.0,
+      "boss_rec": 0.0,
+      "boss_tp_fp_fn": [
+        0,
+        0,
+        0
+      ],
+      "ally_f1": 0.9,
+      "ally_prec": 0.818,
+      "ally_rec": 1.0,
+      "ally_tp_fp_fn": [
+        148,
+        33,
+        0
+      ],
+      "skill_f1": 0.725,
+      "skill_prec": 0.644,
+      "skill_rec": 0.829,
+      "skill_tp_fp_fn": [
+        29,
+        16,
+        6
+      ],
+      "box_f1": 0.0,
+      "box_prec": 0.0,
+      "box_rec": 0.0,
+      "box_tp_fp_fn": [
+        0,
+        0,
+        0
+      ],
+      "ground_f1_tol1": 0.75,
+      "air_f1_tol1": 0.753,
+      "ground_pos_mae": 0.294,
+      "stack_ge2_mae": 0.0,
+      "frame_cnt_mae_g": 0.465,
+      "vfx_fp_per_frame": 0.0
+    }
+  }
+}

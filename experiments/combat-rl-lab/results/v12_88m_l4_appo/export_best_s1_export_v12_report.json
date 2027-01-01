@@ -1,0 +1,306 @@
+{
+  "export_v_obs": true,
+  "pt_vs_fp32_max_abs_diff": 3.8e-06,
+  "rewrite": {
+    "rewritten_gather_matmuls": 16,
+    "quantized_3d_tables": 8,
+    "shared_dql_nodes": 12,
+    "excluded_fp32_nodes": [
+      "/action_head/action_head.0/Gemm",
+      "/action_head/action_head.0/Gemm_MatMul",
+      "/action_head/action_head.2/Gemm",
+      "/action_head/action_head.2/Gemm_MatMul",
+      "/blocks.2/ffn/router/Gemm",
+      "/blocks.2/ffn/router/Gemm_MatMul",
+      "/blocks.3/ffn/router/Gemm",
+      "/blocks.3/ffn/router/Gemm_MatMul",
+      "/blocks.4/ffn/router/Gemm",
+      "/blocks.4/ffn/router/Gemm_MatMul",
+      "/blocks.5/ffn/router/Gemm",
+      "/blocks.5/ffn/router/Gemm_MatMul",
+      "/grid_back_attn/MatMul",
+      "/grid_back_attn/MatMul_1",
+      "/grid_back_attn/k_proj/MatMul",
+      "/grid_back_attn/o_proj/MatMul",
+      "/grid_back_attn/q_proj/MatMul",
+      "/grid_back_attn/v_proj/MatMul",
+      "/range_enc/conv1/Conv",
+      "/range_enc/conv2/Conv",
+      "/range_enc/fc/Gemm",
+      "/range_enc/fc/Gemm_MatMul",
+      "/risk_head/risk_head.0/Gemm",
+      "/risk_head/risk_head.0/Gemm_MatMul",
+      "/risk_head/risk_head.2/Gemm",
+      "/risk_head/risk_head.2/Gemm_MatMul",
+      "/slot_k/MatMul",
+      "/slot_q/Gemm",
+      "/slot_q/Gemm_MatMul",
+      "/td_geom_proj/MatMul",
+      "/td_geom_skip/MatMul",
+      "/td_gr_proj/MatMul",
+      "/td_out/MatMul",
+      "/td_sq_gate/Gemm",
+      "/td_sq_gate/Gemm_MatMul",
+      "/tile_k/MatMul",
+      "/tile_q/Gemm",
+      "/tile_q/Gemm_MatMul",
+      "/v_obs_1/v_obs_1.0/Gemm",
+      "/v_obs_1/v_obs_1.0/Gemm_MatMul",
+      "/v_obs_1/v_obs_1.3/Gemm",
+      "/v_obs_1/v_obs_1.3/Gemm_MatMul",
+      "/v_obs_2/v_obs_2.0/Gemm",
+      "/v_obs_2/v_obs_2.0/Gemm_MatMul",
+      "/v_obs_2/v_obs_2.3/Gemm",
+      "/v_obs_2/v_obs_2.3/Gemm_MatMul",
+      "/v_obs_prior_1/v_obs_prior_1.0/Gemm",
+      "/v_obs_prior_1/v_obs_prior_1.0/Gemm_MatMul",
+      "/v_obs_prior_1/v_obs_prior_1.2/Gemm",
+      "/v_obs_prior_1/v_obs_prior_1.2/Gemm_MatMul",
+      "/v_obs_prior_2/v_obs_prior_2.0/Gemm",
+      "/v_obs_prior_2/v_obs_prior_2.0/Gemm_MatMul",
+      "/v_obs_prior_2/v_obs_prior_2.2/Gemm",
+      "/v_obs_prior_2/v_obs_prior_2.2/Gemm_MatMul"
+    ]
+  },
+  "combat_fp32": {
+    "file_mb": 288.14,
+    "n_inputs": 15,
+    "input_shapes": {
+      "grid": [
+        1,
+        38,
+        10,
+        14
+      ],
+      "squad": [
+        1,
+        12,
+        74
+      ],
+      "glob": [
+        1,
+        36
+      ],
+      "entities": [
+        1,
+        16,
+        18
+      ],
+      "entity_tiles": [
+        1,
+        16
+      ],
+      "events": [
+        1,
+        64,
+        15
+      ],
+      "event_tiles": [
+        1,
+        64
+      ],
+      "squad_tiles": [
+        1,
+        12
+      ],
+      "range_grid": [
+        1,
+        12,
+        2,
+        9,
+        11
+      ],
+      "mask_type": [
+        1,
+        4
+      ],
+      "mask_slot": [
+        1,
+        4,
+        12
+      ],
+      "mask_tile": [
+        1,
+        12,
+        140
+      ],
+      "dir_bias": [
+        1,
+        12,
+        140,
+        4,
+        12
+      ],
+      "pair_bias": [
+        1,
+        140,
+        140,
+        4
+      ],
+      "h_in": [
+        1,
+        16,
+        448
+      ]
+    },
+    "output_names": [
+      "act5_logits",
+      "slot_logits",
+      "td_logits",
+      "h_out",
+      "v_obs_mean",
+      "v_obs_std"
+    ],
+    "MatMul_fp32": 151,
+    "Gemm_fp32": 24,
+    "MatMulInteger": 0,
+    "ConvInteger": 0,
+    "DequantizeLinear": 0,
+    "DynamicQuantizeLinear": 0,
+    "Gather": 69,
+    "dtype_mb": {
+      "FLOAT": 287.9
+    },
+    "big_u8_count": 0,
+    "big_s8_count": 0,
+    "big_fp32_count": 124,
+    "fp32_router_weights": 4,
+    "quantized_router_weights": 0,
+    "quantized_head_weights": 0,
+    "quantized_draft_ptr_weights": 0,
+    "quantized_excluded_ops": 0,
+    "leaked_training_items": 0
+  },
+  "combat_int8_u8u8": {
+    "file_mb": 84.1,
+    "n_inputs": 15,
+    "input_shapes": {
+      "grid": [
+        1,
+        38,
+        10,
+        14
+      ],
+      "squad": [
+        1,
+        12,
+        74
+      ],
+      "glob": [
+        1,
+        36
+      ],
+      "entities": [
+        1,
+        16,
+        18
+      ],
+      "entity_tiles": [
+        1,
+        16
+      ],
+      "events": [
+        1,
+        64,
+        15
+      ],
+      "event_tiles": [
+        1,
+        64
+      ],
+      "squad_tiles": [
+        1,
+        12
+      ],
+      "range_grid": [
+        1,
+        12,
+        2,
+        9,
+        11
+      ],
+      "mask_type": [
+        1,
+        4
+      ],
+      "mask_slot": [
+        1,
+        4,
+        12
+      ],
+      "mask_tile": [
+        1,
+        12,
+        140
+      ],
+      "dir_bias": [
+        1,
+        12,
+        140,
+        4,
+        12
+      ],
+      "pair_bias": [
+        1,
+        140,
+        140,
+        4
+      ],
+      "h_in": [
+        1,
+        16,
+        448
+      ]
+    },
+    "output_names": [
+      "act5_logits",
+      "slot_logits",
+      "td_logits",
+      "h_out",
+      "v_obs_mean",
+      "v_obs_std"
+    ],
+    "MatMul_fp32": 62,
+    "Gemm_fp32": 0,
+    "MatMulInteger": 113,
+    "ConvInteger": 10,
+    "DequantizeLinear": 0,
+    "DynamicQuantizeLinear": 91,
+    "Gather": 101,
+    "dtype_mb": {
+      "FLOAT": 15.35,
+      "UINT8": 68.29,
+      "INT64": 0.0
+    },
+    "big_u8_count": 107,
+    "big_s8_count": 0,
+    "big_fp32_count": 17,
+    "fp32_router_weights": 4,
+    "quantized_router_weights": 0,
+    "quantized_head_weights": 0,
+    "quantized_draft_ptr_weights": 0,
+    "quantized_excluded_ops": 0,
+    "leaked_training_items": 0
+  },
+  "dir_bias_5d_dynamic_slot_gather": {
+    "slots_tested": 12,
+    "pt_vs_fp32_td_max_diff": 1.24e-05,
+    "fp32_top1_exact": 1.0,
+    "int8_top1_exact": 1.0,
+    "distinct_td_picks": 8,
+    "passed": true
+  },
+  "parity_gate": {
+    "n_frames": 64,
+    "act5_top1": 1.0,
+    "td_top1": 1.0,
+    "max_kl_a5": 5.7e-05,
+    "max_kl_td": 0.014803,
+    "max_kl": 0.014803,
+    "mean_h_out_rel_l2": 0.0128,
+    "passed": true,
+    "v_obs_mean_mean_abs_diff": 0.06179,
+    "v_obs_mean_max_abs_diff": 0.56762,
+    "v_obs_std_max_abs_diff": 0.19045
+  }
+}

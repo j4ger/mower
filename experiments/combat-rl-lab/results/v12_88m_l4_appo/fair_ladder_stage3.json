@@ -1,0 +1,328 @@
+{
+  "version": "v12.0",
+  "preset": "full",
+  "ckpt": "<SCRATCH_DIR>/v12_l4_backup/stage3_policy.pt",
+  "n_slots": 12,
+  "pbrs_scale": 0.8,
+  "n_stages": 16,
+  "n_seeds": 3,
+  "t0_excluded_ids": [
+    "char_1028_texas2",
+    "char_1029_yato2",
+    "char_1035_wisdel",
+    "char_2025_shu",
+    "char_4133_logos",
+    "char_4138_narant",
+    "char_4145_ulpia"
+  ],
+  "baseline_t1_fixed": {
+    "all16": {
+      "win_rate": 0.375,
+      "three_star_rate": 0.125,
+      "avg_kills_ratio": 0.6784,
+      "avg_return": 0.1594
+    },
+    "u_v4": {
+      "win_rate": 0.25,
+      "three_star_rate": 0.125,
+      "avg_kills_ratio": 0.6586,
+      "avg_return": -1.4638
+    },
+    "u_new": {
+      "win_rate": 0.5,
+      "three_star_rate": 0.125,
+      "avg_kills_ratio": 0.6981,
+      "avg_return": 1.7825
+    }
+  },
+  "tier1a_rarity_budget_24": {
+    "K1": {
+      "all16": {
+        "n": 48,
+        "win_rate": 0.0625,
+        "three_star_rate": 0.0417,
+        "avg_kills_ratio": 0.3688,
+        "avg_return": -6.79
+      },
+      "u_v4": {
+        "n": 24,
+        "win_rate": 0.0417,
+        "three_star_rate": 0.0417,
+        "avg_kills_ratio": 0.3505,
+        "avg_return": -7.4
+      },
+      "u_new": {
+        "n": 24,
+        "win_rate": 0.0833,
+        "three_star_rate": 0.0417,
+        "avg_kills_ratio": 0.387,
+        "avg_return": -6.19
+      }
+    },
+    "K2": {
+      "all16": {
+        "n": 48,
+        "win_rate": 0.1042,
+        "three_star_rate": 0.0625,
+        "avg_kills_ratio": 0.4307,
+        "avg_return": -5.33
+      },
+      "u_v4": {
+        "n": 24,
+        "win_rate": 0.0417,
+        "three_star_rate": 0.0417,
+        "avg_kills_ratio": 0.3775,
+        "avg_return": -6.8
+      },
+      "u_new": {
+        "n": 24,
+        "win_rate": 0.1667,
+        "three_star_rate": 0.0833,
+        "avg_kills_ratio": 0.4839,
+        "avg_return": -3.87
+      }
+    },
+    "try2_on_failed_k1": {
+      "n_failed_k1": 46,
+      "t2_win_rate": 0.0435,
+      "t2_3s_rate": 0.0217
+    }
+  },
+  "tier1b_unrestricted_24": {
+    "K1": {
+      "all16": {
+        "n": 48,
+        "win_rate": 0.2292,
+        "three_star_rate": 0.125,
+        "avg_kills_ratio": 0.5458,
+        "avg_return": -2.36
+      },
+      "u_v4": {
+        "n": 24,
+        "win_rate": 0.1667,
+        "three_star_rate": 0.0833,
+        "avg_kills_ratio": 0.5158,
+        "avg_return": -3.84
+      },
+      "u_new": {
+        "n": 24,
+        "win_rate": 0.2917,
+        "three_star_rate": 0.1667,
+        "avg_kills_ratio": 0.5759,
+        "avg_return": -0.89
+      }
+    },
+    "K2": {
+      "all16": {
+        "n": 48,
+        "win_rate": 0.3333,
+        "three_star_rate": 0.2292,
+        "avg_kills_ratio": 0.6067,
+        "avg_return": 0.49
+      },
+      "u_v4": {
+        "n": 24,
+        "win_rate": 0.2917,
+        "three_star_rate": 0.1667,
+        "avg_kills_ratio": 0.6228,
+        "avg_return": -0.48
+      },
+      "u_new": {
+        "n": 24,
+        "win_rate": 0.375,
+        "three_star_rate": 0.2917,
+        "avg_kills_ratio": 0.5906,
+        "avg_return": 1.46
+      }
+    },
+    "try2_on_failed_k1": {
+      "n_failed_k1": 42,
+      "t2_win_rate": 0.1667,
+      "t2_3s_rate": 0.119
+    }
+  },
+  "tier2_tactical_purity_34": {
+    "K1": {
+      "all16": {
+        "n": 16,
+        "win_rate": 0.0,
+        "three_star_rate": 0.0,
+        "avg_kills_ratio": 0.2106,
+        "avg_return": -8.83
+      },
+      "u_v4": {
+        "n": 8,
+        "win_rate": 0.0,
+        "three_star_rate": 0.0,
+        "avg_kills_ratio": 0.2286,
+        "avg_return": -8.88
+      },
+      "u_new": {
+        "n": 8,
+        "win_rate": 0.0,
+        "three_star_rate": 0.0,
+        "avg_kills_ratio": 0.1926,
+        "avg_return": -8.77
+      }
+    },
+    "K2": {
+      "all16": {
+        "n": 16,
+        "win_rate": 0.0,
+        "three_star_rate": 0.0,
+        "avg_kills_ratio": 0.2153,
+        "avg_return": -8.6
+      },
+      "u_v4": {
+        "n": 8,
+        "win_rate": 0.0,
+        "three_star_rate": 0.0,
+        "avg_kills_ratio": 0.2107,
+        "avg_return": -8.74
+      },
+      "u_new": {
+        "n": 8,
+        "win_rate": 0.0,
+        "three_star_rate": 0.0,
+        "avg_kills_ratio": 0.2199,
+        "avg_return": -8.46
+      }
+    },
+    "try2_on_failed_k1": {
+      "n_failed_k1": 16,
+      "t2_win_rate": 0.0,
+      "t2_3s_rate": 0.0
+    }
+  },
+  "tier3_2x0_balanced_24": {
+    "K1": {
+      "all16": {
+        "n": 16,
+        "win_rate": 0.1875,
+        "three_star_rate": 0.0625,
+        "avg_kills_ratio": 0.4916,
+        "avg_return": -3.74
+      },
+      "u_v4": {
+        "n": 8,
+        "win_rate": 0.25,
+        "three_star_rate": 0.125,
+        "avg_kills_ratio": 0.5657,
+        "avg_return": -2.0
+      },
+      "u_new": {
+        "n": 8,
+        "win_rate": 0.125,
+        "three_star_rate": 0.0,
+        "avg_kills_ratio": 0.4175,
+        "avg_return": -5.49
+      }
+    },
+    "K2": {
+      "all16": {
+        "n": 16,
+        "win_rate": 0.375,
+        "three_star_rate": 0.125,
+        "avg_kills_ratio": 0.6589,
+        "avg_return": 0.28
+      },
+      "u_v4": {
+        "n": 8,
+        "win_rate": 0.25,
+        "three_star_rate": 0.125,
+        "avg_kills_ratio": 0.5799,
+        "avg_return": -1.76
+      },
+      "u_new": {
+        "n": 8,
+        "win_rate": 0.5,
+        "three_star_rate": 0.125,
+        "avg_kills_ratio": 0.738,
+        "avg_return": 2.33
+      }
+    },
+    "try2_on_failed_k1": {
+      "n_failed_k1": 15,
+      "t2_win_rate": 0.3333,
+      "t2_3s_rate": 0.0667
+    },
+    "n_unseen_ops": 24
+  },
+  "tier3_legacy_16_e1": {
+    "n_unseen_ops": 16,
+    "t1_fixed": {
+      "all16": {
+        "win_rate": 0.125,
+        "three_star_rate": 0.0625,
+        "avg_kills_ratio": 0.4646,
+        "avg_return": -4.5956
+      },
+      "u_v4": {
+        "win_rate": 0.125,
+        "three_star_rate": 0.0,
+        "avg_kills_ratio": 0.427,
+        "avg_return": -5.5737
+      },
+      "u_new": {
+        "win_rate": 0.125,
+        "three_star_rate": 0.125,
+        "avg_kills_ratio": 0.5022,
+        "avg_return": -3.6175
+      }
+    },
+    "draft": {
+      "K1": {
+        "all16": {
+          "n": 16,
+          "win_rate": 0.0625,
+          "three_star_rate": 0.0625,
+          "avg_kills_ratio": 0.4141,
+          "avg_return": -5.79
+        },
+        "u_v4": {
+          "n": 8,
+          "win_rate": 0.0,
+          "three_star_rate": 0.0,
+          "avg_kills_ratio": 0.425,
+          "avg_return": -7.22
+        },
+        "u_new": {
+          "n": 8,
+          "win_rate": 0.125,
+          "three_star_rate": 0.125,
+          "avg_kills_ratio": 0.4032,
+          "avg_return": -4.36
+        }
+      },
+      "K2": {
+        "all16": {
+          "n": 16,
+          "win_rate": 0.0625,
+          "three_star_rate": 0.0625,
+          "avg_kills_ratio": 0.4361,
+          "avg_return": -5.32
+        },
+        "u_v4": {
+          "n": 8,
+          "win_rate": 0.0,
+          "three_star_rate": 0.0,
+          "avg_kills_ratio": 0.4439,
+          "avg_return": -6.43
+        },
+        "u_new": {
+          "n": 8,
+          "win_rate": 0.125,
+          "three_star_rate": 0.125,
+          "avg_kills_ratio": 0.4283,
+          "avg_return": -4.21
+        }
+      },
+      "try2_on_failed_k1": {
+        "n_failed_k1": 15,
+        "t2_win_rate": 0.0,
+        "t2_3s_rate": 0.0
+      }
+    }
+  },
+  "elapsed_s": 196.1
+}

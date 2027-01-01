@@ -1,0 +1,559 @@
+{
+  "model": "CombatVisionMobileNetV2_s16_PureReLU6_FPN80_3ch",
+  "n_params": 577235,
+  "best_thr": 0.4,
+  "fp32_kb": 2249.8,
+  "int8_kb": 781.9,
+  "cpu4_int8_p50_ms": 3.41,
+  "cpu4_int8_p95_ms": 3.49,
+  "cpu4_fp32_p50_ms": 5.42,
+  "cpu4_fp32_p95_ms": 8.15,
+  "fp32_ema": {
+    "val_14stages_WithDiff": {
+      "label": "FP32_val_14stages_WithDiff",
+      "n_frames": 72,
+      "ground_prec": 0.765,
+      "ground_rec": 0.833,
+      "ground_f1": 0.798,
+      "ground_f1_tol1": 0.855,
+      "ground_tp_fp_fn": [
+        195,
+        60,
+        39
+      ],
+      "ground_pos_mae": 0.378,
+      "stack_ge2_mae": 1.121,
+      "frame_cnt_mae_g": 0.811,
+      "vfx_fp_per_frame": 1.5,
+      "air_prec": 0.887,
+      "air_rec": 0.712,
+      "air_f1": 0.79,
+      "air_f1_tol1": 0.824,
+      "air_tp_fp_fn": [
+        47,
+        6,
+        19
+      ],
+      "boss_prec": 0.625,
+      "boss_rec": 0.625,
+      "boss_f1": 0.625,
+      "boss_tp_fp_fn": [
+        15,
+        9,
+        9
+      ]
+    },
+    "val_14stages_NoDiff": {
+      "label": "FP32_val_14stages_NoDiff",
+      "n_frames": 72,
+      "ground_prec": 0.757,
+      "ground_rec": 0.838,
+      "ground_f1": 0.795,
+      "ground_f1_tol1": 0.856,
+      "ground_tp_fp_fn": [
+        196,
+        63,
+        38
+      ],
+      "ground_pos_mae": 0.377,
+      "stack_ge2_mae": 1.124,
+      "frame_cnt_mae_g": 0.818,
+      "vfx_fp_per_frame": 1.5,
+      "air_prec": 0.887,
+      "air_rec": 0.712,
+      "air_f1": 0.79,
+      "air_f1_tol1": 0.824,
+      "air_tp_fp_fn": [
+        47,
+        6,
+        19
+      ],
+      "boss_prec": 0.6,
+      "boss_rec": 0.625,
+      "boss_f1": 0.612,
+      "boss_tp_fp_fn": [
+        15,
+        10,
+        9
+      ]
+    },
+    "UNSEEN_0-1_Waydroid_WithDiff": {
+      "label": "FP32_UNSEEN_0-1_Waydroid_WithDiff",
+      "n_frames": 10,
+      "ground_prec": 0.583,
+      "ground_rec": 0.636,
+      "ground_f1": 0.609,
+      "ground_f1_tol1": 0.783,
+      "ground_tp_fp_fn": [
+        14,
+        10,
+        8
+      ],
+      "ground_pos_mae": 0.538,
+      "stack_ge2_mae": 1.779,
+      "frame_cnt_mae_g": 0.749,
+      "vfx_fp_per_frame": 1.0,
+      "air_prec": 0.0,
+      "air_rec": 0.0,
+      "air_f1": 0.0,
+      "air_f1_tol1": 0.0,
+      "air_tp_fp_fn": [
+        0,
+        0,
+        0
+      ],
+      "boss_prec": 0.0,
+      "boss_rec": 0.0,
+      "boss_f1": 0.0,
+      "boss_tp_fp_fn": [
+        0,
+        0,
+        0
+      ]
+    },
+    "UNSEEN_0-1_Waydroid_NoDiff": {
+      "label": "FP32_UNSEEN_0-1_Waydroid_NoDiff",
+      "n_frames": 10,
+      "ground_prec": 0.583,
+      "ground_rec": 0.636,
+      "ground_f1": 0.609,
+      "ground_f1_tol1": 0.783,
+      "ground_tp_fp_fn": [
+        14,
+        10,
+        8
+      ],
+      "ground_pos_mae": 0.537,
+      "stack_ge2_mae": 1.819,
+      "frame_cnt_mae_g": 0.745,
+      "vfx_fp_per_frame": 1.0,
+      "air_prec": 0.0,
+      "air_rec": 0.0,
+      "air_f1": 0.0,
+      "air_f1_tol1": 0.0,
+      "air_tp_fp_fn": [
+        0,
+        0,
+        0
+      ],
+      "boss_prec": 0.0,
+      "boss_rec": 0.0,
+      "boss_f1": 0.0,
+      "boss_tp_fp_fn": [
+        0,
+        0,
+        0
+      ]
+    },
+    "UNSEEN_CE-6_WithDiff": {
+      "label": "FP32_UNSEEN_CE-6_WithDiff",
+      "n_frames": 16,
+      "ground_prec": 0.7,
+      "ground_rec": 0.7,
+      "ground_f1": 0.7,
+      "ground_f1_tol1": 0.75,
+      "ground_tp_fp_fn": [
+        28,
+        12,
+        12
+      ],
+      "ground_pos_mae": 0.447,
+      "stack_ge2_mae": 1.102,
+      "frame_cnt_mae_g": 0.633,
+      "vfx_fp_per_frame": 1.75,
+      "air_prec": 0.0,
+      "air_rec": 0.0,
+      "air_f1": 0.0,
+      "air_f1_tol1": 0.0,
+      "air_tp_fp_fn": [
+        0,
+        0,
+        0
+      ],
+      "boss_prec": 0.0,
+      "boss_rec": 0.0,
+      "boss_f1": 0.0,
+      "boss_tp_fp_fn": [
+        0,
+        0,
+        0
+      ]
+    },
+    "UNSEEN_CE-6_NoDiff": {
+      "label": "FP32_UNSEEN_CE-6_NoDiff",
+      "n_frames": 16,
+      "ground_prec": 0.696,
+      "ground_rec": 0.8,
+      "ground_f1": 0.744,
+      "ground_f1_tol1": 0.837,
+      "ground_tp_fp_fn": [
+        32,
+        14,
+        8
+      ],
+      "ground_pos_mae": 0.399,
+      "stack_ge2_mae": 1.098,
+      "frame_cnt_mae_g": 0.566,
+      "vfx_fp_per_frame": 2.25,
+      "air_prec": 0.0,
+      "air_rec": 0.0,
+      "air_f1": 0.0,
+      "air_f1_tol1": 0.0,
+      "air_tp_fp_fn": [
+        0,
+        0,
+        0
+      ],
+      "boss_prec": 0.0,
+      "boss_rec": 0.0,
+      "boss_f1": 0.0,
+      "boss_tp_fp_fn": [
+        0,
+        0,
+        0
+      ]
+    },
+    "UNSEEN_CA-4_WithDiff": {
+      "label": "FP32_UNSEEN_CA-4_WithDiff",
+      "n_frames": 21,
+      "ground_prec": 0.56,
+      "ground_rec": 0.538,
+      "ground_f1": 0.549,
+      "ground_f1_tol1": 0.784,
+      "ground_tp_fp_fn": [
+        14,
+        11,
+        12
+      ],
+      "ground_pos_mae": 0.542,
+      "stack_ge2_mae": 0.0,
+      "frame_cnt_mae_g": 0.446,
+      "vfx_fp_per_frame": 0.0,
+      "air_prec": 0.545,
+      "air_rec": 0.171,
+      "air_f1": 0.261,
+      "air_f1_tol1": 0.391,
+      "air_tp_fp_fn": [
+        6,
+        5,
+        29
+      ],
+      "boss_prec": 0.0,
+      "boss_rec": 0.0,
+      "boss_f1": 0.0,
+      "boss_tp_fp_fn": [
+        0,
+        0,
+        0
+      ]
+    },
+    "UNSEEN_CA-4_NoDiff": {
+      "label": "FP32_UNSEEN_CA-4_NoDiff",
+      "n_frames": 21,
+      "ground_prec": 0.56,
+      "ground_rec": 0.538,
+      "ground_f1": 0.549,
+      "ground_f1_tol1": 0.784,
+      "ground_tp_fp_fn": [
+        14,
+        11,
+        12
+      ],
+      "ground_pos_mae": 0.543,
+      "stack_ge2_mae": 0.0,
+      "frame_cnt_mae_g": 0.455,
+      "vfx_fp_per_frame": 0.0,
+      "air_prec": 0.462,
+      "air_rec": 0.171,
+      "air_f1": 0.25,
+      "air_f1_tol1": 0.375,
+      "air_tp_fp_fn": [
+        6,
+        7,
+        29
+      ],
+      "boss_prec": 0.0,
+      "boss_rec": 0.0,
+      "boss_f1": 0.0,
+      "boss_tp_fp_fn": [
+        0,
+        0,
+        0
+      ]
+    }
+  },
+  "int8_onnx": {
+    "val_14stages_WithDiff": {
+      "label": "INT8_val_14stages_WithDiff",
+      "n_frames": 72,
+      "ground_prec": 0.768,
+      "ground_rec": 0.833,
+      "ground_f1": 0.799,
+      "ground_f1_tol1": 0.852,
+      "ground_tp_fp_fn": [
+        195,
+        59,
+        39
+      ],
+      "ground_pos_mae": 0.381,
+      "stack_ge2_mae": 1.116,
+      "frame_cnt_mae_g": 0.813,
+      "vfx_fp_per_frame": 1.5,
+      "air_prec": 0.887,
+      "air_rec": 0.712,
+      "air_f1": 0.79,
+      "air_f1_tol1": 0.824,
+      "air_tp_fp_fn": [
+        47,
+        6,
+        19
+      ],
+      "boss_prec": 0.609,
+      "boss_rec": 0.583,
+      "boss_f1": 0.596,
+      "boss_tp_fp_fn": [
+        14,
+        9,
+        10
+      ]
+    },
+    "val_14stages_NoDiff": {
+      "label": "INT8_val_14stages_NoDiff",
+      "n_frames": 72,
+      "ground_prec": 0.758,
+      "ground_rec": 0.829,
+      "ground_f1": 0.792,
+      "ground_f1_tol1": 0.849,
+      "ground_tp_fp_fn": [
+        194,
+        62,
+        40
+      ],
+      "ground_pos_mae": 0.38,
+      "stack_ge2_mae": 1.123,
+      "frame_cnt_mae_g": 0.817,
+      "vfx_fp_per_frame": 1.5,
+      "air_prec": 0.887,
+      "air_rec": 0.712,
+      "air_f1": 0.79,
+      "air_f1_tol1": 0.824,
+      "air_tp_fp_fn": [
+        47,
+        6,
+        19
+      ],
+      "boss_prec": 0.538,
+      "boss_rec": 0.583,
+      "boss_f1": 0.56,
+      "boss_tp_fp_fn": [
+        14,
+        12,
+        10
+      ]
+    },
+    "UNSEEN_0-1_Waydroid_WithDiff": {
+      "label": "INT8_UNSEEN_0-1_Waydroid_WithDiff",
+      "n_frames": 10,
+      "ground_prec": 0.524,
+      "ground_rec": 0.5,
+      "ground_f1": 0.512,
+      "ground_f1_tol1": 0.698,
+      "ground_tp_fp_fn": [
+        11,
+        10,
+        11
+      ],
+      "ground_pos_mae": 0.571,
+      "stack_ge2_mae": 1.85,
+      "frame_cnt_mae_g": 0.841,
+      "vfx_fp_per_frame": 1.0,
+      "air_prec": 0.0,
+      "air_rec": 0.0,
+      "air_f1": 0.0,
+      "air_f1_tol1": 0.0,
+      "air_tp_fp_fn": [
+        0,
+        0,
+        0
+      ],
+      "boss_prec": 0.0,
+      "boss_rec": 0.0,
+      "boss_f1": 0.0,
+      "boss_tp_fp_fn": [
+        0,
+        0,
+        0
+      ]
+    },
+    "UNSEEN_0-1_Waydroid_NoDiff": {
+      "label": "INT8_UNSEEN_0-1_Waydroid_NoDiff",
+      "n_frames": 10,
+      "ground_prec": 0.524,
+      "ground_rec": 0.5,
+      "ground_f1": 0.512,
+      "ground_f1_tol1": 0.698,
+      "ground_tp_fp_fn": [
+        11,
+        10,
+        11
+      ],
+      "ground_pos_mae": 0.566,
+      "stack_ge2_mae": 1.905,
+      "frame_cnt_mae_g": 0.817,
+      "vfx_fp_per_frame": 1.0,
+      "air_prec": 0.0,
+      "air_rec": 0.0,
+      "air_f1": 0.0,
+      "air_f1_tol1": 0.0,
+      "air_tp_fp_fn": [
+        0,
+        0,
+        0
+      ],
+      "boss_prec": 0.0,
+      "boss_rec": 0.0,
+      "boss_f1": 0.0,
+      "boss_tp_fp_fn": [
+        0,
+        0,
+        0
+      ]
+    },
+    "UNSEEN_CE-6_WithDiff": {
+      "label": "INT8_UNSEEN_CE-6_WithDiff",
+      "n_frames": 16,
+      "ground_prec": 0.7,
+      "ground_rec": 0.7,
+      "ground_f1": 0.7,
+      "ground_f1_tol1": 0.75,
+      "ground_tp_fp_fn": [
+        28,
+        12,
+        12
+      ],
+      "ground_pos_mae": 0.448,
+      "stack_ge2_mae": 1.107,
+      "frame_cnt_mae_g": 0.657,
+      "vfx_fp_per_frame": 1.75,
+      "air_prec": 0.0,
+      "air_rec": 0.0,
+      "air_f1": 0.0,
+      "air_f1_tol1": 0.0,
+      "air_tp_fp_fn": [
+        0,
+        0,
+        0
+      ],
+      "boss_prec": 0.0,
+      "boss_rec": 0.0,
+      "boss_f1": 0.0,
+      "boss_tp_fp_fn": [
+        0,
+        0,
+        0
+      ]
+    },
+    "UNSEEN_CE-6_NoDiff": {
+      "label": "INT8_UNSEEN_CE-6_NoDiff",
+      "n_frames": 16,
+      "ground_prec": 0.689,
+      "ground_rec": 0.775,
+      "ground_f1": 0.729,
+      "ground_f1_tol1": 0.824,
+      "ground_tp_fp_fn": [
+        31,
+        14,
+        9
+      ],
+      "ground_pos_mae": 0.408,
+      "stack_ge2_mae": 1.105,
+      "frame_cnt_mae_g": 0.599,
+      "vfx_fp_per_frame": 2.25,
+      "air_prec": 0.0,
+      "air_rec": 0.0,
+      "air_f1": 0.0,
+      "air_f1_tol1": 0.0,
+      "air_tp_fp_fn": [
+        0,
+        0,
+        0
+      ],
+      "boss_prec": 0.0,
+      "boss_rec": 0.0,
+      "boss_f1": 0.0,
+      "boss_tp_fp_fn": [
+        0,
+        0,
+        0
+      ]
+    },
+    "UNSEEN_CA-4_WithDiff": {
+      "label": "INT8_UNSEEN_CA-4_WithDiff",
+      "n_frames": 21,
+      "ground_prec": 0.56,
+      "ground_rec": 0.538,
+      "ground_f1": 0.549,
+      "ground_f1_tol1": 0.784,
+      "ground_tp_fp_fn": [
+        14,
+        11,
+        12
+      ],
+      "ground_pos_mae": 0.539,
+      "stack_ge2_mae": 0.0,
+      "frame_cnt_mae_g": 0.447,
+      "vfx_fp_per_frame": 0.0,
+      "air_prec": 0.583,
+      "air_rec": 0.2,
+      "air_f1": 0.298,
+      "air_f1_tol1": 0.426,
+      "air_tp_fp_fn": [
+        7,
+        5,
+        28
+      ],
+      "boss_prec": 0.0,
+      "boss_rec": 0.0,
+      "boss_f1": 0.0,
+      "boss_tp_fp_fn": [
+        0,
+        0,
+        0
+      ]
+    },
+    "UNSEEN_CA-4_NoDiff": {
+      "label": "INT8_UNSEEN_CA-4_NoDiff",
+      "n_frames": 21,
+      "ground_prec": 0.52,
+      "ground_rec": 0.5,
+      "ground_f1": 0.51,
+      "ground_f1_tol1": 0.745,
+      "ground_tp_fp_fn": [
+        13,
+        12,
+        13
+      ],
+      "ground_pos_mae": 0.545,
+      "stack_ge2_mae": 0.0,
+      "frame_cnt_mae_g": 0.453,
+      "vfx_fp_per_frame": 0.0,
+      "air_prec": 0.5,
+      "air_rec": 0.171,
+      "air_f1": 0.255,
+      "air_f1_tol1": 0.383,
+      "air_tp_fp_fn": [
+        6,
+        6,
+        29
+      ],
+      "boss_prec": 0.0,
+      "boss_rec": 0.0,
+      "boss_f1": 0.0,
+      "boss_tp_fp_fn": [
+        0,
+        0,
+        0
+      ]
+    }
+  }
+}
