@@ -19,7 +19,8 @@ use crate::combat::backend::{
     V7_GRID_H_PAD, V7_GRID_W_PAD, V7_MASK_TYPES, V7_SQUAD_FEAT, V7_SQUAD_SLOTS, V7_TILES_PAD,
 };
 use crate::combat::geometry::{
-    dock_slot_box_phys, DockSpec, GridSpec, ScreenLayout, TileProjectionTable, MAX_PHYS_DOCK_SLOTS,
+    dock_slot_box_phys, sanitize_norm, DockSpec, GridSpec, ScreenLayout, TileProjectionTable,
+    MAX_PHYS_DOCK_SLOTS,
 };
 use crate::combat::stage::{
     is_tile_in_bitmask, CameraProjection, SquadSlotPreset, StagePreset, StageStaticFields,
@@ -232,6 +233,8 @@ pub struct BattleStateEstimator {
     last_enemy_tile: Option<TileCoord>,
     /// 已部署干员头顶金色技能就绪皇冠连续命中帧数（用于未校验技能的安全兜底覆盖）。
     slot_crown_streak: [u8; MAX_SQUAD_SLOTS],
+    /// 单槽位技能/撤退轮盘闭环探测失误退避截止墙钟时间戳（毫秒，默认 3.0s），防反复空点未就绪技能。
+    slot_radial_backoff_until_ms: [u64; MAX_SQUAD_SLOTS],
     recent_air_wave_sec: Option<f32>,
     prev_spawn_enemy_active: [bool; V7_TILES_PAD],
     visual_events: Vec<VisualEvent>,
@@ -367,6 +370,7 @@ impl BattleStateEstimator {
             ocr_total_enemies: 0,
             last_enemy_tile: None,
             slot_crown_streak: [0; MAX_SQUAD_SLOTS],
+            slot_radial_backoff_until_ms: [0; MAX_SQUAD_SLOTS],
             recent_air_wave_sec: None,
             prev_spawn_enemy_active: [false; V7_TILES_PAD],
             visual_events: Vec::with_capacity(V7_EVENTS_MAX),
@@ -477,6 +481,7 @@ impl BattleStateEstimator {
         self.logical_to_physical_dock.fill(None);
         self.slot_deploy_count.fill(0);
         self.slot_crown_streak.fill(0);
+        self.slot_radial_backoff_until_ms.fill(0);
         self.rebuild_squad_and_reach();
         if self.preset.is_some() {
             self.seed_static_tensors();
@@ -609,7 +614,25 @@ impl BattleStateEstimator {
     /// 同步当前墙钟时间戳（毫秒），用于 `on_deploy_confirmed` 等费用变更动作记录 `last_dp_mutation_ms`。
     #[inline]
     pub fn set_wall_time_ms(&mut self, now_ms: u64) {
+        if now_ms < self.last_frame_ts_ms {
+            self.slot_radial_backoff_until_ms.fill(0);
+        }
         self.last_frame_ts_ms = now_ms;
+    }
+
+    /// 记录某槽位轮盘（技能/撤退）闭环视觉探测失误，施加 `backoff_ms`（如 3000ms）退避冷却。
+    #[inline]
+    pub fn set_radial_miss_backoff(&mut self, logical_slot: u8, now_ms: u64, backoff_ms: u64) {
+        let s = logical_slot as usize;
+        if s < MAX_SQUAD_SLOTS {
+            self.slot_radial_backoff_until_ms[s] = now_ms.saturating_add(backoff_ms);
+        }
+    }
+
+    /// 查询槽位当前是否处于技能/撤退轮盘失误退避冷却期。
+    #[inline]
+    pub fn is_radial_in_backoff(&self, logical_slot: usize, now_ms: u64) -> bool {
+        logical_slot < MAX_SQUAD_SLOTS && now_ms < self.slot_radial_backoff_until_ms[logical_slot]
     }
 
     /// 带采图时间戳与跳变防抖的实时战斗 DP OCR 校准入口（修复异步 OCR 旧帧回写与单帧误读）：
@@ -1262,6 +1285,7 @@ impl BattleStateEstimator {
             self.prev_slot_hp[s] = None;
             self.slot_last_ranged_hit_s[s] = None;
             self.slot_crown_streak[s] = 0;
+            self.slot_radial_backoff_until_ms[s] = 0;
         }
     }
 
@@ -1290,6 +1314,7 @@ impl BattleStateEstimator {
             self.prev_slot_hp[s] = None;
             self.slot_last_ranged_hit_s[s] = None;
             self.slot_crown_streak[s] = 0;
+            self.slot_radial_backoff_until_ms[s] = 0;
         }
     }
 
@@ -1340,6 +1365,7 @@ impl BattleStateEstimator {
             self.prev_slot_hp[s] = None;
             self.slot_last_ranged_hit_s[s] = None;
             self.slot_crown_streak[s] = 0;
+            self.slot_radial_backoff_until_ms[s] = 0;
         }
         self.record_op_died(row, col);
     }
@@ -1397,6 +1423,7 @@ impl BattleStateEstimator {
         self.in_bullet_time = false;
         self.camera_settling = false;
         self.slot_crown_streak.fill(0);
+        self.slot_radial_backoff_until_ms.fill(0);
         self.recent_air_wave_sec = None;
         self.prev_spawn_enemy_active.fill(false);
         self.last_active_enemies = 0;
@@ -2820,14 +2847,16 @@ impl BattleStateEstimator {
                 let p_idx = (unit.row as usize) * V7_GRID_W_PAD + (unit.col as usize);
                 hp_r = self.ally_hp[p_idx].clamp(0.0, 1.0);
                 sp_r = self.ally_sp[p_idx].clamp(0.0, 1.0);
-                self.batch.mask_slot[3 * V7_SQUAD_SLOTS + k] = 1.0; // Retreat
-                // B6.5 安全兜底：未校验技能若连续 >=3 帧命中头顶金色就绪皇冠，放行手动开技能
-                let manual_ok =
-                    op.is_manual || (!op.skill_verified && self.slot_crown_streak[k] >= 3);
-                if manual_ok && self.ally_skill_ready[p_idx] {
-                    self.batch.mask_slot[1 * V7_SQUAD_SLOTS + k] = 1.0; // SkillOn
-                    sp_r = 1.0;
-                    ready_manual_count += 1;
+                if !self.is_radial_in_backoff(k, self.last_frame_ts_ms) {
+                    self.batch.mask_slot[3 * V7_SQUAD_SLOTS + k] = 1.0; // Retreat
+                    // B6.5 安全兜底：未校验技能若连续 >=3 帧命中头顶金色就绪皇冠，放行手动开技能
+                    let manual_ok =
+                        op.is_manual || (!op.skill_verified && self.slot_crown_streak[k] >= 3);
+                    if manual_ok && self.ally_skill_ready[p_idx] {
+                        self.batch.mask_slot[1 * V7_SQUAD_SLOTS + k] = 1.0; // SkillOn
+                        sp_r = 1.0;
+                        ready_manual_count += 1;
+                    }
                 }
                 // SkillOff 保守关闭（视觉难以单帧区分可关闭持续技，宁停不误关）
             }
@@ -3285,14 +3314,16 @@ impl BattleStateEstimator {
                 self.v11_batch.squad_tiles[k] = p_idx as i16;
                 hp_r = self.ally_hp[p_idx].clamp(0.0, 1.0);
                 sp_r = self.ally_sp[p_idx].clamp(0.0, 1.0);
-                self.v11_batch.mask_slot[3 * V7_SQUAD_SLOTS + k] = 1.0;
-                // B6.5 安全兜底：未校验技能若连续 >=3 帧命中头顶金色就绪皇冠，放行手动开技能
-                let manual_ok =
-                    op.is_manual || (!op.skill_verified && self.slot_crown_streak[k] >= 3);
-                if manual_ok && self.ally_skill_ready[p_idx] {
-                    self.v11_batch.mask_slot[1 * V7_SQUAD_SLOTS + k] = 1.0;
-                    sp_r = 1.0;
-                    ready_manual_count += 1;
+                if !self.is_radial_in_backoff(k, self.last_frame_ts_ms) {
+                    self.v11_batch.mask_slot[3 * V7_SQUAD_SLOTS + k] = 1.0;
+                    // B6.5 安全兜底：未校验技能若连续 >=3 帧命中头顶金色就绪皇冠，放行手动开技能
+                    let manual_ok =
+                        op.is_manual || (!op.skill_verified && self.slot_crown_streak[k] >= 3);
+                    if manual_ok && self.ally_skill_ready[p_idx] {
+                        self.v11_batch.mask_slot[1 * V7_SQUAD_SLOTS + k] = 1.0;
+                        sp_r = 1.0;
+                        ready_manual_count += 1;
+                    }
                 }
             }
 
@@ -3901,13 +3932,15 @@ impl BattleStateEstimator {
                 self.v12_batch.squad_tiles[k] = p_idx as i16;
                 hp_r = self.ally_hp[p_idx].clamp(0.0, 1.0);
                 sp_r = self.ally_sp[p_idx].clamp(0.0, 1.0);
-                self.v12_batch.mask_slot[3 * V12_SQUAD_SLOTS + k] = 1.0;
-                let manual_ok =
-                    op.is_manual || (!op.skill_verified && self.slot_crown_streak[k] >= 3);
-                if manual_ok && self.ally_skill_ready[p_idx] {
-                    self.v12_batch.mask_slot[1 * V12_SQUAD_SLOTS + k] = 1.0;
-                    sp_r = 1.0;
-                    ready_manual_count += 1;
+                if !self.is_radial_in_backoff(k, self.last_frame_ts_ms) {
+                    self.v12_batch.mask_slot[3 * V12_SQUAD_SLOTS + k] = 1.0;
+                    let manual_ok =
+                        op.is_manual || (!op.skill_verified && self.slot_crown_streak[k] >= 3);
+                    if manual_ok && self.ally_skill_ready[p_idx] {
+                        self.v12_batch.mask_slot[1 * V12_SQUAD_SLOTS + k] = 1.0;
+                        sp_r = 1.0;
+                        ready_manual_count += 1;
+                    }
                 }
             }
 
@@ -4908,6 +4941,427 @@ pub(crate) fn compute_dhash_rgba(
         bit += 1;
     }
     hash
+}
+
+/// 干员轮盘（点选已部署干员后展开的左侧信息卡 + 菱形轮盘）纯视觉探针结果。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RadialProbeResult {
+    /// 左侧干员信息卡特征（蓝青色血条 / 生命值药丸条）是否命中。
+    /// 严格 Fail-Closed：仅当 `has_left_op_card == true` 时 `target_xy` 才可能为 `Some`。
+    pub has_left_op_card: bool,
+    /// 命中目标按钮（技能 `READY` 或撤退图标）的归一化全屏点击坐标 `(x, y) in [0.0, 1.0]`。
+    pub target_xy: Option<(f32, f32)>,
+}
+
+/// 纯 Rust 零堆分配干员轮盘视觉探针：
+/// 1. 首先校验左侧干员信息卡（`y ∈ [0.43, 0.56] * act_h` 处的高饱和青蓝色血条/生命药丸条），
+///    未命中立即 Fail-Closed 返回 `(false, None)`，杜绝在非轮盘画面误点地图红/绿噪点；
+/// 2. `is_retreat == false`（技能开启）：在 `[0.28..0.90]×[0.20..0.85]` 搜索高亮草绿色 `READY` 徽章
+///    的最密局部聚簇并向上微偏 `0.035 * act_h` 落于技能大图标中心；
+/// 3. `is_retreat == true`（撤退）：在 `[0.25..0.85]×[0.12..0.72]` 搜索暗底紧凑赤红撤退小人聚簇，
+///    结构性排除大块白框红底技能图标与零散红点。
+pub fn probe_operator_radial(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    stride_bytes: usize,
+    layout: &ScreenLayout,
+    is_retreat: bool,
+) -> RadialProbeResult {
+    let none = RadialProbeResult {
+        has_left_op_card: false,
+        target_xy: None,
+    };
+    if width == 0 || height == 0 || layout.act_w < 32 || layout.act_h < 32 {
+        return none;
+    }
+    let min_stride = (width as usize).saturating_mul(4);
+    if stride_bytes < min_stride || rgba.len() < stride_bytes.saturating_mul(height as usize) {
+        return none;
+    }
+
+    let act_x0 = layout.act_x0 as usize;
+    let act_y0 = layout.act_y0 as usize;
+    let act_w = layout.act_w as usize;
+    let act_h = layout.act_h as usize;
+    let act_x1 = (act_x0 + act_w).min(width as usize);
+    let act_y1 = (act_y0 + act_h).min(height as usize);
+    let step = (act_h / 360).max(1);
+
+    // 1) 左侧干员信息卡青蓝血条/生命值药丸条签名检测（即使 1% 血量，右侧实心青色数值框依然高对比度可见）
+    let lx0 = act_x0;
+    let lx_span = ((0.68 * act_h as f32).round() as usize).min((0.40 * act_w as f32).round() as usize);
+    let lx1 = (act_x0 + lx_span.max(1)).min(act_x1);
+    let ly0 = (act_y0 + (0.43 * act_h as f32).round() as usize).min(act_y1);
+    let ly1 = (act_y0 + (0.56 * act_h as f32).round() as usize).min(act_y1);
+
+    let mut cyan_count = 0usize;
+    let mut total_samples = 0usize;
+    let mut min_cx = usize::MAX;
+    let mut max_cx = 0usize;
+    let mut best_row_cyan = 0usize;
+
+    let mut py = ly0;
+    while py < ly1 {
+        let row_off = py * stride_bytes;
+        let mut row_cyan = 0usize;
+        let mut px = lx0;
+        while px < lx1 {
+            total_samples += 1;
+            let off = row_off + px * 4;
+            let r = rgba[off] as i32;
+            let g = rgba[off + 1] as i32;
+            let b = rgba[off + 2] as i32;
+            if b >= 170 && g >= 120 && r <= 120 && (b - r) >= 60 {
+                cyan_count += 1;
+                row_cyan += 1;
+                if px < min_cx {
+                    min_cx = px;
+                }
+                if px > max_cx {
+                    max_cx = px;
+                }
+            }
+            px += step;
+        }
+        if row_cyan > best_row_cyan {
+            best_row_cyan = row_cyan;
+        }
+        py += step;
+    }
+
+    let span_x = if cyan_count > 0 {
+        max_cx.saturating_sub(min_cx)
+    } else {
+        0
+    };
+    let cyan_ratio = cyan_count as f32 / total_samples.max(1) as f32;
+    let best_row_px = (best_row_cyan * step) as f32;
+    let has_left_op_card = cyan_count >= 12
+        && cyan_ratio >= 0.015
+        && (span_x as f32) >= 0.06 * act_h as f32
+        && best_row_px >= 0.05 * act_h as f32;
+
+    if !has_left_op_card {
+        return none;
+    }
+
+    // 2) 目标按钮视觉聚簇定位
+    if !is_retreat {
+        // SkillOn：扫描中右侧战场亮草绿 READY 徽章
+        const GRID_X: usize = 16;
+        const GRID_Y: usize = 12;
+        let rx0 = (act_x0 + (0.28 * act_w as f32).round() as usize).min(act_x1);
+        let rx1 = (act_x0 + (0.90 * act_w as f32).round() as usize).min(act_x1);
+        let ry0 = (act_y0 + (0.20 * act_h as f32).round() as usize).min(act_y1);
+        let ry1 = (act_y0 + (0.85 * act_h as f32).round() as usize).min(act_y1);
+        let rw = rx1.saturating_sub(rx0);
+        let rh = ry1.saturating_sub(ry0);
+        if rw < 8 || rh < 8 {
+            return RadialProbeResult {
+                has_left_op_card: true,
+                target_xy: None,
+            };
+        }
+
+        let mut grid = [0u32; GRID_X * GRID_Y];
+        let mut total_green = 0u32;
+        let mut y = ry0;
+        while y < ry1 {
+            let gy = (((y - ry0) * GRID_Y) / rh).min(GRID_Y - 1);
+            let row_off = y * stride_bytes;
+            let mut x = rx0;
+            while x < rx1 {
+                let off = row_off + x * 4;
+                let r = rgba[off] as i32;
+                let g = rgba[off + 1] as i32;
+                let b = rgba[off + 2] as i32;
+                if r >= 120 && g >= 180 && b <= 90 && g > r + 20 {
+                    let gx = (((x - rx0) * GRID_X) / rw).min(GRID_X - 1);
+                    grid[gy * GRID_X + gx] = grid[gy * GRID_X + gx].saturating_add(1);
+                    total_green = total_green.saturating_add(1);
+                }
+                x += step;
+            }
+            y += step;
+        }
+        if total_green < 20 {
+            return RadialProbeResult {
+                has_left_op_card: true,
+                target_xy: None,
+            };
+        }
+
+        let mut best_sum = 0u32;
+        let mut bx = 0usize;
+        let mut by = 0usize;
+        for cy in 0..GRID_Y {
+            for cx in 0..GRID_X {
+                let mut sum = 0u32;
+                for dy in cy.saturating_sub(1)..=(cy + 1).min(GRID_Y - 1) {
+                    for dx in cx.saturating_sub(1)..=(cx + 1).min(GRID_X - 1) {
+                        sum = sum.saturating_add(grid[dy * GRID_X + dx]);
+                    }
+                }
+                if sum > best_sum {
+                    best_sum = sum;
+                    bx = cx;
+                    by = cy;
+                }
+            }
+        }
+        if best_sum < 20 {
+            return RadialProbeResult {
+                has_left_op_card: true,
+                target_xy: None,
+            };
+        }
+
+        let sub_x0 = rx0 + (bx.saturating_sub(1) * rw) / GRID_X;
+        let sub_x1 = (rx0 + (((bx + 2).min(GRID_X)) * rw + GRID_X - 1) / GRID_X).min(rx1);
+        let sub_y0 = ry0 + (by.saturating_sub(1) * rh) / GRID_Y;
+        let sub_y1 = (ry0 + (((by + 2).min(GRID_Y)) * rh + GRID_Y - 1) / GRID_Y).min(ry1);
+
+        let mut sum_x = 0.0f64;
+        let mut sum_y = 0.0f64;
+        let mut cnt = 0u32;
+        let mut min_x = usize::MAX;
+        let mut max_x = 0usize;
+        let mut min_y = usize::MAX;
+        let mut max_y = 0usize;
+
+        let mut y = sub_y0;
+        while y < sub_y1 {
+            let row_off = y * stride_bytes;
+            let mut x = sub_x0;
+            while x < sub_x1 {
+                let off = row_off + x * 4;
+                let r = rgba[off] as i32;
+                let g = rgba[off + 1] as i32;
+                let b = rgba[off + 2] as i32;
+                if r >= 120 && g >= 180 && b <= 90 && g > r + 20 {
+                    sum_x += x as f64;
+                    sum_y += y as f64;
+                    cnt += 1;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+                x += step;
+            }
+            y += step;
+        }
+
+        let bw = max_x.saturating_sub(min_x) as f32;
+        let bh = max_y.saturating_sub(min_y) as f32;
+        let max_box = 0.35 * act_h as f32;
+        if cnt < 20 || bw > max_box || bh > max_box {
+            return RadialProbeResult {
+                has_left_op_card: true,
+                target_xy: None,
+            };
+        }
+
+        let ready_cx = (sum_x / cnt as f64) as f32;
+        let ready_cy = (sum_y / cnt as f64) as f32;
+        let click_y = (ready_cy - 0.035 * act_h as f32)
+            .clamp(act_y0 as f32, (act_y1.saturating_sub(1)) as f32);
+        let norm = sanitize_norm(ready_cx / width as f32, click_y / height as f32);
+        RadialProbeResult {
+            has_left_op_card: true,
+            target_xy: norm,
+        }
+    } else {
+        // Retreat：扫描暗底紧凑赤红撤退图标（迭代提取最多 6 个候选峰，排除大块白框红底技能图标）
+        const GRID_X: usize = 20;
+        const GRID_Y: usize = 14;
+        let rx0 = (act_x0 + (0.25 * act_w as f32).round() as usize).min(act_x1);
+        let rx1 = (act_x0 + (0.85 * act_w as f32).round() as usize).min(act_x1);
+        let ry0 = (act_y0 + (0.12 * act_h as f32).round() as usize).min(act_y1);
+        let ry1 = (act_y0 + (0.72 * act_h as f32).round() as usize).min(act_y1);
+        let rw = rx1.saturating_sub(rx0);
+        let rh = ry1.saturating_sub(ry0);
+        if rw < 8 || rh < 8 {
+            return RadialProbeResult {
+                has_left_op_card: true,
+                target_xy: None,
+            };
+        }
+
+        let mut grid = [0u32; GRID_X * GRID_Y];
+        let mut total_red = 0u32;
+        let mut y = ry0;
+        while y < ry1 {
+            let gy = (((y - ry0) * GRID_Y) / rh).min(GRID_Y - 1);
+            let row_off = y * stride_bytes;
+            let mut x = rx0;
+            while x < rx1 {
+                let off = row_off + x * 4;
+                let r = rgba[off] as i32;
+                let g = rgba[off + 1] as i32;
+                let b = rgba[off + 2] as i32;
+                if r >= 145 && g <= 80 && b <= 75 && (r - g) >= 75 {
+                    let gx = (((x - rx0) * GRID_X) / rw).min(GRID_X - 1);
+                    grid[gy * GRID_X + gx] = grid[gy * GRID_X + gx].saturating_add(1);
+                    total_red = total_red.saturating_add(1);
+                }
+                x += step;
+            }
+            y += step;
+        }
+        if total_red < 12 {
+            return RadialProbeResult {
+                has_left_op_card: true,
+                target_xy: None,
+            };
+        }
+
+        let rad = (0.065 * act_h as f32).round().max(6.0) as usize;
+        let excl = 0.10 * act_h as f32;
+        let max_compact_box = 0.13 * act_h as f32;
+        let mut best_cand: Option<(f32, f32, f32)> = None;
+
+        for _ in 0..6 {
+            let mut best_sum = 0u32;
+            let mut bx = 0usize;
+            let mut by = 0usize;
+            for cy in 0..GRID_Y {
+                for cx in 0..GRID_X {
+                    let mut sum = 0u32;
+                    for dy in cy.saturating_sub(1)..=(cy + 1).min(GRID_Y - 1) {
+                        for dx in cx.saturating_sub(1)..=(cx + 1).min(GRID_X - 1) {
+                            sum = sum.saturating_add(grid[dy * GRID_X + dx]);
+                        }
+                    }
+                    if sum > best_sum {
+                        best_sum = sum;
+                        bx = cx;
+                        by = cy;
+                    }
+                }
+            }
+            if best_sum < 12 {
+                break;
+            }
+
+            // 计算该 3×3 局部峰的精确质心，随后在 grid 中抑制其周围排斥半径以继续发现次峰（如撤退图标）
+            let sub_x0 = rx0 + (bx.saturating_sub(1) * rw) / GRID_X;
+            let sub_x1 = (rx0 + (((bx + 2).min(GRID_X)) * rw + GRID_X - 1) / GRID_X).min(rx1);
+            let sub_y0 = ry0 + (by.saturating_sub(1) * rh) / GRID_Y;
+            let sub_y1 = (ry0 + (((by + 2).min(GRID_Y)) * rh + GRID_Y - 1) / GRID_Y).min(ry1);
+
+            let mut peak_sx = 0.0f64;
+            let mut peak_sy = 0.0f64;
+            let mut peak_cnt = 0u32;
+            let mut y = sub_y0;
+            while y < sub_y1 {
+                let row_off = y * stride_bytes;
+                let mut x = sub_x0;
+                while x < sub_x1 {
+                    let off = row_off + x * 4;
+                    let r = rgba[off] as i32;
+                    let g = rgba[off + 1] as i32;
+                    let b = rgba[off + 2] as i32;
+                    if r >= 145 && g <= 80 && b <= 75 && (r - g) >= 75 {
+                        peak_sx += x as f64;
+                        peak_sy += y as f64;
+                        peak_cnt += 1;
+                    }
+                    x += step;
+                }
+                y += step;
+            }
+            if peak_cnt == 0 {
+                grid[by * GRID_X + bx] = 0;
+                continue;
+            }
+            let cx = (peak_sx / peak_cnt as f64) as f32;
+            let cy = (peak_sy / peak_cnt as f64) as f32;
+
+            for gy_i in 0..GRID_Y {
+                let cell_y = ry0 as f32 + ((gy_i as f32 + 0.5) * rh as f32) / GRID_Y as f32;
+                for gx_i in 0..GRID_X {
+                    let cell_x = rx0 as f32 + ((gx_i as f32 + 0.5) * rw as f32) / GRID_X as f32;
+                    if (cell_x - cx).abs() <= excl && (cell_y - cy).abs() <= excl {
+                        grid[gy_i * GRID_X + gx_i] = 0;
+                    }
+                }
+            }
+
+            // 评估候选局部正方形 patch 的红密度、暗底占比与白框占比
+            let px0 = (cx as usize).saturating_sub(rad).max(act_x0);
+            let px1 = ((cx as usize) + rad).min(act_x1);
+            let py0 = (cy as usize).saturating_sub(rad).max(act_y0);
+            let py1 = ((cy as usize) + rad).min(act_y1);
+
+            let mut patch_tot = 0u32;
+            let mut rcnt = 0u32;
+            let mut dark_cnt = 0u32;
+            let mut white_cnt = 0u32;
+            let mut rsx = 0.0f64;
+            let mut rsy = 0.0f64;
+            let mut rmin_x = usize::MAX;
+            let mut rmax_x = 0usize;
+            let mut rmin_y = usize::MAX;
+            let mut rmax_y = 0usize;
+
+            let mut py = py0;
+            while py < py1 {
+                let row_off = py * stride_bytes;
+                let mut px = px0;
+                while px < px1 {
+                    patch_tot += 1;
+                    let off = row_off + px * 4;
+                    let r = rgba[off] as i32;
+                    let g = rgba[off + 1] as i32;
+                    let b = rgba[off + 2] as i32;
+                    if r >= 145 && g <= 80 && b <= 75 && (r - g) >= 75 {
+                        rcnt += 1;
+                        rsx += px as f64;
+                        rsy += py as f64;
+                        rmin_x = rmin_x.min(px);
+                        rmax_x = rmax_x.max(px);
+                        rmin_y = rmin_y.min(py);
+                        rmax_y = rmax_y.max(py);
+                    } else if r <= 50 && g <= 50 && b <= 50 {
+                        dark_cnt += 1;
+                    } else if r >= 220 && g >= 220 && b >= 220 {
+                        white_cnt += 1;
+                    }
+                    px += step;
+                }
+                py += step;
+            }
+
+            if rcnt < 12 || patch_tot == 0 {
+                continue;
+            }
+            let bw = rmax_x.saturating_sub(rmin_x) as f32;
+            let bh = rmax_y.saturating_sub(rmin_y) as f32;
+            if bw > max_compact_box || bh > max_compact_box {
+                continue;
+            }
+            let red_d = rcnt as f32 / patch_tot as f32;
+            let dark_d = dark_cnt as f32 / patch_tot as f32;
+            let white_d = white_cnt as f32 / patch_tot as f32;
+            if red_d > 0.40 || dark_d < 0.25 || (white_d >= 0.06 && dark_d < 0.35) {
+                continue;
+            }
+
+            let rcx = (rsx / rcnt as f64) as f32;
+            let rcy = (rsy / rcnt as f64) as f32;
+            let score = dark_d * 2.0 - (rcy / height as f32) * 0.5 - (rcx / width as f32) * 0.2;
+            if best_cand.is_none_or(|(best_s, _, _)| score > best_s) {
+                best_cand = Some((score, rcx / width as f32, rcy / height as f32));
+            }
+        }
+
+        RadialProbeResult {
+            has_left_op_card: true,
+            target_xy: best_cand.and_then(|(_, nx, ny)| sanitize_norm(nx, ny)),
+        }
+    }
 }
 
 /// 计算画面中央区域平均亮度（用于 `BattleStateEstimator` 与 `CombatSession` 共用黑屏切场过渡帧判定 `< 0.06`）。
@@ -6934,5 +7388,128 @@ mod tests {
             "deploying an ally onto a roadblock tile must force-clear its roadblock bit"
         );
         assert_eq!(est.active_roadblock_count(), 0);
+    }
+
+    #[test]
+    fn radial_miss_backoff_zeroes_v7_v11_v12_skill_and_retreat_masks() {
+        let preset_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../android/app/src/main/assets/combat/stages/1-7.json");
+        let preset_json = std::fs::read_to_string(preset_path).unwrap();
+
+        let w = 320u32;
+        let h = 180u32;
+        let stride = (w as usize) * 4;
+        let frame = vec![100u8; stride * (h as usize)];
+        let layout = ScreenLayout::new(w, h).unwrap();
+        let dock = DockSpec::default();
+        let mut tracked = [None; MAX_SQUAD_SLOTS];
+        tracked[0] = Some(TrackedDeploy {
+            row: 3,
+            col: 4,
+            dir: CombatDirection::Right,
+            deploy_seq: 1,
+        });
+        tracked[1] = Some(TrackedDeploy {
+            row: 3,
+            col: 5,
+            dir: CombatDirection::Right,
+            deploy_seq: 2,
+        });
+        let cd = [false; MAX_SQUAD_SLOTS];
+
+        for ver in [
+            CombatModelVersion::V7,
+            CombatModelVersion::V11,
+            CombatModelVersion::V12,
+        ] {
+            let mut est = BattleStateEstimator::new();
+            est.set_model_version(ver);
+            est.load_stage_preset(&preset_json).unwrap();
+            let slots = ver.max_squad_slots();
+
+            // 1) 对 slot 0 施加 t=2000 + 3000ms = 5000ms 的轮盘失误退避
+            est.set_wall_time_ms(2000);
+            est.set_radial_miss_backoff(0, 2000, 3000);
+            est.set_wall_time_ms(4500);
+            let mut cv = CombatVisionFrame::default();
+            cv.skill_ready[3 * V7_GRID_W_PAD + 4] = 0.95;
+            cv.skill_ready[3 * V7_GRID_W_PAD + 5] = 0.95;
+            let obs = est.update_from_frame_with_vision(
+                &frame,
+                w,
+                h,
+                stride,
+                &layout,
+                &dock,
+                0.25,
+                Some(30.0),
+                &tracked,
+                None,
+                &cd,
+                true,
+                Some(&cv),
+            );
+            let mask_slot = match obs {
+                CombatObsView::V7(b) => &b.mask_slot[..],
+                CombatObsView::V11(b) => &b.mask_slot[..],
+                CombatObsView::V12(b) => &b.mask_slot[..],
+                CombatObsView::None => panic!("expected batch for {ver:?}"),
+            };
+            assert_eq!(mask_slot[1 * slots + 0], 0.0, "{ver:?}: slot 0 SkillOn must be masked during 3s backoff");
+            assert_eq!(mask_slot[3 * slots + 0], 0.0, "{ver:?}: slot 0 Retreat must be masked during 3s backoff");
+            assert_eq!(mask_slot[3 * slots + 1], 1.0, "{ver:?}: slot 1 Retreat must stay open");
+
+            // 2) t=5000ms 退避期满后立即恢复
+            est.set_wall_time_ms(5000);
+            let obs2 = est.update_from_frame_with_vision(
+                &frame,
+                w,
+                h,
+                stride,
+                &layout,
+                &dock,
+                0.25,
+                Some(30.0),
+                &tracked,
+                None,
+                &cd,
+                true,
+                Some(&cv),
+            );
+            let mask_slot2 = match obs2 {
+                CombatObsView::V7(b) => &b.mask_slot[..],
+                CombatObsView::V11(b) => &b.mask_slot[..],
+                CombatObsView::V12(b) => &b.mask_slot[..],
+                CombatObsView::None => panic!("expected batch for {ver:?}"),
+            };
+            assert_eq!(mask_slot2[3 * slots + 0], 1.0, "{ver:?}: slot 0 Retreat must reopen after 3s backoff");
+        }
+    }
+
+    #[test]
+    #[ignore = "需通过 MOWER_RADIAL_RGBA 传入实机 RGBA 原始帧与 MOWER_RADIAL_WH=WxH"]
+    fn probe_operator_radial_real_rgba_smoke() {
+        let path = std::env::var("MOWER_RADIAL_RGBA").expect("MOWER_RADIAL_RGBA not set");
+        let wh = std::env::var("MOWER_RADIAL_WH").unwrap_or_else(|_| "2400x1080".into());
+        let mut parts = wh.split('x');
+        let w: u32 = parts.next().unwrap().parse().unwrap();
+        let h: u32 = parts.next().unwrap().parse().unwrap();
+        let expect_hit = std::env::var("MOWER_RADIAL_EXPECT_HIT").unwrap_or_else(|_| "1".into()) == "1";
+        let rgba = std::fs::read(&path).unwrap();
+        let layout = ScreenLayout::new(w, h).unwrap();
+        let sk = probe_operator_radial(&rgba, w, h, (w as usize) * 4, &layout, false);
+        let rt = probe_operator_radial(&rgba, w, h, (w as usize) * 4, &layout, true);
+        println!("real_rgba={path} sk={sk:?} rt={rt:?}");
+        if expect_hit {
+            assert!(sk.has_left_op_card && sk.target_xy.is_some());
+            assert!(rt.has_left_op_card && rt.target_xy.is_some());
+            let (sx, sy) = sk.target_xy.unwrap();
+            let (rx, ry) = rt.target_xy.unwrap();
+            assert!((sx * w as f32 - 1578.0).abs() < 40.0 && (sy * h as f32 - 718.0).abs() < 40.0);
+            assert!((rx * w as f32 - 1134.0).abs() < 40.0 && (ry * h as f32 - 320.0).abs() < 40.0);
+        } else {
+            assert!(!sk.has_left_op_card && sk.target_xy.is_none());
+            assert!(!rt.has_left_op_card && rt.target_xy.is_none());
+        }
     }
 }

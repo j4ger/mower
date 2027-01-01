@@ -18,7 +18,7 @@ use crate::combat::backend::{
     MAX_SQUAD_SLOTS,
 };
 use crate::combat::estimator::{
-    frame_center_luma, BattleStateEstimator, CombatObsView, TrackedDeploy,
+    frame_center_luma, probe_operator_radial, BattleStateEstimator, CombatObsView, TrackedDeploy,
 };
 use crate::combat::geometry::{
     detect_active_viewport, direction_drag_end, dock_slot_box_phys, dock_slot_center_phys,
@@ -56,9 +56,19 @@ const DEPLOY_DRAG_TO_TILE_MS: u32 = 280;
 const DEPLOY_PAUSE_MS: u32 = 100;
 const DEPLOY_DRAG_DIR_MS: u32 = 180;
 
-/// 轮盘交互（技能/撤退）三段式手势时序常量（毫秒）。
+/// 轮盘交互（技能/撤退）基础手势时序常量（毫秒）。
 const RADIAL_TAP_HOLD_MS: u32 = 50;
 const RADIAL_OPEN_PAUSE_MS: u32 = 110;
+
+/// 干员轮盘二阶段闭环视觉探测时序与安全退避常量。
+const RADIAL_PROBE_DELAY_MS: u64 = 160;
+const RADIAL_PROBE_FALLBACK_LIFT_OFFSET_MS: u64 = 90;
+const RADIAL_PROBE_MAX_FRAMES: u8 = 3;
+const RADIAL_PROBE_TTL_MS: u64 = 900;
+const RADIAL_MISS_BACKOFF_MS: u64 = 3000;
+/// 轮盘探测超时且左侧信息卡已展开时的安全关闭点（顶部中央留白，远离 `[||]`/`[1X]`/菱形/底栏）。
+const RADIAL_DISMISS_X: f32 = 0.50;
+const RADIAL_DISMISS_Y: f32 = 0.14;
 
 /// 抬指后 10° 侧视角相机回正过渡保护窗口（毫秒）：期间时钟已恢复正常 `1×/2×`，仅抑制空间差分误检。
 const CAMERA_SETTLE_MS: u64 = 300;
@@ -115,15 +125,33 @@ enum PendingSlotUpdate {
         col: u8,
         dir: CombatDirection,
     },
-    SkillOn {
+    RadialOpen {
         slot: u8,
-    },
-    Retreated {
-        slot: u8,
+        row: u8,
+        col: u8,
+        is_retreat: bool,
     },
 }
 
-/// 规划器向视觉估计器回传的离散状态事件（用于费用扣减/返还、阵亡入库与清理过期幽灵覆层）。
+/// 干员轮盘二阶段闭环探测在途状态（仅在 `ActiveControl` 发射 Step 1 选人点击后武装）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingRadial {
+    slot: u8,
+    #[allow(dead_code)]
+    row: u8,
+    #[allow(dead_code)]
+    col: u8,
+    is_retreat: bool,
+    opened_at_ms: u64,
+    step1_lift_ms: Option<u64>,
+    frames_probed: u8,
+    /// 手势抬指且等待 >=160ms 轮盘展开动画后的最大探测帧数（3 帧 ≈ 750ms）。
+    max_frames: u8,
+    ttl_ms: u64,
+    saw_op_card: bool,
+}
+
+/// 规划器向视觉估计器回传的离散状态事件（用于费用扣减/返还、阵亡入库、轮盘退避与清理过期幽灵覆层）。
 #[derive(Default)]
 struct EstimatorFeedback {
     /// 已确认部署 `(logical_slot, deploy_lift_ms)`。
@@ -131,6 +159,8 @@ struct EstimatorFeedback {
     pending_deploy_missed: bool,
     retreated_slot: Option<u8>,
     skill_on_slot: Option<u8>,
+    radial_miss_slot: Option<u8>,
+    clear_motion_guards: bool,
     died_units: Vec<(u8, u8, u8)>,
 }
 
@@ -139,6 +169,8 @@ impl EstimatorFeedback {
         self.confirmed_deploy.is_none()
             && self.retreated_slot.is_none()
             && self.skill_on_slot.is_none()
+            && self.radial_miss_slot.is_none()
+            && !self.clear_motion_guards
             && self.died_units.is_empty()
     }
 
@@ -250,6 +282,27 @@ impl IntentToGesturePlanner {
         if let Some(ref mut pd) = self.pending_deploy {
             pd.deploy_lift_ms = lift_ms;
         }
+    }
+
+    /// 轮盘二阶段闭环探测命中技能按钮后提交延迟统计与后置冷却（豁免 Step 2 前置冷却）。
+    fn commit_skill_on_confirmed(&mut self, now_ms: u64) {
+        self.skill_emitted = self.skill_emitted.saturating_add(1);
+        self.last_emit_ms = Some(now_ms);
+        self.cooldown_until_ms = now_ms.saturating_add(MIN_COOLDOWN_MS);
+    }
+
+    /// 轮盘二阶段闭环探测命中撤退按钮后延迟摘除已部署槽位并提交统计与后置冷却（B5 防过早摘除）。
+    fn commit_retreat_confirmed(&mut self, slot: u8, now_ms: u64) {
+        self.deployed_slots.remove(&slot);
+        self.retreat_emitted = self.retreat_emitted.saturating_add(1);
+        self.last_emit_ms = Some(now_ms);
+        self.cooldown_until_ms = now_ms.saturating_add(MIN_COOLDOWN_MS);
+    }
+
+    /// 轮盘探测超时后若发出安全关闭点击，同步刷新后置冷却防止下帧叠加手势。
+    fn record_radial_dismiss(&mut self, now_ms: u64) {
+        self.last_emit_ms = Some(now_ms);
+        self.cooldown_until_ms = now_ms.saturating_add(MIN_COOLDOWN_MS);
     }
 
     /// 零堆分配导出当前处于部署失误退避冷却期的逻辑槽位掩码，交由 `BattleStateEstimator` 清零对应部署掩码，
@@ -400,6 +453,7 @@ impl IntentToGesturePlanner {
         external_danger: bool,
     ) -> PlannedFrame {
         let mut ignored = EstimatorFeedback::default();
+        let mut ignored_radial = None;
         self.plan_with_context(
             raw,
             config,
@@ -408,14 +462,16 @@ impl IntentToGesturePlanner {
             None,
             None,
             false,
+            false,
             now_ms,
             in_foreground,
             external_danger,
             &mut ignored,
+            &mut ignored_radial,
         )
     }
 
-    /// 完整上下文规划入口：支持物理↔逻辑卡槽重映射、真实干员名徽章与 2-of-3 闭环部署确认。
+    /// 完整上下文规划入口：支持物理↔逻辑卡槽重映射、真实干员名徽章、2-of-3 闭环部署确认与轮盘 Step 1 发射。
     #[allow(clippy::too_many_arguments)]
     fn plan_with_context(
         &mut self,
@@ -426,10 +482,12 @@ impl IntentToGesturePlanner {
         dock_phys_map: Option<&[Option<u8>]>,
         slot_names: Option<&[String]>,
         use_closed_loop_deploy: bool,
+        has_pending_radial: bool,
         now_ms: u64,
         in_foreground: bool,
         external_danger: bool,
         feedback: &mut EstimatorFeedback,
+        opened_radial: &mut Option<(u8, u8, u8, bool)>,
     ) -> PlannedFrame {
         // 1) 外部高危信号：无条件 1 帧零延迟熔断 + 取消在途手势
         if external_danger {
@@ -697,21 +755,36 @@ impl IntentToGesturePlanner {
                     return Self::fail_safe("轮盘目标框体非法");
                 };
 
-                let steps = vec![
-                    GestureStep::Tap {
+                let is_two_stage_radial = config.mode == CombatMode::ActiveControl
+                    && matches!(
+                        raw.intent,
+                        CombatIntent::SkillOn { .. } | CombatIntent::Retreat { .. }
+                    );
+                let steps = if is_two_stage_radial {
+                    // ActiveControl 下 SkillOn/Retreat 走二阶段闭环轮盘：Step 1 仅点击干员格点展开轮盘，
+                    // Step 2 待真实画面出现左侧信息卡 + READY/撤退图标后由视觉质心闭环点击。
+                    vec![GestureStep::Tap {
                         x: tile_x,
                         y: tile_y,
                         hold_ms: RADIAL_TAP_HOLD_MS,
-                    },
-                    GestureStep::Pause {
-                        ms: RADIAL_OPEN_PAUSE_MS,
-                    },
-                    GestureStep::Tap {
-                        x: rad_x,
-                        y: rad_y,
-                        hold_ms: RADIAL_TAP_HOLD_MS,
-                    },
-                ];
+                    }]
+                } else {
+                    vec![
+                        GestureStep::Tap {
+                            x: tile_x,
+                            y: tile_y,
+                            hold_ms: RADIAL_TAP_HOLD_MS,
+                        },
+                        GestureStep::Pause {
+                            ms: RADIAL_OPEN_PAUSE_MS,
+                        },
+                        GestureStep::Tap {
+                            x: rad_x,
+                            y: rad_y,
+                            hold_ms: RADIAL_TAP_HOLD_MS,
+                        },
+                    ]
+                };
 
                 let real_name = slot_names
                     .and_then(|ns| ns.get(*slot as usize))
@@ -750,10 +823,13 @@ impl IntentToGesturePlanner {
                     dry_run: is_dry_run,
                 };
 
-                if is_retreat {
-                    pending_slot_update = Some(PendingSlotUpdate::Retreated { slot: *slot });
-                } else if matches!(raw.intent, CombatIntent::SkillOn { .. }) {
-                    pending_slot_update = Some(PendingSlotUpdate::SkillOn { slot: *slot });
+                if is_two_stage_radial {
+                    pending_slot_update = Some(PendingSlotUpdate::RadialOpen {
+                        slot: *slot,
+                        row,
+                        col,
+                        is_retreat,
+                    });
                 }
 
                 PlannedFrame {
@@ -784,8 +860,8 @@ impl IntentToGesturePlanner {
                 }
                 None => now_ms >= self.cooldown_until_ms,
             };
-            let busy_deploy = use_closed_loop_deploy && self.pending_deploy.is_some();
-            if cooled_down && !busy_deploy {
+            let busy_inflight = self.pending_deploy.is_some() || has_pending_radial;
+            if cooled_down && !busy_inflight {
                 let total_dur_ms = steps_total_duration_ms(&planned.steps);
                 let aligned_cd = total_dur_ms
                     .max(300)
@@ -835,14 +911,14 @@ impl IntentToGesturePlanner {
                                 Some((slot, now_ms.saturating_add(total_dur_ms)));
                         }
                     }
-                    Some(PendingSlotUpdate::SkillOn { slot }) => {
-                        self.skill_emitted = self.skill_emitted.saturating_add(1);
-                        feedback.skill_on_slot = Some(slot);
-                    }
-                    Some(PendingSlotUpdate::Retreated { slot }) => {
-                        self.deployed_slots.remove(&slot);
-                        self.retreat_emitted = self.retreat_emitted.saturating_add(1);
-                        feedback.retreated_slot = Some(slot);
+                    Some(PendingSlotUpdate::RadialOpen {
+                        slot,
+                        row,
+                        col,
+                        is_retreat,
+                    }) => {
+                        // B5 关键防线：Step 1 绝不提前摘除 deployed_slots 或累加 sk/ret，严格推迟至 Step 2 命中提交
+                        *opened_radial = Some((slot, row, col, is_retreat));
                     }
                     None => {}
                 }
@@ -950,6 +1026,8 @@ struct SessionState {
     /// 抬指后的相机回正尾保护截止时间戳（`lift_ms + 300` 或 `now + total_dur + 300`）：
     /// 期间时钟已恢复 `1×/2×`，仅抑制空间 `bg_diff`/`motion_diff` 与策略步推进。
     camera_settling_until_ms: u64,
+    /// 在途干员轮盘（技能/撤退）二阶段闭环视觉探测状态（`Some` 时强制保持 `0.2×` 子弹时间并短路策略/CV2）。
+    pending_radial: Option<PendingRadial>,
     /// 12 槽位干员中文名缓存（供无双锁渲染幽灵覆层徽章）。
     squad_names: [String; MAX_SQUAD_SLOTS],
     /// CombatVision V2 是否成功挂载及其输入分辨率 `(in_w, in_h)`。
@@ -964,7 +1042,9 @@ struct SessionState {
 impl SessionState {
     #[inline]
     fn is_in_bullet_time(&self, now_ms: u64) -> bool {
-        self.external_gesture_busy || now_ms < self.bullet_time_until_ms
+        self.external_gesture_busy
+            || self.pending_radial.is_some()
+            || now_ms < self.bullet_time_until_ms
     }
 
     #[inline]
@@ -1000,6 +1080,7 @@ impl SessionState {
             model_ready: self.model_ready,
             battle_hud_present: self.battle_hud_present,
             detected_speed_x: self.detected_speed_x,
+            awaiting_radial_probe: self.pending_radial.is_some(),
         }
     }
 
@@ -1027,6 +1108,7 @@ impl SessionState {
         }
         self.config.mode = new_mode;
         self.planner.clear_deployed_slots();
+        self.pending_radial = None;
         self.last_policy_ghost = None;
         if old_mode == CombatMode::Off || new_mode == CombatMode::Off {
             self.next_policy_step_ms = None;
@@ -1059,6 +1141,7 @@ impl SessionState {
         self.external_gesture_busy = false;
         self.bullet_time_until_ms = 0;
         self.camera_settling_until_ms = 0;
+        self.pending_radial = None;
         self.planner.reset();
 
         if reset_memory || !self.config.multi_trial_memory {
@@ -1072,6 +1155,7 @@ impl SessionState {
 
     fn record_fail_safe(&mut self, reason: String, latency_ms: f32) -> CombatDecision {
         self.pending_cancel = false;
+        self.pending_radial = None;
         self.last_policy_ghost = None;
         self.last_latency_ms = latency_ms;
         self.last_intent_label = "FAILSAFE".to_string();
@@ -1180,6 +1264,7 @@ impl CombatSession {
                 external_gesture_busy: false,
                 bullet_time_until_ms: 0,
                 camera_settling_until_ms: 0,
+                pending_radial: None,
                 squad_names: std::array::from_fn(|_| String::new()),
                 cv2_enabled,
                 cv2_input_size,
@@ -1235,6 +1320,7 @@ impl CombatSession {
                 st.next_policy_step_ms = None;
                 st.bullet_time_until_ms = 0;
                 st.camera_settling_until_ms = 0;
+                st.pending_radial = None;
                 st.planner.on_clock_rollback(timestamp_ms);
             }
             let dt_s = match st.last_frame_ms {
@@ -1249,6 +1335,7 @@ impl CombatSession {
             }
 
             if st.config.mode == CombatMode::Off {
+                st.pending_radial = None;
                 let cancel_pending = std::mem::take(&mut st.pending_cancel);
                 st.last_latency_ms = t0.elapsed().as_secs_f32() * 1000.0;
                 st.last_intent_label = "WAIT".to_string();
@@ -1270,6 +1357,59 @@ impl CombatSession {
                     "目标应用不在前台，立即熔断并取消在途手势".into(),
                     ms,
                 ));
+            }
+
+            // 干员轮盘二阶段闭环探测：必须在 `is_motion_guarded` / `due_for_policy` 之前短路执行，
+            // 期间保持 0.2× 子弹时间且绝不对放大偏转后的轮盘画面运行 CombatVision 或策略 GRU。
+            if st.config.mode == CombatMode::ActiveControl {
+                if let Some(pr) = st.pending_radial {
+                    let ttl_expired = timestamp_ms.saturating_sub(pr.opened_at_ms) > pr.ttl_ms;
+                    if !ttl_expired {
+                        let ready_ms = pr
+                            .step1_lift_ms
+                            .unwrap_or(pr.opened_at_ms.saturating_add(RADIAL_PROBE_FALLBACK_LIFT_OFFSET_MS));
+                        if st.external_gesture_busy
+                            || timestamp_ms < ready_ms.saturating_add(RADIAL_PROBE_DELAY_MS)
+                        {
+                            let cancel_pending = std::mem::take(&mut st.pending_cancel);
+                            st.step_count = st.step_count.saturating_add(1);
+                            st.last_latency_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                            let ghost = st.last_policy_ghost.clone();
+                            let telemetry = st.snapshot_telemetry();
+                            let dec = CombatDecision {
+                                intent: CombatIntent::Wait,
+                                steps: Vec::new(),
+                                ghost,
+                                cancel_pending,
+                                telemetry,
+                            };
+                            drop(st);
+                            let mut slot =
+                                self.backend_slot.lock().unwrap_or_else(|e| e.into_inner());
+                            slot.estimator.set_wall_time_ms(timestamp_ms);
+                            slot.estimator.set_motion_guards(true, false);
+                            return Ok(dec);
+                        }
+                    }
+                    let epoch_before = st.epoch;
+                    let grid_snap = st.config.grid;
+                    let dock_snap = st.config.dock;
+                    drop(st);
+                    return self.step_pending_radial(
+                        rgba,
+                        width,
+                        height,
+                        stride_bytes,
+                        timestamp_ms,
+                        external_danger,
+                        grid_snap,
+                        dock_snap,
+                        epoch_before,
+                        pr,
+                        ttl_expired,
+                        t0,
+                    );
+                }
             }
 
             let in_bullet_time_now = st.is_in_bullet_time(timestamp_ms);
@@ -1630,6 +1770,8 @@ impl CombatSession {
             let cfg = st.config.clone();
             let in_fg = st.in_foreground;
             let squad_names = st.squad_names.clone();
+            let has_pending_radial = st.pending_radial.is_some();
+            let mut opened_radial: Option<(u8, u8, u8, bool)> = None;
             let mut planned = st.planner.plan_with_context(
                 &raw,
                 &cfg,
@@ -1642,13 +1784,31 @@ impl CombatSession {
                 },
                 Some(&squad_names[..]),
                 has_stage_preset,
+                has_pending_radial,
                 timestamp_ms,
                 in_fg,
                 external_danger,
                 &mut feedback,
+                &mut opened_radial,
             );
             if evicted_target_slot {
                 planned.ghost = None;
+            }
+
+            // 武装干员轮盘二阶段闭环探测（仅 ActiveControl 实际发出 Step 1 选人点击后置位）
+            if let Some((slot, row, col, is_retreat)) = opened_radial {
+                st.pending_radial = Some(PendingRadial {
+                    slot,
+                    row,
+                    col,
+                    is_retreat,
+                    opened_at_ms: timestamp_ms,
+                    step1_lift_ms: None,
+                    frames_probed: 0,
+                    max_frames: RADIAL_PROBE_MAX_FRAMES,
+                    ttl_ms: RADIAL_PROBE_TTL_MS,
+                    saw_op_card: false,
+                });
             }
 
             // 发射可执行手势时立即分离置位：
@@ -1657,9 +1817,11 @@ impl CombatSession {
             if !planned.steps.is_empty() {
                 let total_dur_ms = steps_total_duration_ms(&planned.steps);
                 let bt_until = timestamp_ms.saturating_add(total_dur_ms);
-                let settle_until = bt_until.saturating_add(CAMERA_SETTLE_MS);
                 st.bullet_time_until_ms = st.bullet_time_until_ms.max(bt_until);
-                st.camera_settling_until_ms = st.camera_settling_until_ms.max(settle_until);
+                if st.pending_radial.is_none() {
+                    let settle_until = bt_until.saturating_add(CAMERA_SETTLE_MS);
+                    st.camera_settling_until_ms = st.camera_settling_until_ms.max(settle_until);
+                }
             }
 
             let latched_cancel = std::mem::take(&mut st.pending_cancel);
@@ -1709,7 +1871,244 @@ impl CombatSession {
         Ok(self.apply_feedback_and_return(decision, est_feedback, timestamp_ms))
     }
 
-    /// Phase 4（确保调用方已释放 `state` 快锁）：按需同步费用扣减/返还与阵亡事件给估计器，严守永不双锁。
+    /// 干员轮盘二阶段闭环视觉探测执行体（零双锁：释放 `state` 快锁后校验像素、更新估计器保护态并重获快锁提交）。
+    #[allow(clippy::too_many_arguments)]
+    fn step_pending_radial(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        stride_bytes: u32,
+        timestamp_ms: u64,
+        external_danger: bool,
+        grid_snap: GridSpec,
+        dock_snap: DockSpec,
+        epoch_before: u64,
+        pr_snap: PendingRadial,
+        ttl_expired: bool,
+        t0: Instant,
+    ) -> Result<CombatDecision, CombatError> {
+        let probe_layout = ScreenLayout::new(width, height)?;
+        let probe_obs = CombatFrameObs {
+            rgba,
+            width,
+            height,
+            stride_bytes,
+            timestamp_ms,
+            external_danger,
+            layout: probe_layout,
+            grid: grid_snap,
+            dock: dock_snap,
+            v7_batch: None,
+            v11_batch: None,
+            v12_batch: None,
+        };
+        let validated_stride = probe_obs.validate_and_stride()?;
+        let (ax, ay, aw, ah) = detect_active_viewport(rgba, width, height, validated_stride);
+        let layout = ScreenLayout::with_active_rect(width, height, ax, ay, aw, ah)?;
+
+        let epoch_matched = {
+            let mut slot = self.backend_slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.slot_epoch != epoch_before {
+                false
+            } else {
+                // 保持 0.2× 子弹时间且绝不对轮盘放大画面运行 CombatVision / Policy GRU
+                slot.estimator.set_wall_time_ms(timestamp_ms);
+                slot.estimator.set_motion_guards(true, false);
+                if let Some(ref mut vis) = slot.vision {
+                    vis.reset_hidden();
+                }
+                true
+            }
+        };
+        if !epoch_matched {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let cancel_pending = std::mem::take(&mut st.pending_cancel);
+            st.last_latency_ms = t0.elapsed().as_secs_f32() * 1000.0;
+            st.last_intent_label = "WAIT".to_string();
+            st.last_confidence = 0.0;
+            let telemetry = st.snapshot_telemetry();
+            return Ok(CombatDecision {
+                intent: CombatIntent::Wait,
+                steps: Vec::new(),
+                ghost: None,
+                cancel_pending,
+                telemetry,
+            });
+        }
+
+        // 无锁执行纯 Rust 确定性 HSV/RGB 轮盘探针（即使 TTL 到期也检查左侧卡是否打开以决定是否发安全关闭点击）
+        let probe = probe_operator_radial(
+            rgba,
+            width,
+            height,
+            validated_stride,
+            &layout,
+            pr_snap.is_retreat,
+        );
+
+        let (decision, est_feedback) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+
+            if !st.in_foreground {
+                return Ok(st.record_fail_safe(
+                    "轮盘探测期间应用切出前台，立即熔断并取消在途手势".into(),
+                    elapsed_ms,
+                ));
+            }
+            if st.config.mode != CombatMode::ActiveControl
+                || st.epoch != epoch_before
+                || st.pending_radial != Some(pr_snap)
+            {
+                let cancel_pending = std::mem::take(&mut st.pending_cancel);
+                st.last_latency_ms = elapsed_ms;
+                st.last_intent_label = "WAIT".to_string();
+                st.last_confidence = 0.0;
+                let telemetry = st.snapshot_telemetry();
+                return Ok(CombatDecision {
+                    intent: CombatIntent::Wait,
+                    steps: Vec::new(),
+                    ghost: None,
+                    cancel_pending,
+                    telemetry,
+                });
+            }
+
+            let mut feedback = EstimatorFeedback::default();
+            let cancel_pending = std::mem::take(&mut st.pending_cancel);
+
+            if !ttl_expired && probe.has_left_op_card {
+                if let Some((tx, ty)) = probe.target_xy {
+                    // 命中目标按钮：清空 pending_radial、提交延迟状态变更、豁免 500ms 前置冷却并发射 Step 2 点击
+                    st.pending_radial = None;
+                    let intent = if pr_snap.is_retreat {
+                        st.planner
+                            .commit_retreat_confirmed(pr_snap.slot, timestamp_ms);
+                        feedback.retreated_slot = Some(pr_snap.slot);
+                        CombatIntent::Retreat { slot: pr_snap.slot }
+                    } else {
+                        st.planner.commit_skill_on_confirmed(timestamp_ms);
+                        feedback.skill_on_slot = Some(pr_snap.slot);
+                        CombatIntent::SkillOn { slot: pr_snap.slot }
+                    };
+                    let steps = vec![GestureStep::Tap {
+                        x: tx,
+                        y: ty,
+                        hold_ms: RADIAL_TAP_HOLD_MS,
+                    }];
+                    let bt_until = timestamp_ms.saturating_add(RADIAL_TAP_HOLD_MS as u64);
+                    st.bullet_time_until_ms = bt_until;
+                    st.camera_settling_until_ms = bt_until.saturating_add(CAMERA_SETTLE_MS);
+                    st.step_count = st.step_count.saturating_add(1);
+                    st.last_latency_ms = elapsed_ms;
+                    st.last_intent_label = intent.label();
+                    st.last_policy_ghost = None;
+                    st.fail_safe_reason = None;
+                    let telemetry = st.snapshot_telemetry();
+                    let dec = CombatDecision {
+                        intent,
+                        steps,
+                        ghost: None,
+                        cancel_pending,
+                        telemetry,
+                    };
+                    (dec, feedback)
+                } else {
+                    Self::handle_radial_probe_miss(
+                        &mut st,
+                        pr_snap,
+                        true,
+                        false,
+                        timestamp_ms,
+                        elapsed_ms,
+                        cancel_pending,
+                        &mut feedback,
+                    )
+                }
+            } else {
+                Self::handle_radial_probe_miss(
+                    &mut st,
+                    pr_snap,
+                    probe.has_left_op_card,
+                    ttl_expired,
+                    timestamp_ms,
+                    elapsed_ms,
+                    cancel_pending,
+                    &mut feedback,
+                )
+            }
+        };
+
+        Ok(self.apply_feedback_and_return(decision, est_feedback, timestamp_ms))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_radial_probe_miss(
+        st: &mut SessionState,
+        mut pr: PendingRadial,
+        has_left_op_card: bool,
+        ttl_expired: bool,
+        timestamp_ms: u64,
+        elapsed_ms: f32,
+        cancel_pending: bool,
+        feedback: &mut EstimatorFeedback,
+    ) -> (CombatDecision, EstimatorFeedback) {
+        pr.saw_op_card |= has_left_op_card;
+        if !ttl_expired {
+            pr.frames_probed = pr.frames_probed.saturating_add(1);
+        }
+        st.step_count = st.step_count.saturating_add(1);
+        st.last_latency_ms = elapsed_ms;
+
+        if ttl_expired || pr.frames_probed >= pr.max_frames {
+            // B6 超时自愈：清零 pending_radial、施加 3.0s 槽位轮盘退避；
+            // 若曾观测到左侧信息卡展开则点击顶部安全留白 (0.50, 0.14) 收起轮盘，避免 CaptureService 误判暂停死锁。
+            st.pending_radial = None;
+            feedback.radial_miss_slot = Some(pr.slot);
+            let steps = if pr.saw_op_card {
+                st.planner.record_radial_dismiss(timestamp_ms);
+                let bt_until = timestamp_ms.saturating_add(RADIAL_TAP_HOLD_MS as u64);
+                st.bullet_time_until_ms = bt_until;
+                st.camera_settling_until_ms = bt_until.saturating_add(CAMERA_SETTLE_MS);
+                vec![GestureStep::Tap {
+                    x: RADIAL_DISMISS_X,
+                    y: RADIAL_DISMISS_Y,
+                    hold_ms: RADIAL_TAP_HOLD_MS,
+                }]
+            } else {
+                st.bullet_time_until_ms = 0;
+                st.camera_settling_until_ms = 0;
+                feedback.clear_motion_guards = true;
+                Vec::new()
+            };
+            st.last_intent_label = "WAIT".to_string();
+            st.last_policy_ghost = None;
+            let telemetry = st.snapshot_telemetry();
+            let dec = CombatDecision {
+                intent: CombatIntent::Wait,
+                steps,
+                ghost: None,
+                cancel_pending,
+                telemetry,
+            };
+            (dec, std::mem::take(feedback))
+        } else {
+            st.pending_radial = Some(pr);
+            let ghost = st.last_policy_ghost.clone();
+            let telemetry = st.snapshot_telemetry();
+            let dec = CombatDecision {
+                intent: CombatIntent::Wait,
+                steps: Vec::new(),
+                ghost,
+                cancel_pending,
+                telemetry,
+            };
+            (dec, std::mem::take(feedback))
+        }
+    }
+
+    /// Phase 4（确保调用方已释放 `state` 快锁）：按需同步费用扣减/返还、轮盘退避与阵亡事件给估计器，严守永不双锁。
     fn apply_feedback_and_return(
         &self,
         decision: CombatDecision,
@@ -1719,6 +2118,9 @@ impl CombatSession {
         if !est_feedback.is_empty() {
             let mut slot = self.backend_slot.lock().unwrap_or_else(|e| e.into_inner());
             slot.estimator.set_wall_time_ms(timestamp_ms);
+            if est_feedback.clear_motion_guards {
+                slot.estimator.set_motion_guards(false, false);
+            }
             if let Some((s, lift_ms)) = est_feedback.confirmed_deploy {
                 slot.estimator.on_deploy_confirmed_at(s, lift_ms);
             }
@@ -1727,6 +2129,10 @@ impl CombatSession {
             }
             if let Some(s) = est_feedback.skill_on_slot {
                 slot.estimator.on_skill_on(s);
+            }
+            if let Some(s) = est_feedback.radial_miss_slot {
+                slot.estimator
+                    .set_radial_miss_backoff(s, timestamp_ms, RADIAL_MISS_BACKOFF_MS);
             }
             for (s, r, c) in est_feedback.died_units {
                 slot.estimator.record_op_died_slot(s, r, c);
@@ -1814,10 +2220,11 @@ impl CombatSession {
         // 先无锁校验 JSON 合法性，防止非法预设误推进 epoch 或破坏现有关卡状态
         StagePreset::from_json(&preset_json)?;
 
-        // 先在快锁下推进 epoch 并立即释放，使在途帧在 Phase 2/3 立刻感知到旧纪元并安全放弃
+        // 先在快锁下推进 epoch 并清空在途轮盘探测，使在途帧在 Phase 2/3 立刻感知到旧纪元并安全放弃
         let new_epoch = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.epoch = st.epoch.wrapping_add(1);
+            st.pending_radial = None;
             st.epoch
         };
 
@@ -1860,6 +2267,7 @@ impl CombatSession {
         st.external_gesture_busy = false;
         st.bullet_time_until_ms = 0;
         st.camera_settling_until_ms = 0;
+        st.pending_radial = None;
         Ok(summary_label)
     }
 
@@ -1891,6 +2299,9 @@ impl CombatSession {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let prev = st.in_foreground;
             st.in_foreground = in_foreground;
+            if !in_foreground {
+                st.pending_radial = None;
+            }
             if !prev && in_foreground {
                 let need_reset = st.apply_resync_state(false);
                 (true, need_reset, st.epoch)
@@ -2003,10 +2414,26 @@ impl CombatSession {
             st.external_gesture_busy = busy;
             if !busy && was_busy {
                 st.bullet_time_until_ms = 0;
-                st.camera_settling_until_ms = st
-                    .camera_settling_until_ms
-                    .max(now_ms.saturating_add(CAMERA_SETTLE_MS));
-                st.planner.on_gesture_lift(now_ms);
+                if let Some(ref mut pr) = st.pending_radial {
+                    if pr.step1_lift_ms.is_none() {
+                        pr.step1_lift_ms = Some(now_ms);
+                    }
+                } else {
+                    st.camera_settling_until_ms = st
+                        .camera_settling_until_ms
+                        .max(now_ms.saturating_add(CAMERA_SETTLE_MS));
+                    st.planner.on_gesture_lift(now_ms);
+                }
+            } else if !busy {
+                if let Some(ref mut pr) = st.pending_radial {
+                    // 若调用方未先上报 busy=true 而直接上报首次抬指时刻，仅在经过 Step 1 最小按压时长且早于兜底窗时记录
+                    if pr.step1_lift_ms.is_none()
+                        && now_ms >= pr.opened_at_ms.saturating_add(RADIAL_TAP_HOLD_MS as u64)
+                        && now_ms <= pr.opened_at_ms.saturating_add(RADIAL_PROBE_FALLBACK_LIFT_OFFSET_MS)
+                    {
+                        pr.step1_lift_ms = Some(now_ms);
+                    }
+                }
             }
             (st.is_in_bullet_time(now_ms), st.is_camera_settling(now_ms))
         };
@@ -2021,6 +2448,7 @@ impl CombatSession {
             st.external_gesture_busy = false;
             st.bullet_time_until_ms = 0;
             st.camera_settling_until_ms = 0;
+            st.pending_radial = None;
         }
         let mut slot = self.backend_slot.lock().unwrap_or_else(|e| e.into_inner());
         slot.estimator.set_motion_guards(false, false);
@@ -2036,6 +2464,7 @@ impl CombatSession {
             st.external_gesture_busy = false;
             st.bullet_time_until_ms = 0;
             st.camera_settling_until_ms = 0;
+            st.pending_radial = None;
         }
         let mut slot = self.backend_slot.lock().unwrap_or_else(|e| e.into_inner());
         slot.estimator.on_battle_pause();
@@ -2466,15 +2895,17 @@ mod tests {
             "ghost preview must stay smooth during cooldown"
         );
 
-        // 3) t=1920ms（距 t=1000ms 已满 920ms >= 910ms）：Retreat 发射 3 段轮盘手势（Tap 50ms -> Pause 110ms -> Tap 50ms）
+        // 3) t=1920ms（距 t=1000ms 已满 920ms >= 910ms）：ActiveControl 下 Retreat 走二阶段轮盘，Step 1 仅发射选人点击并置 awaiting_radial_probe
         let d3 = session
             .on_frame_slice(&frame, 320, 180, 0, 1920, false)
             .unwrap();
         assert!(matches!(d3.intent, CombatIntent::Retreat { slot: 1 }));
-        assert_eq!(d3.steps.len(), 3);
+        assert_eq!(d3.steps.len(), 1);
         assert!(matches!(d3.steps[0], GestureStep::Tap { hold_ms: 50, .. }));
-        assert_eq!(d3.steps[1], GestureStep::Pause { ms: 110 });
-        assert!(matches!(d3.steps[2], GestureStep::Tap { hold_ms: 50, .. }));
+        assert!(
+            d3.telemetry.awaiting_radial_probe,
+            "Step 1 Retreat must arm awaiting_radial_probe"
+        );
     }
 
     #[test]
@@ -3646,6 +4077,7 @@ mod tests {
             v_obs: None,
         };
         let mut fb = EstimatorFeedback::default();
+        let mut opened_radial = None;
         let planned = planner.plan_with_context(
             &raw,
             &cfg,
@@ -3654,10 +4086,12 @@ mod tests {
             Some(&phys_map[..]),
             None,
             true,
+            false,
             1000,
             true,
             false,
             &mut fb,
+            &mut opened_radial,
         );
         assert!(
             matches!(planned.intent, CombatIntent::Deploy { slot: 7, .. }),
@@ -4453,5 +4887,541 @@ mod tests {
             "8 frames at 4 fps must execute exactly 2 1-Hz V12 policy steps: {}",
             sess.diagnostics_summary()
         );
+    }
+
+    fn paint_px_rect(
+        buf: &mut [u8],
+        w: usize,
+        h: usize,
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+        rgba: [u8; 4],
+    ) {
+        let sx0 = x0.min(w);
+        let sx1 = x1.min(w);
+        let sy0 = y0.min(h);
+        let sy1 = y1.min(h);
+        for y in sy0..sy1 {
+            let row = y * w * 4;
+            for x in sx0..sx1 {
+                let off = row + x * 4;
+                buf[off..off + 4].copy_from_slice(&rgba);
+            }
+        }
+    }
+
+    /// 构造与实机 `2400×1080` `r2_t100.png` 几何完全对齐的合成轮盘帧（可按需开关左侧卡、READY 徽章、撤退按钮与红底技能干扰块）。
+    fn make_synthetic_radial_frame(
+        w: u32,
+        h: u32,
+        with_op_card: bool,
+        with_ready_badge: bool,
+        with_retreat_btn: bool,
+        with_red_skill_distractor: bool,
+    ) -> Vec<u8> {
+        let wu = w as usize;
+        let hu = h as usize;
+        let mut buf = vec![85u8; wu * hu * 4];
+        for px in buf.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        if with_op_card {
+            // 左侧干员信息卡青蓝血条 + 实心青色生命值药丸（y ≈ 0.455..0.495, x ≈ 0.00..0.289）
+            paint_px_rect(
+                &mut buf,
+                wu,
+                hu,
+                0,
+                (0.456 * hu as f32) as usize,
+                (0.289 * wu as f32) as usize,
+                (0.466 * hu as f32) as usize,
+                [40, 175, 240, 255],
+            );
+            paint_px_rect(
+                &mut buf,
+                wu,
+                hu,
+                (0.228 * wu as f32) as usize,
+                (0.464 * hu as f32) as usize,
+                (0.289 * wu as f32) as usize,
+                (0.494 * hu as f32) as usize,
+                [35, 168, 242, 255],
+            );
+        }
+        if with_red_skill_distractor {
+            // 右下白框大红底技能图标（模拟攻击力强化·α型，用于校验 Retreat 探针绝不误点红技能图标）
+            paint_px_rect(
+                &mut buf,
+                wu,
+                hu,
+                (0.600 * wu as f32) as usize,
+                (0.482 * hu as f32) as usize,
+                (0.697 * wu as f32) as usize,
+                (0.680 * hu as f32) as usize,
+                [245, 245, 245, 255],
+            );
+            paint_px_rect(
+                &mut buf,
+                wu,
+                hu,
+                (0.610 * wu as f32) as usize,
+                (0.500 * hu as f32) as usize,
+                (0.687 * wu as f32) as usize,
+                (0.665 * hu as f32) as usize,
+                [215, 42, 42, 255],
+            );
+        }
+        if with_ready_badge {
+            // 亮草绿 READY 徽章（对应 r2_t100.png x=1472..1676, y=727..785 @ 2400×1080）
+            paint_px_rect(
+                &mut buf,
+                wu,
+                hu,
+                (0.613 * wu as f32) as usize,
+                (0.673 * hu as f32) as usize,
+                (0.698 * wu as f32) as usize,
+                (0.727 * hu as f32) as usize,
+                [175, 232, 62, 255],
+            );
+            // 模拟右上悬浮胶囊里的微小绿色状态灯干扰（不应拉偏质心）
+            paint_px_rect(
+                &mut buf,
+                wu,
+                hu,
+                (0.785 * wu as f32) as usize,
+                (0.390 * hu as f32) as usize,
+                (0.791 * wu as f32) as usize,
+                (0.402 * hu as f32) as usize,
+                [160, 235, 55, 255],
+            );
+        }
+        if with_retreat_btn {
+            // 左上暗底紧凑赤红撤退小人按钮（对应 r2_t100.png x=1068..1212, y=240..380）
+            paint_px_rect(
+                &mut buf,
+                wu,
+                hu,
+                (0.445 * wu as f32) as usize,
+                (0.222 * hu as f32) as usize,
+                (0.505 * wu as f32) as usize,
+                (0.352 * hu as f32) as usize,
+                [18, 18, 18, 255],
+            );
+            paint_px_rect(
+                &mut buf,
+                wu,
+                hu,
+                (0.460 * wu as f32) as usize,
+                (0.260 * hu as f32) as usize,
+                (0.486 * wu as f32) as usize,
+                (0.326 * hu as f32) as usize,
+                [185, 45, 45, 255],
+            );
+        }
+        buf
+    }
+
+    #[test]
+    fn pending_radial_step1_and_step2_skill_on_and_retreat_closed_loop() {
+        let mut cfg = default_combat_config();
+        cfg.mode = CombatMode::ActiveControl;
+        cfg.cooldown_ms = 500;
+        let infer_calls = Arc::new(AtomicUsize::new(0));
+        struct CountingBackend {
+            calls: Arc<AtomicUsize>,
+            outputs: Vec<RawCombatOutput>,
+        }
+        impl CombatBackend for CountingBackend {
+            fn name(&self) -> &str {
+                "mock-radial-count"
+            }
+            fn model_ready(&self) -> bool {
+                true
+            }
+            fn infer(&mut self, _obs: &CombatFrameObs<'_>) -> Result<RawCombatOutput, CombatError> {
+                let i = self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.outputs[i % self.outputs.len()].clone())
+            }
+            fn reset_memory(&mut self) {}
+        }
+
+        let backend = CountingBackend {
+            calls: infer_calls.clone(),
+            outputs: vec![
+                RawCombatOutput {
+                    intent: CombatIntent::Deploy {
+                        slot: 1,
+                        row: 3,
+                        col: 5,
+                        dir: CombatDirection::Right,
+                    },
+                    confidence: 0.95,
+                    target_tile: Some((3, 5)),
+                    latency_ms: 1.0,
+                    note: None,
+                    v_obs: None,
+                },
+                RawCombatOutput {
+                    intent: CombatIntent::SkillOn { slot: 1 },
+                    confidence: 0.92,
+                    target_tile: None,
+                    latency_ms: 1.0,
+                    note: None,
+                    v_obs: None,
+                },
+                RawCombatOutput {
+                    intent: CombatIntent::Retreat { slot: 1 },
+                    confidence: 0.93,
+                    target_tile: None,
+                    latency_ms: 1.0,
+                    note: None,
+                    v_obs: None,
+                },
+            ],
+        };
+        let sess = CombatSession::with_backend(Box::new(backend), cfg).unwrap();
+        let w = 640u32;
+        let h = 360u32;
+        let blank = vec![60u8; (w * h * 4) as usize];
+        let skill_frame = make_synthetic_radial_frame(w, h, true, true, true, true);
+        let retreat_frame = make_synthetic_radial_frame(w, h, true, false, true, true);
+
+        // 1) t=1000ms: Deploy slot 1（无 stage preset 时立即入表）
+        let d_dep = sess.on_frame_slice(&blank, w, h, 0, 1000, false).unwrap();
+        assert_eq!(d_dep.steps.len(), 3);
+        assert!(!d_dep.telemetry.awaiting_radial_probe);
+        assert_eq!(infer_calls.load(Ordering::SeqCst), 1);
+
+        // 2) t=2000ms: SkillOn Step 1 -> 仅发射干员格点 Tap、置 awaiting_radial_probe=true，绝不提前 sk=1
+        let d_s1 = sess.on_frame_slice(&blank, w, h, 0, 2000, false).unwrap();
+        assert!(matches!(d_s1.intent, CombatIntent::SkillOn { slot: 1 }));
+        assert_eq!(d_s1.steps.len(), 1);
+        assert!(matches!(d_s1.steps[0], GestureStep::Tap { hold_ms: 50, .. }));
+        assert!(d_s1.telemetry.awaiting_radial_probe);
+        assert!(
+            sess.diagnostics_summary().contains("sk=0"),
+            "Step 1 must NOT increment sk before Step 2 hits: {}",
+            sess.diagnostics_summary()
+        );
+        assert_eq!(infer_calls.load(Ordering::SeqCst), 2);
+
+        // 3) 手势在途 busy=true 与抬指后 <160ms 窗口：必须等待且绝不调用策略推理、不消耗探测帧
+        sess.set_gesture_busy(true, 2030);
+        let d_busy = sess
+            .on_frame_slice(&skill_frame, w, h, 0, 2080, false)
+            .unwrap();
+        assert_eq!(d_busy.intent, CombatIntent::Wait);
+        assert!(d_busy.steps.is_empty());
+        assert!(d_busy.telemetry.awaiting_radial_probe);
+        assert_eq!(infer_calls.load(Ordering::SeqCst), 2);
+
+        sess.set_gesture_busy(false, 2100); // step1_lift_ms = 2100 -> ready at 2260
+        let d_early = sess
+            .on_frame_slice(&skill_frame, w, h, 0, 2220, false)
+            .unwrap();
+        assert_eq!(d_early.intent, CombatIntent::Wait);
+        assert!(d_early.steps.is_empty());
+        assert!(d_early.telemetry.awaiting_radial_probe);
+        assert_eq!(infer_calls.load(Ordering::SeqCst), 2);
+
+        // 4) t=2260ms (>= 2100 + 160，且早于 500ms 常规冷却！)：Step 2 豁免冷却直接命中 READY 并提交 sk=1
+        let d_s2 = sess
+            .on_frame_slice(&skill_frame, w, h, 0, 2260, false)
+            .unwrap();
+        assert!(matches!(d_s2.intent, CombatIntent::SkillOn { slot: 1 }));
+        assert_eq!(d_s2.steps.len(), 1);
+        assert!(!d_s2.telemetry.awaiting_radial_probe);
+        assert_eq!(
+            infer_calls.load(Ordering::SeqCst),
+            2,
+            "Step 2 probe must NOT run policy GRU"
+        );
+        match d_s2.steps[0] {
+            GestureStep::Tap { x, y, hold_ms } => {
+                assert_eq!(hold_ms, RADIAL_TAP_HOLD_MS);
+                assert!((x - 0.655).abs() < 0.03, "unexpected SkillOn x={x}");
+                assert!((y - 0.665).abs() < 0.04, "unexpected SkillOn y={y}");
+            }
+            other => panic!("expected Step 2 Tap, got {other:?}"),
+        }
+        assert!(sess.diagnostics_summary().contains("sk=1"));
+
+        // 5) t=3000ms: Retreat Step 1 -> 绝不提前摘除 deployed_slots 或增加 ret！
+        let d_r1 = sess.on_frame_slice(&blank, w, h, 0, 3000, false).unwrap();
+        assert!(matches!(d_r1.intent, CombatIntent::Retreat { slot: 1 }));
+        assert_eq!(d_r1.steps.len(), 1);
+        assert!(d_r1.telemetry.awaiting_radial_probe);
+        assert!(
+            sess.diagnostics_summary().contains("dep=1")
+                && sess.diagnostics_summary().contains("ret=0"),
+            "Retreat Step 1 must NOT remove deployed slot prematurely: {}",
+            sess.diagnostics_summary()
+        );
+
+        // 6) t=3260ms（未收到 busy=true 时使用 opened_at + 90 + 160 = 3250 兜底窗）：命中暗底撤退按钮并延迟摘除槽位
+        let d_r2 = sess
+            .on_frame_slice(&retreat_frame, w, h, 0, 3260, false)
+            .unwrap();
+        assert!(matches!(d_r2.intent, CombatIntent::Retreat { slot: 1 }));
+        assert_eq!(d_r2.steps.len(), 1);
+        assert!(!d_r2.telemetry.awaiting_radial_probe);
+        match d_r2.steps[0] {
+            GestureStep::Tap { x, y, hold_ms } => {
+                assert_eq!(hold_ms, RADIAL_TAP_HOLD_MS);
+                assert!((x - 0.473).abs() < 0.03, "unexpected Retreat x={x}");
+                assert!((y - 0.293).abs() < 0.04, "unexpected Retreat y={y}");
+            }
+            other => panic!("expected Retreat Step 2 Tap, got {other:?}"),
+        }
+        assert!(
+            sess.diagnostics_summary().contains("dep=0")
+                && sess.diagnostics_summary().contains("ret=1"),
+            "Retreat Step 2 hit must commit slot removal & ret=1: {}",
+            sess.diagnostics_summary()
+        );
+    }
+
+    #[test]
+    fn pending_radial_expiry_dismisses_only_when_op_card_seen_and_sets_3s_backoff() {
+        let mut cfg = default_combat_config();
+        cfg.mode = CombatMode::ActiveControl;
+        cfg.cooldown_ms = 500;
+        let w = 640u32;
+        let h = 360u32;
+        let blank = vec![60u8; (w * h * 4) as usize];
+        let op_card_only = make_synthetic_radial_frame(w, h, true, false, false, true);
+
+        // Case A: 连续 3 帧观测到左侧信息卡但无 READY 徽章 -> 第 3 帧发出安全关闭点击 (0.50, 0.14) + 3.0s 退避
+        let backend_a = FixedBackend::new(vec![
+            RawCombatOutput {
+                intent: CombatIntent::Deploy {
+                    slot: 0,
+                    row: 2,
+                    col: 4,
+                    dir: CombatDirection::Right,
+                },
+                confidence: 0.95,
+                target_tile: Some((2, 4)),
+                latency_ms: 1.0,
+                note: None,
+                v_obs: None,
+            },
+            RawCombatOutput {
+                intent: CombatIntent::SkillOn { slot: 0 },
+                confidence: 0.92,
+                target_tile: None,
+                latency_ms: 1.0,
+                note: None,
+                v_obs: None,
+            },
+        ]);
+        let sess_a = CombatSession::with_backend(Box::new(backend_a), cfg.clone()).unwrap();
+        let _ = sess_a.on_frame_slice(&blank, w, h, 0, 1000, false).unwrap();
+        let d_open = sess_a.on_frame_slice(&blank, w, h, 0, 2000, false).unwrap();
+        assert!(d_open.telemetry.awaiting_radial_probe);
+
+        let m1 = sess_a
+            .on_frame_slice(&op_card_only, w, h, 0, 2260, false)
+            .unwrap();
+        assert!(m1.steps.is_empty());
+        assert!(m1.telemetry.awaiting_radial_probe);
+
+        let m2 = sess_a
+            .on_frame_slice(&op_card_only, w, h, 0, 2500, false)
+            .unwrap();
+        assert!(m2.steps.is_empty());
+        assert!(m2.telemetry.awaiting_radial_probe);
+
+        let m3 = sess_a
+            .on_frame_slice(&op_card_only, w, h, 0, 2750, false)
+            .unwrap();
+        assert!(!m3.telemetry.awaiting_radial_probe);
+        assert_eq!(m3.steps.len(), 1, "saw_op_card expiry must emit 1 safe dismiss tap");
+        match m3.steps[0] {
+            GestureStep::Tap { x, y, hold_ms } => {
+                assert_eq!(hold_ms, RADIAL_TAP_HOLD_MS);
+                assert!((x - 0.50).abs() < 1e-6);
+                assert!((y - 0.14).abs() < 1e-6);
+            }
+            other => panic!("expected dismiss Tap, got {other:?}"),
+        }
+        assert!(sess_a.diagnostics_summary().contains("sk=0"));
+        {
+            let slot = sess_a.backend_slot.lock().unwrap();
+            assert!(
+                slot.estimator.is_radial_in_backoff(0, 5700),
+                "slot 0 must be in 3.0s backoff until 5750ms"
+            );
+            assert!(
+                !slot.estimator.is_radial_in_backoff(0, 5750),
+                "slot 0 backoff must expire at 5750ms"
+            );
+        }
+
+        // Case B: 连续 3 帧未观测到左侧信息卡（如干员刚阵亡或 Step 1 点空）-> 发射 0 点击 + 3.0s 退避
+        let backend_b = FixedBackend::new(vec![
+            RawCombatOutput {
+                intent: CombatIntent::Deploy {
+                    slot: 0,
+                    row: 2,
+                    col: 4,
+                    dir: CombatDirection::Right,
+                },
+                confidence: 0.95,
+                target_tile: Some((2, 4)),
+                latency_ms: 1.0,
+                note: None,
+                v_obs: None,
+            },
+            RawCombatOutput {
+                intent: CombatIntent::Retreat { slot: 0 },
+                confidence: 0.92,
+                target_tile: None,
+                latency_ms: 1.0,
+                note: None,
+                v_obs: None,
+            },
+        ]);
+        let sess_b = CombatSession::with_backend(Box::new(backend_b), cfg).unwrap();
+        let _ = sess_b.on_frame_slice(&blank, w, h, 0, 1000, false).unwrap();
+        let _ = sess_b.on_frame_slice(&blank, w, h, 0, 2000, false).unwrap();
+        assert!(sess_b.telemetry().awaiting_radial_probe);
+        // 直接跳过 900ms TTL 到 2950ms（空白画面无左卡）
+        let ttl_dec = sess_b
+            .on_frame_slice(&blank, w, h, 0, 2950, false)
+            .unwrap();
+        assert!(!ttl_dec.telemetry.awaiting_radial_probe);
+        assert!(
+            ttl_dec.steps.is_empty(),
+            "expiry without saw_op_card must emit 0 taps"
+        );
+        assert!(sess_b.diagnostics_summary().contains("dep=1"));
+        assert!(sess_b.diagnostics_summary().contains("ret=0"));
+        {
+            let slot = sess_b.backend_slot.lock().unwrap();
+            assert!(slot.estimator.is_radial_in_backoff(0, 5900));
+            assert!(!slot.estimator.is_radial_in_backoff(0, 5950));
+        }
+    }
+
+    #[test]
+    fn pending_radial_cleared_by_all_reset_and_safety_paths() {
+        let mut cfg = default_combat_config();
+        cfg.mode = CombatMode::ActiveControl;
+        cfg.cooldown_ms = 500;
+        let w = 320u32;
+        let h = 180u32;
+        let blank = vec![50u8; (w * h * 4) as usize];
+
+        let arm_radial = || {
+            let backend = FixedBackend::new(vec![
+                RawCombatOutput {
+                    intent: CombatIntent::Deploy {
+                        slot: 0,
+                        row: 2,
+                        col: 3,
+                        dir: CombatDirection::Right,
+                    },
+                    confidence: 0.95,
+                    target_tile: Some((2, 3)),
+                    latency_ms: 1.0,
+                    note: None,
+                    v_obs: None,
+                },
+                RawCombatOutput {
+                    intent: CombatIntent::SkillOn { slot: 0 },
+                    confidence: 0.95,
+                    target_tile: None,
+                    latency_ms: 1.0,
+                    note: None,
+                    v_obs: None,
+                },
+            ]);
+            let s = CombatSession::with_backend(Box::new(backend), cfg.clone()).unwrap();
+            let _ = s.on_frame_slice(&blank, w, h, 0, 1000, false).unwrap();
+            let d = s.on_frame_slice(&blank, w, h, 0, 2000, false).unwrap();
+            assert!(d.telemetry.awaiting_radial_probe);
+            s
+        };
+
+        // 1) resync
+        let s1 = arm_radial();
+        s1.resync(false);
+        assert!(!s1.telemetry().awaiting_radial_probe);
+
+        // 2) on_battle_pause
+        let s2 = arm_radial();
+        s2.on_battle_pause();
+        assert!(!s2.telemetry().awaiting_radial_probe);
+
+        // 3) on_gesture_cancelled
+        let s3 = arm_radial();
+        s3.on_gesture_cancelled();
+        assert!(!s3.telemetry().awaiting_radial_probe);
+
+        // 4) set_foreground(false)
+        let s4 = arm_radial();
+        s4.set_foreground(false);
+        assert!(!s4.telemetry().awaiting_radial_probe);
+
+        // 5) external_danger 1-frame fuse
+        let s5 = arm_radial();
+        let fs = s5.on_frame_slice(&blank, w, h, 0, 2050, true).unwrap();
+        assert!(matches!(fs.intent, CombatIntent::FailSafe { .. }));
+        assert!(fs.cancel_pending);
+        assert!(!fs.telemetry.awaiting_radial_probe);
+        assert!(!s5.telemetry().awaiting_radial_probe);
+
+        // 6) apply_mode_transition (DryRunPreview)
+        let s6 = arm_radial();
+        s6.set_mode(CombatMode::DryRunPreview);
+        assert!(!s6.telemetry().awaiting_radial_probe);
+
+        // 7) load_stage_preset
+        let s7 = arm_radial();
+        let preset_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../android/app/src/main/assets/combat/stages/1-7.json");
+        let preset_json = std::fs::read_to_string(preset_path).unwrap();
+        let _ = s7.load_stage_preset(preset_json).unwrap();
+        assert!(!s7.telemetry().awaiting_radial_probe);
+    }
+
+    #[test]
+    fn probe_operator_radial_matches_2400x1080_r2_t100_geometry_and_fails_closed() {
+        let w = 2400u32;
+        let h = 1080u32;
+        let stride = (w as usize) * 4;
+        let layout = ScreenLayout::new(w, h).unwrap();
+
+        // 1) 完整轮盘画面（含左侧青蓝血条 + 右下大红技能图标 + READY 徽章 + 左上暗底赤红撤退小人）
+        let full = make_synthetic_radial_frame(w, h, true, true, true, true);
+        let sk = probe_operator_radial(&full, w, h, stride, &layout, false);
+        assert!(sk.has_left_op_card);
+        let (sx, sy) = sk.target_xy.expect("SkillOn READY must hit");
+        let (spx, spy) = (sx * w as f32, sy * h as f32);
+        assert!(
+            (spx - 1573.0).abs() < 25.0 && (spy - 718.0).abs() < 25.0,
+            "SkillOn click must land on skill button center, got ({spx:.1}, {spy:.1})"
+        );
+
+        let rt = probe_operator_radial(&full, w, h, stride, &layout, true);
+        assert!(rt.has_left_op_card);
+        let (rx, ry) = rt.target_xy.expect("Retreat icon must hit");
+        let (rpx, rpy) = (rx * w as f32, ry * h as f32);
+        assert!(
+            (rpx - 1135.0).abs() < 25.0 && (rpy - 316.0).abs() < 25.0,
+            "Retreat click must land on upper-left dark retreat icon (NOT red skill icon!), got ({rpx:.1}, {rpy:.1})"
+        );
+
+        // 2) 严格 Fail-Closed：无左侧干员信息卡时，即便画面存在 READY / 撤退颜色块也必须返回 (false, None)
+        let no_card = make_synthetic_radial_frame(w, h, false, true, true, true);
+        let sk_fc = probe_operator_radial(&no_card, w, h, stride, &layout, false);
+        assert!(!sk_fc.has_left_op_card);
+        assert!(sk_fc.target_xy.is_none());
+        let rt_fc = probe_operator_radial(&no_card, w, h, stride, &layout, true);
+        assert!(!rt_fc.has_left_op_card);
+        assert!(rt_fc.target_xy.is_none());
     }
 }

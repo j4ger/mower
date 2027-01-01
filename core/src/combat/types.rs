@@ -184,6 +184,8 @@ pub struct CombatTelemetry {
     pub battle_hud_present: bool,
     /// 战斗倍速视觉探针识别结果（`1` 或 `2`，经 3 帧防抖，默认 `1`）。
     pub detected_speed_x: u8,
+    /// 是否正处于干员轮盘（技能/撤退）二阶段闭环视觉探测等待窗口。
+    pub awaiting_radial_probe: bool,
 }
 
 /// 单帧作战决策输出包（跨 FFI 单一真相源）。

@@ -91,9 +91,14 @@ class CombatDriver(
     @Volatile
     private var activeMaxSquadSlots: Int = 8
 
+    @Volatile
+    private var awaitingRadialProbe: Boolean = false
+
     fun isLastBattleHudPresent(): Boolean = lastBattleHudPresent
 
     fun isInActiveBattle(): Boolean = wasInBattle
+
+    fun isAwaitingRadialProbe(): Boolean = awaitingRadialProbe
 
     fun currentLoadedStageCode(): String = loadedStageCode
 
@@ -159,6 +164,7 @@ class CombatDriver(
 
     /** 手势被执行器拒绝或取消时立即解除 Rust 侧子弹时间与相机回正尾保护，防感知/时钟空等 700ms。 */
     fun onGestureCancelled() {
+        awaitingRadialProbe = false
         rwLock.readLock().withLock {
             if (closed) return
             session?.onGestureCancelled()
@@ -167,6 +173,7 @@ class CombatDriver(
 
     /** 战斗暂停保态冻结：仅重置帧间时钟锚点与差分前置帧，完整保留已部署站位、耗时与空地基线。 */
     fun onBattlePause() {
+        awaitingRadialProbe = false
         rwLock.readLock().withLock {
             if (closed) return
             session?.onBattlePause()
@@ -203,6 +210,7 @@ class CombatDriver(
             wasInBattle = false
             wasBattlePaused = false
             hasEnteredBattleOnce = false
+            awaitingRadialProbe = false
 
             val probe = CombatModelStore.probe(context)
             val ortModelPath = if (state.combatModelStatus == CombatModelStatus.V7_INT8_READY) {
@@ -413,6 +421,9 @@ class CombatDriver(
 
     /** 通知目标游戏前后台状态（仅取 readLock，可即时抢占在途 ORT 推理而不阻塞等待）。 */
     fun setForeground(inForeground: Boolean) {
+        if (!inForeground) {
+            awaitingRadialProbe = false
+        }
         rwLock.readLock().withLock {
             if (closed) return
             session?.setForeground(inForeground)
@@ -456,6 +467,7 @@ class CombatDriver(
      * @param resetMemory 是否强制清空多试次递归记忆 `h_mem`。
      */
     fun resync(nowMs: Long, resetMemory: Boolean = false) {
+        awaitingRadialProbe = false
         rwLock.readLock().withLock {
             if (closed) return
             if (resetMemory) {
@@ -491,6 +503,7 @@ class CombatDriver(
         if (externalDanger) {
             lastBattleHudPresent = false
             wasBattlePaused = false
+            awaitingRadialProbe = false
             onFatalFailSafe("检测到高危/付费页面，1 帧熔断")
             return
         }
@@ -500,6 +513,7 @@ class CombatDriver(
 
         // 战斗暂停保态冻结：不推进游戏时钟、不跑推理、不发手势、不调用 resync，完整保留站位与基线
         if (battlePaused) {
+            awaitingRadialProbe = false
             if (!wasBattlePaused) {
                 wasBattlePaused = true
                 onCancelGesturesOnly("battle_paused")
@@ -526,6 +540,7 @@ class CombatDriver(
         if (!inBattle) {
             lastBattleHudPresent = false
             wasBattlePaused = false
+            awaitingRadialProbe = false
             val leftBattleEdge = wasInBattle
             wasInBattle = false
             // 明确退场/结算/放弃/重启/连续黑屏：强制清零首入标记，确保下一局 battle_running 干净调用 resync(true)
@@ -594,6 +609,7 @@ class CombatDriver(
                 decision?.telemetry?.let { tel ->
                     lastBattleHudPresent = tel.battleHudPresent
                     lastDetectedSpeedX = tel.detectedSpeedX.toInt().coerceIn(1, 2)
+                    awaitingRadialProbe = tel.awaitingRadialProbe
                 }
                 val stepNo = decision?.telemetry?.stepCount ?: 0uL
                 if (stepNo > 0uL && stepNo % 16uL == 0uL) {
@@ -612,6 +628,7 @@ class CombatDriver(
         }
 
         if (fatalReason != null) {
+            awaitingRadialProbe = false
             onFatalFailSafe(fatalReason)
             return
         }
@@ -621,6 +638,7 @@ class CombatDriver(
         // 严格区分致命熔断（外部高危 / FailSafe 意图 / 故障原因）与模式退场一次性取消信号
         val isFatal = d.intent is CombatIntent.FailSafe || d.telemetry.failSafeReason != null
         if (isFatal) {
+            awaitingRadialProbe = false
             val reason = (d.intent as? CombatIntent.FailSafe)?.reason
                 ?: d.telemetry.failSafeReason
                 ?: "作战安全门控触发熔断"
@@ -633,6 +651,7 @@ class CombatDriver(
         RuntimeBus.updateCombatHud { hud }
 
         if (d.cancelPending) {
+            awaitingRadialProbe = false
             // 非致命一次性取消锁存（例如刚从 TAKEOVER 切回 DRY_RUN）：仅取消在途手势，不触发停机锁存
             onCancelGesturesOnly("mode_transition")
             return
@@ -651,8 +670,14 @@ class CombatDriver(
         if (d.steps.isNotEmpty()) {
             if (allowTakeover) {
                 onGestureSteps(d.steps, false)
-            } else if (latestState.combatLogDryRunGestures) {
-                onGestureSteps(d.steps, true)
+            } else {
+                if (d.telemetry.awaitingRadialProbe) {
+                    // Step 1 被 Kotlin 接管门控丢弃时立即通知 Rust 取消待探测轮盘，避免空等 900ms
+                    onGestureCancelled()
+                }
+                if (latestState.combatLogDryRunGestures) {
+                    onGestureSteps(d.steps, true)
+                }
             }
         }
     }
@@ -673,6 +698,7 @@ class CombatDriver(
         activeOrtKey = null
         activeVisionKey = null
         loadedStageCode = ""
+        awaitingRadialProbe = false
     }
 
     private fun applyStagePresetLocked(targetSession: CombatSession, ctx: Context, stageCode: String): String? {

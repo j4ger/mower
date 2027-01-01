@@ -98,6 +98,8 @@ class CaptureService : Service() {
     private var combatDefinitiveExitStreak = 0
     /** 战斗内暂停界面保态冻结标记（避免暂停把已部署站位与空地基线清空）。 */
     private var combatPausedInBattle = false
+    /** 干员轮盘二阶段探测在 Kotlin 侧的墙钟兜底起始时间戳（单调时钟，封顶 1200ms 防止异常常驻）。 */
+    private var combatRadialProbeStartMonoMs = 0L
     /** 作战 AI 异步 OCR 节流状态（严格按 screen_epoch 防过期，零阻塞 4 FPS 捕获循环）。 */
     private var lastCombatStageScanEpoch = -1L
     private var lastCombatSquadScanEpoch = -1L
@@ -866,6 +868,7 @@ class CaptureService : Service() {
         combatConsecBlackFrames = 0
         combatDefinitiveExitStreak = 0
         combatPausedInBattle = false
+        combatRadialProbeStartMonoMs = 0L
         a11yWasDown = MowerAccessibilityService.instance == null
         screenOff = !isScreenUnlockedAndInteractive()
         targetBackgrounded = false
@@ -1235,6 +1238,22 @@ class CaptureService : Service() {
                 val isDefinitiveNonBattle = detectedScreen != null && detectedScreen in COMBAT_DEFINITIVE_EXIT_SCREENS
                 val activeRect = detectActiveViewport(rgba, fw, fh)
                 val hudPresentNow = if (!isBlackFrame) probeBattleHudLite(rgba, fw, fh, activeRect) else false
+                val driverAwaitingRadial = combatDriver?.isAwaitingRadialProbe() == true
+                if (driverAwaitingRadial) {
+                    if (combatRadialProbeStartMonoMs == 0L) {
+                        combatRadialProbeStartMonoMs = captured.monoMs
+                    }
+                } else {
+                    combatRadialProbeStartMonoMs = 0L
+                }
+                val radialProbeWithinCap = driverAwaitingRadial &&
+                    (captured.monoMs - combatRadialProbeStartMonoMs) in 0L..COMBAT_RADIAL_PROBE_MAX_MS
+                val radialProbePass = wasInBattle &&
+                    !externalDanger &&
+                    !isDefinitiveNonBattle &&
+                    detectedScreen != "battle_pause" &&
+                    !isBlackFrame &&
+                    radialProbeWithinCap
 
                 // 战斗态 / 暂停保态 / 明确退场状态机：
                 // 1) 高危红线（externalDanger）：严格 1 帧零延迟硬熔断（绝不防抖）；
@@ -1318,8 +1337,8 @@ class CaptureService : Service() {
                     }
                     wasInBattle -> {
                         combatDefinitiveExitStreak = 0
-                        if (gestureBusy || (detectedScreen == null && hudPresentNow)) {
-                            // 子弹时间压暗或演习红标/1X 按钮使 UiEncoder 输出 null，但战斗仍在进行
+                        if (gestureBusy || (detectedScreen == null && hudPresentNow) || radialProbePass) {
+                            // 子弹时间压暗、轮盘二阶段探测或演习红标/1X 按钮使 UiEncoder 输出 null，但战斗仍在进行
                             if (hudPresentNow) combatBattleGraceFrames = 4
                             inBattle = true
                         } else if (combatBattleGraceFrames > 1 && lastHudPresent && hudPresentNow) {
@@ -1336,11 +1355,13 @@ class CaptureService : Service() {
                         combatBattleGraceFrames = 0
                         combatDefinitiveExitStreak = 0
                         combatPausedInBattle = false
+                        combatRadialProbeStartMonoMs = 0L
                     }
                 }
                 val allowGestures = !externalDanger && inBattle && !battlePaused && (
                     detectedScreen == "battle_running" ||
-                        (detectedScreen == null && hudPresentNow)
+                        (detectedScreen == null && hudPresentNow) ||
+                        radialProbePass
                     )
 
                 combatDriver?.onFrame(
@@ -2526,6 +2547,7 @@ class CaptureService : Service() {
         private const val ORIENTATION_SETTLE_MS = 1500L  // 等待游戏完成横屏切换
         private const val AUTO_RESUME_MS = 10 * 60 * 1000L
         private const val COMBAT_DP_OCR_INTERVAL_MS = 1_000L
+        private const val COMBAT_RADIAL_PROBE_MAX_MS = 1_200L
         private const val COMBAT_BLACK_FRAME_LUMA = 0.06f
         private val COMBAT_DP_REGEX = Regex("""^\d{1,2}$""")
         private val COMBAT_KILLS_REGEX = Regex("""(\d{1,3})\s*/\s*(\d{1,3})""")
