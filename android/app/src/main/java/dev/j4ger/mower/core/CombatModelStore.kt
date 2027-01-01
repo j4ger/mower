@@ -21,7 +21,9 @@ object CombatModelStore {
 
     const val SUB_DIR = "models/combat_v7"
     const val MODEL_FILE = "combat.onnx"
+    const val VISION_MODEL_FILE = "combat_vision.onnx"
     const val STAGE_OVERRIDE_FILE = "stage.json"
+    private const val MIN_VISION_BYTES = 64L * 1024L
     private const val STAGE_ASSETS_DIR = "combat/stages"
     private const val DEFAULT_STAGE_CODE = "1-7"
     private const val MAX_STAGE_JSON_BYTES = 256L * 1024L
@@ -30,18 +32,48 @@ object CombatModelStore {
         val status: CombatModelStatus,
         val modelPath: String?,
         val summary: String,
+        val visionModelPath: String? = null,
+        val visionSummary: String = "未加载（回退启发式）",
     )
 
-    /** 探测设备上可用的作战模型：外部目录与内部 SAF 导入并存时，以修改时间更新者优先。 */
+    /** 探测设备上可用的作战策略模型与可选 CombatVision V2.x 视觉模型（外部热替换与内部 SAF 并存时取较新者）。 */
     fun probe(context: Context): ProbeResult {
         val app = context.applicationContext
-        val extFile = app.getExternalFilesDir(null)?.resolve(SUB_DIR)?.resolve(MODEL_FILE)
-            ?.takeIf { it.isFile && it.length() > 0L }
-        val intFile = File(app.filesDir, "$SUB_DIR/$MODEL_FILE")
-            .takeIf { it.isFile && it.length() > 0L }
+        val chosenPolicy = probeFilePair(app, MODEL_FILE, 1L)
+        val chosenVision = probeFilePair(app, VISION_MODEL_FILE, MIN_VISION_BYTES)
+        val visionPath = chosenVision?.first?.absolutePath
+        val visionSummary = chosenVision?.let { (file, isExt) ->
+            val extTag = if (isExt) "（外部）" else ""
+            "CV2 · ${formatSize(file.length())}$extTag"
+        } ?: "未加载（回退启发式）"
 
-        // 若外部热替换与内部 SAF 导入同时存在，取 lastModified 更新者，保证新导入的模型立即生效
-        val chosen = when {
+        if (chosenPolicy != null) {
+            val (file, isExternal) = chosenPolicy
+            val suffix = if (isExternal) "（外部热替换）" else ""
+            val cvSuffix = if (visionPath != null) " + $visionSummary" else ""
+            return ProbeResult(
+                status = CombatModelStatus.V7_INT8_READY,
+                modelPath = file.absolutePath,
+                summary = "作战 INT8 · ${formatSize(file.length())}$suffix$cvSuffix",
+                visionModelPath = visionPath,
+                visionSummary = visionSummary,
+            )
+        }
+        return ProbeResult(
+            status = CombatModelStatus.NOT_IMPORTED,
+            modelPath = null,
+            summary = "未导入 ONNX 模型",
+            visionModelPath = visionPath,
+            visionSummary = visionSummary,
+        )
+    }
+
+    private fun probeFilePair(app: Context, fileName: String, minBytes: Long): Pair<File, Boolean>? {
+        val extFile = app.getExternalFilesDir(null)?.resolve(SUB_DIR)?.resolve(fileName)
+            ?.takeIf { it.isFile && it.length() >= minBytes }
+        val intFile = File(app.filesDir, "$SUB_DIR/$fileName")
+            .takeIf { it.isFile && it.length() >= minBytes }
+        return when {
             extFile != null && intFile != null -> {
                 if (intFile.lastModified() >= extFile.lastModified()) intFile to false else extFile to true
             }
@@ -49,21 +81,6 @@ object CombatModelStore {
             extFile != null -> extFile to true
             else -> null
         }
-
-        if (chosen != null) {
-            val (file, isExternal) = chosen
-            val suffix = if (isExternal) "（外部热替换）" else ""
-            return ProbeResult(
-                status = CombatModelStatus.V7_INT8_READY,
-                modelPath = file.absolutePath,
-                summary = "作战 INT8 · ${formatSize(file.length())}$suffix",
-            )
-        }
-        return ProbeResult(
-            status = CombatModelStatus.NOT_IMPORTED,
-            modelPath = null,
-            summary = "未导入 ONNX 模型",
-        )
     }
 
     /**
@@ -113,11 +130,7 @@ object CombatModelStore {
             throw e
         }
 
-        val result = ProbeResult(
-            status = CombatModelStatus.V7_INT8_READY,
-            modelPath = dstFile.absolutePath,
-            summary = "作战 INT8 · ${formatSize(totalBytes)}",
-        )
+        val result = probe(app)
         RuntimeBus.update {
             it.copy(
                 combatModelStatus = result.status,
@@ -126,6 +139,57 @@ object CombatModelStore {
         }
         RuntimeBus.log("已导入作战模型：${result.summary}")
         Log.i(TAG, "CombatModelStore imported ${dstFile.absolutePath} ($totalBytes bytes)")
+        result
+    }
+
+    /** 从 SAF [uri] 原子导入 CombatVision V2.x ONNX 视觉模型到内部私有目录并刷新 [RuntimeBus]。 */
+    fun importVisionOnnxFromUri(context: Context, uri: Uri): Result<ProbeResult> = runCatching {
+        val app = context.applicationContext
+        val dstDir = File(app.filesDir, SUB_DIR).apply { mkdirs() }
+        val tmpFile = File.createTempFile("combat_vision_", ".tmp", dstDir)
+        val dstFile = File(dstDir, VISION_MODEL_FILE)
+        var totalBytes = 0L
+        try {
+            val input = app.contentResolver.openInputStream(uri)
+                ?: throw IllegalArgumentException("无法读取所选视觉模型文件")
+            input.use { stream ->
+                FileOutputStream(tmpFile).use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = stream.read(buf)
+                        if (read <= 0) break
+                        out.write(buf, 0, read)
+                        totalBytes += read
+                    }
+                    out.fd.sync()
+                }
+            }
+            if (totalBytes < MIN_VISION_BYTES) {
+                throw IllegalArgumentException("所选视觉 ONNX 文件异常偏小（${formatSize(totalBytes)}）")
+            }
+            if (!tmpFile.renameTo(dstFile)) {
+                if (dstFile.exists() && !dstFile.delete()) {
+                    throw IllegalStateException("无法替换既有视觉模型文件")
+                }
+                if (!tmpFile.renameTo(dstFile)) {
+                    throw IllegalStateException("视觉模型文件原子落盘失败")
+                }
+            }
+            runCatching { dstFile.setLastModified(System.currentTimeMillis()) }
+        } catch (e: Throwable) {
+            runCatching { tmpFile.delete() }
+            throw e
+        }
+
+        val result = probe(app)
+        RuntimeBus.update {
+            it.copy(
+                combatModelStatus = result.status,
+                combatModelInfo = result.summary,
+            )
+        }
+        RuntimeBus.log("已导入战场视觉模型：${result.visionSummary}")
+        Log.i(TAG, "CombatModelStore imported vision ${dstFile.absolutePath} ($totalBytes bytes)")
         result
     }
 

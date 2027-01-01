@@ -230,6 +230,33 @@ pub struct SquadSlotPreset {
     /// 在编队页全部扫描到的干员（最多 12 人）中按费用降序排的真实先验位次 `0..11`（解决 12 选 8 时未入选高费卡占位偏移）。
     #[serde(default)]
     pub expected_dock_rank: Option<u8>,
+    // --- 以下为 V12-88M 扩展 15 维原语特征字段（全部 `#[serde(default)]`，100% 兼容 V7/V11 既有关卡 JSON） ---
+    #[serde(default)]
+    pub is_true_damage: bool,
+    #[serde(default)]
+    pub is_elemental_damage: bool,
+    #[serde(default)]
+    pub has_stun: bool,
+    #[serde(default)]
+    pub has_slow_or_bind: bool,
+    #[serde(default)]
+    pub has_shift_push_pull: bool,
+    #[serde(default)]
+    pub has_def_res_shred: bool,
+    #[serde(default)]
+    pub has_ally_buff: bool,
+    #[serde(default)]
+    pub has_stealth_or_camo: bool,
+    #[serde(default)]
+    pub is_multi_target: bool,
+    #[serde(default)]
+    pub target_count: u8,
+    #[serde(default)]
+    pub has_summon_or_token: bool,
+    #[serde(default)]
+    pub has_dodge_or_dmg_reduct: bool,
+    #[serde(default)]
+    pub has_res_revive_or_undying: bool,
 }
 
 impl SquadSlotPreset {
@@ -362,6 +389,73 @@ impl SquadSlotPreset {
         out
     }
 
+    /// 按 V12-88M 契约编码 60 维静态干员特征（前 45 维与 V11 逐位一致，`[45..60]` 编码真伤/元素/控制/多目标/召唤/免死原语）。
+    pub fn to_v12_static_feats(&self) -> [f32; 60] {
+        let mut out = [0.0f32; 60];
+        out[..45].copy_from_slice(&self.to_v11_static_feats());
+        out[45] = if self.is_true_damage { 1.0 } else { 0.0 };
+        out[46] = if self.is_elemental_damage { 1.0 } else { 0.0 };
+        out[47] = if self.has_stun { 1.0 } else { 0.0 };
+        out[48] = if self.has_slow_or_bind { 1.0 } else { 0.0 };
+        out[49] = if self.has_shift_push_pull { 1.0 } else { 0.0 };
+        out[50] = if self.has_def_res_shred { 1.0 } else { 0.0 };
+        out[51] = if self.has_ally_buff { 1.0 } else { 0.0 };
+        out[52] = if self.has_stealth_or_camo { 1.0 } else { 0.0 };
+        out[53] = if self.is_multi_target || self.is_aoe || self.target_count >= 2 {
+            1.0
+        } else {
+            0.0
+        };
+        out[54] = ((self.target_count.max(1) - 1) as f32 / 5.0).clamp(0.0, 1.0);
+        out[55] = if self.skill_range_all { 1.0 } else { 0.0 };
+        out[56] = if self.has_summon_or_token { 1.0 } else { 0.0 };
+        out[57] = if self.has_dodge_or_dmg_reduct { 1.0 } else { 0.0 };
+        out[58] = if self.has_res_revive_or_undying { 1.0 } else { 0.0 };
+        out[59] = (self.range_offsets.len().max(1) as f32 / 24.0).clamp(0.0, 1.0);
+        out
+    }
+
+    /// 按 V12-88M 契约编码 `[2, 9, 11]`（198 字节 `u8`）干员相对射程栅格（原点 `x=3, y=4`，`dx ∈ -3..=7, dy ∈ -4..=4`）。
+    ///
+    /// - `ch=0`：基础 `range_offsets`（空时回退 `[[0, 0]]`）；
+    /// - `ch=1`：`skill_range_all` 时全填 `1`；否则若提供非空 `skill_range_offsets` 则按其填充；否则复制 `ch=0`。
+    pub fn to_v12_range_grid(&self) -> [u8; 198] {
+        const H: usize = 9;
+        const W: usize = 11;
+        const PLANE: usize = H * W;
+        const ORIGIN_X: i32 = 3;
+        const ORIGIN_Y: i32 = 4;
+
+        let mut grid = [0u8; 2 * PLANE];
+        let mut paint = |ch: usize, offsets: &[[i8; 2]]| {
+            let base = ch * PLANE;
+            for &[dx, dy] in offsets {
+                let gx = dx as i32 + ORIGIN_X;
+                let gy = dy as i32 + ORIGIN_Y;
+                if (0..W as i32).contains(&gx) && (0..H as i32).contains(&gy) {
+                    grid[base + (gy as usize) * W + (gx as usize)] = 1;
+                }
+            }
+        };
+
+        if self.range_offsets.is_empty() {
+            paint(0, &[[0, 0]]);
+        } else {
+            paint(0, &self.range_offsets);
+        }
+
+        if self.skill_range_all {
+            grid[PLANE..2 * PLANE].fill(1);
+        } else if let Some(sr) = self.skill_range_offsets.as_deref().filter(|s| !s.is_empty()) {
+            paint(1, sr);
+        } else {
+            let (ch0, ch1) = grid.split_at_mut(PLANE);
+            ch1.copy_from_slice(ch0);
+        }
+
+        grid
+    }
+
     /// 8 槽位通用标准编队先验（先锋/狙击/术师/近卫/重装/医疗/辅助/特种），当预设未显式提供时兜底。
     pub fn standard_8op_defaults() -> Vec<Self> {
         vec![
@@ -413,6 +507,19 @@ impl SquadSlotPreset {
                 portrait_rgb: None,
                 skill_verified: false,
                 expected_dock_rank: None,
+                is_true_damage: false,
+                is_elemental_damage: false,
+                has_stun: false,
+                has_slow_or_bind: false,
+                has_shift_push_pull: false,
+                has_def_res_shred: false,
+                has_ally_buff: false,
+                has_stealth_or_camo: false,
+                is_multi_target: false,
+                target_count: 0,
+                has_summon_or_token: false,
+                has_dodge_or_dmg_reduct: false,
+                has_res_revive_or_undying: false,
             },
             Self {
                 role: "sniper".into(),
@@ -467,6 +574,19 @@ impl SquadSlotPreset {
                 portrait_rgb: None,
                 skill_verified: false,
                 expected_dock_rank: None,
+                is_true_damage: false,
+                is_elemental_damage: false,
+                has_stun: false,
+                has_slow_or_bind: false,
+                has_shift_push_pull: false,
+                has_def_res_shred: false,
+                has_ally_buff: false,
+                has_stealth_or_camo: false,
+                is_multi_target: false,
+                target_count: 0,
+                has_summon_or_token: false,
+                has_dodge_or_dmg_reduct: false,
+                has_res_revive_or_undying: false,
             },
             Self {
                 role: "caster".into(),
@@ -521,6 +641,19 @@ impl SquadSlotPreset {
                 portrait_rgb: None,
                 skill_verified: false,
                 expected_dock_rank: None,
+                is_true_damage: false,
+                is_elemental_damage: false,
+                has_stun: false,
+                has_slow_or_bind: false,
+                has_shift_push_pull: false,
+                has_def_res_shred: false,
+                has_ally_buff: false,
+                has_stealth_or_camo: false,
+                is_multi_target: false,
+                target_count: 0,
+                has_summon_or_token: false,
+                has_dodge_or_dmg_reduct: false,
+                has_res_revive_or_undying: false,
             },
             Self {
                 role: "guard".into(),
@@ -570,6 +703,19 @@ impl SquadSlotPreset {
                 portrait_rgb: None,
                 skill_verified: false,
                 expected_dock_rank: None,
+                is_true_damage: false,
+                is_elemental_damage: false,
+                has_stun: false,
+                has_slow_or_bind: false,
+                has_shift_push_pull: false,
+                has_def_res_shred: false,
+                has_ally_buff: false,
+                has_stealth_or_camo: false,
+                is_multi_target: false,
+                target_count: 0,
+                has_summon_or_token: false,
+                has_dodge_or_dmg_reduct: false,
+                has_res_revive_or_undying: false,
             },
             Self {
                 role: "defender".into(),
@@ -619,6 +765,19 @@ impl SquadSlotPreset {
                 portrait_rgb: None,
                 skill_verified: false,
                 expected_dock_rank: None,
+                is_true_damage: false,
+                is_elemental_damage: false,
+                has_stun: false,
+                has_slow_or_bind: false,
+                has_shift_push_pull: false,
+                has_def_res_shred: false,
+                has_ally_buff: false,
+                has_stealth_or_camo: false,
+                is_multi_target: false,
+                target_count: 0,
+                has_summon_or_token: false,
+                has_dodge_or_dmg_reduct: false,
+                has_res_revive_or_undying: false,
             },
             Self {
                 role: "medic".into(),
@@ -673,6 +832,19 @@ impl SquadSlotPreset {
                 portrait_rgb: None,
                 skill_verified: false,
                 expected_dock_rank: None,
+                is_true_damage: false,
+                is_elemental_damage: false,
+                has_stun: false,
+                has_slow_or_bind: false,
+                has_shift_push_pull: false,
+                has_def_res_shred: false,
+                has_ally_buff: false,
+                has_stealth_or_camo: false,
+                is_multi_target: false,
+                target_count: 0,
+                has_summon_or_token: false,
+                has_dodge_or_dmg_reduct: false,
+                has_res_revive_or_undying: false,
             },
             Self {
                 role: "supporter".into(),
@@ -727,6 +899,19 @@ impl SquadSlotPreset {
                 portrait_rgb: None,
                 skill_verified: false,
                 expected_dock_rank: None,
+                is_true_damage: false,
+                is_elemental_damage: false,
+                has_stun: false,
+                has_slow_or_bind: false,
+                has_shift_push_pull: false,
+                has_def_res_shred: false,
+                has_ally_buff: false,
+                has_stealth_or_camo: false,
+                is_multi_target: false,
+                target_count: 0,
+                has_summon_or_token: false,
+                has_dodge_or_dmg_reduct: false,
+                has_res_revive_or_undying: false,
             },
             Self {
                 role: "specialist".into(),
@@ -776,6 +961,19 @@ impl SquadSlotPreset {
                 portrait_rgb: None,
                 skill_verified: false,
                 expected_dock_rank: None,
+                is_true_damage: false,
+                is_elemental_damage: false,
+                has_stun: false,
+                has_slow_or_bind: false,
+                has_shift_push_pull: false,
+                has_def_res_shred: false,
+                has_ally_buff: false,
+                has_stealth_or_camo: false,
+                is_multi_target: false,
+                target_count: 0,
+                has_summon_or_token: false,
+                has_dodge_or_dmg_reduct: false,
+                has_res_revive_or_undying: false,
             },
         ]
     }
@@ -799,9 +997,10 @@ pub struct StagePreset {
     pub tiles: Vec<StageTilePreset>,
     #[serde(default)]
     pub squad_defaults: Vec<SquadSlotPreset>,
-    /// 可选 V11 8 维关卡情报预览（映射到 `glob[19..27]`）；缺省时按关卡拓扑自动派生。
+    /// 可选 V11(8D) / V12(16D) 关卡情报预览（映射到 V11 `glob[19..27]` 或 V12 `glob[20..36]`）；
+    /// 缺省或不足 16 维时由关卡拓扑自动派生补全。
     #[serde(default)]
-    pub stage_preview: Option<[f32; 8]>,
+    pub stage_preview: Option<Vec<f32>>,
     /// 可选 V11 关卡平均敌人物防先验（归一化至 `def/1000`，缺省 `0.25`）。
     #[serde(default)]
     pub avg_def_norm: Option<f32>,
@@ -937,7 +1136,7 @@ impl StagePreset {
                 )));
             }
         }
-        if let Some(prev) = self.stage_preview {
+        if let Some(ref prev) = self.stage_preview {
             if prev.iter().any(|v| !v.is_finite()) {
                 return Err(CombatError::InvalidConfig(
                     "StagePreset.stage_preview 包含非有限浮点".into(),
@@ -1173,20 +1372,9 @@ impl StagePreset {
             &ground_path_mask,
         );
 
-        // 6) V11 8 维关卡情报预览（映射到 glob[19..27]）
-        let stage_preview = match self.stage_preview {
-            Some(p) => std::array::from_fn(|i| p[i].clamp(0.0, 2.0)),
-            None => [
-                0.5,
-                if !fly_starts.is_empty() { 0.25 } else { 0.0 },
-                0.15,
-                0.10,
-                0.10,
-                (self.life_points as f32 / 20.0).clamp(0.0, 2.0),
-                self.dp_rate_per_sec.clamp(0.0, 2.0),
-                ((rows * cols) as f32 / 140.0).clamp(0.0, 2.0),
-            ],
-        };
+        // 6) V11 8 维 / V12 16 维关卡情报预览（映射到 V11 glob[19..27] 与 V12 glob[20..36]）
+        let stage_preview_v12 = self.to_v12_stage_preview();
+        let stage_preview: [f32; 8] = std::array::from_fn(|i| stage_preview_v12[i]);
 
         StageStaticFields {
             rows: self.rows,
@@ -1200,7 +1388,80 @@ impl StagePreset {
             choke_mask,
             pair_bias_pad,
             stage_preview,
+            stage_preview_v12,
         }
+    }
+
+    /// 构造 V12 16 维关卡情报预览（兼容缺省、8D JSON 与 16D JSON；不足 16 维时自动按地形与费用先验派生 `[8..16]`）。
+    pub fn to_v12_stage_preview(&self) -> [f32; 16] {
+        let rows = self.rows as usize;
+        let cols = self.cols as usize;
+        let has_fly = self.tiles.iter().any(StageTilePreset::is_fly_start);
+
+        let default_8 = [
+            0.5,
+            if has_fly { 0.25 } else { 0.0 },
+            0.15,
+            0.10,
+            0.10,
+            (self.life_points as f32 / 20.0).clamp(0.0, 2.0),
+            self.dp_rate_per_sec.clamp(0.0, 2.0),
+            ((rows * cols) as f32 / 140.0).clamp(0.0, 2.0),
+        ];
+
+        let mut out = [0.0f32; 16];
+        if let Some(ref prev) = self.stage_preview {
+            for i in 0..8 {
+                out[i] = prev
+                    .get(i)
+                    .copied()
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.0, 2.0))
+                    .unwrap_or(default_8[i]);
+            }
+            if prev.len() >= 16 {
+                for i in 8..16 {
+                    out[i] = prev[i].clamp(0.0, 2.0);
+                }
+                return out;
+            }
+        } else {
+            out[..8].copy_from_slice(&default_8);
+        }
+
+        let mut n_melee = 0usize;
+        let mut n_ranged = 0usize;
+        let mut has_hazard_tile = false;
+        for t in &self.tiles {
+            if t.buildable.allows_melee() {
+                n_melee += 1;
+            }
+            if t.buildable.allows_ranged() {
+                n_ranged += 1;
+            }
+            let k = t.tile_key.as_str();
+            if k.contains("hole")
+                || k.contains("volcano")
+                || k.contains("lava")
+                || k.contains("poison")
+                || k.contains("ice")
+                || k.contains("smog")
+                || k.contains("corrosion")
+                || k.contains("hazard")
+            {
+                has_hazard_tile = true;
+            }
+        }
+
+        out[8] = (n_melee as f32 / 40.0).clamp(0.0, 1.0);
+        out[9] = (n_ranged as f32 / 30.0).clamp(0.0, 1.0);
+        out[10] = n_ranged as f32 / (n_melee + n_ranged).max(1) as f32;
+        out[11] = 0.15;
+        out[12] = (self.initial_dp / 30.0).clamp(0.0, 1.0);
+        out[13] = (self.dp_rate_per_sec / 2.0).clamp(0.0, 1.0);
+        out[14] = if has_hazard_tile { 1.0 } else { 0.0 };
+        out[15] = (self.deploy_limit as f32 / 12.0).clamp(0.0, 1.0);
+        out
     }
 
     /// 根据本关卡的 16:9 相机投影外接四角生成兜底 `GridSpec`（保留精确行列数与近似梯形）。
@@ -1256,6 +1517,165 @@ pub struct StageStaticFields {
     pub pair_bias_pad: Vec<f32>,
     /// V11 8 维关卡情报预览（映射到 `glob[19..27]`）。
     pub stage_preview: [f32; 8],
+    /// V12 16 维关卡情报预览（映射到 `glob[20..36]`）。
+    pub stage_preview_v12: [f32; 16],
+}
+
+/// 障碍物（路障）位图变化时懒重算的动态 BFS 与路径/咽喉/成对注意力偏置场。
+#[derive(Clone, Debug)]
+pub struct DynamicBfsFields {
+    pub walkable: Vec<bool>,
+    pub dist_to_goal: Vec<f32>,
+    pub dist_field: Vec<f32>,
+    pub ground_path_mask: Vec<f32>,
+    pub choke_mask: Vec<f32>,
+    pub pair_bias_pad: Vec<f32>,
+}
+
+/// 检查 `10×14` 填充格点 `p_idx = r * 14 + c` 在 192-bit 路障位图 `[u64; 3]` 中是否置位。
+#[inline]
+pub fn is_tile_in_bitmask(mask: &[u64; 3], p_idx: usize) -> bool {
+    if p_idx >= V7_TILES_PAD {
+        return false;
+    }
+    (mask[p_idx / 64] & (1u64 << (p_idx % 64))) != 0
+}
+
+impl StageStaticFields {
+    /// 基于动态路障位图（按 `p_idx = r_v7 * 14 + c` 索引，支持最多 140 格）重算 BFS 距离、路径热力、咽喉掩码与 `pair_bias`。
+    ///
+    /// 为什么采用位图变更时才调用的懒重算：
+    /// 障碍物放置/摧毁在一局战斗中仅发生极少数次；平时 4 FPS 热循环直接零开销复用既有缓存，
+    /// 一旦 CombatVision `ch5` 经 2-of-3 防抖确认路障变化，即刻引导策略模型沿新改道路线布防。
+    pub fn recompute_bfs_with_roadblocks(&self, blocked_mask: &[u64; 3]) -> DynamicBfsFields {
+        let rows = self.rows as usize;
+        let cols = self.cols as usize;
+        let n = rows * cols;
+
+        let mut start_cells = Vec::new();
+        let mut end_cells = Vec::new();
+        let mut walkable = vec![false; n];
+        for r in 0..rows {
+            for c in 0..cols {
+                let s_idx = r * cols + c;
+                let p_idx = r * V7_GRID_W_PAD + c;
+                let t = &self.tiles_v7[s_idx];
+                if t.is_start() {
+                    start_cells.push((r, c));
+                }
+                if t.is_end() {
+                    end_cells.push((r, c));
+                }
+                // 纵深防御：红门/蓝门永不可被路障位图切断，防止 BFS 与路线 DAG pair_bias 全图失联
+                walkable[s_idx] = t.is_walkable_ground()
+                    && (t.is_start() || t.is_end() || !is_tile_in_bitmask(blocked_mask, p_idx));
+            }
+        }
+
+        let bfs_goal = multi_source_bfs(rows, cols, &end_cells, &walkable);
+        let bfs_spawn = multi_source_bfs(rows, cols, &start_cells, &walkable);
+
+        let mut dist_to_goal = vec![0.0f32; n];
+        let mut max_goal_dist = 1.0f32;
+        for r in 0..rows {
+            for c in 0..cols {
+                let idx = r * cols + c;
+                let dg = bfs_goal[idx].map(|d| d as f32).unwrap_or_else(|| {
+                    if end_cells.is_empty() {
+                        0.0
+                    } else {
+                        end_cells
+                            .iter()
+                            .map(|&(gr, gc)| (r.abs_diff(gr) + c.abs_diff(gc)) as f32)
+                            .fold(f32::INFINITY, f32::min)
+                    }
+                });
+                dist_to_goal[idx] = dg;
+                if dg > max_goal_dist {
+                    max_goal_dist = dg;
+                }
+            }
+        }
+        let dist_field: Vec<f32> = dist_to_goal.iter().map(|&d| d / max_goal_dist).collect();
+
+        let min_start_to_end = start_cells
+            .iter()
+            .filter_map(|&(sr, sc)| bfs_goal[sr * cols + sc])
+            .min()
+            .unwrap_or(rows + cols);
+
+        let mut ground_path_mask = vec![0.0f32; n];
+        for r in 0..rows {
+            for c in 0..cols {
+                let idx = r * cols + c;
+                if !walkable[idx] {
+                    continue;
+                }
+                let weight = match (bfs_spawn[idx], bfs_goal[idx]) {
+                    (Some(ds), Some(dg)) => {
+                        let slack = (ds + dg).saturating_sub(min_start_to_end);
+                        if slack <= 1 {
+                            1.30
+                        } else if slack <= 3 {
+                            1.05
+                        } else {
+                            0.80
+                        }
+                    }
+                    (Some(_), None) | (None, Some(_)) => 0.65,
+                    (None, None) => 0.35,
+                };
+                ground_path_mask[idx] = weight;
+            }
+        }
+
+        let mut choke_mask = vec![0.0f32; n];
+        const FOUR_DIRS: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+        for r in 0..rows {
+            for c in 0..cols {
+                let idx = r * cols + c;
+                if ground_path_mask[idx] <= 0.0 {
+                    continue;
+                }
+                let mut walk_nbrs = 0usize;
+                for (dr, dc) in FOUR_DIRS {
+                    let nr = r as isize + dr;
+                    let nc = c as isize + dc;
+                    if nr >= 0
+                        && nr < rows as isize
+                        && nc >= 0
+                        && nc < cols as isize
+                        && walkable[(nr as usize) * cols + (nc as usize)]
+                    {
+                        walk_nbrs += 1;
+                    }
+                }
+                if walk_nbrs <= 2 {
+                    choke_mask[idx] = ground_path_mask[idx];
+                }
+            }
+        }
+
+        let pair_bias_pad = build_pair_bias_pad(
+            rows,
+            cols,
+            &self.tiles_v7,
+            &walkable,
+            &start_cells,
+            &bfs_goal,
+            &dist_to_goal,
+            &ground_path_mask,
+        );
+
+        DynamicBfsFields {
+            walkable,
+            dist_to_goal,
+            dist_field,
+            ground_path_mask,
+            choke_mask,
+            pair_bias_pad,
+        }
+    }
 }
 
 /// 基于静态地形 BFS 构建 V11 4 通道成对注意力偏置 `[140, 140, 4]`：
@@ -2064,5 +2484,137 @@ mod tests {
         assert!((fields.stage_preview[5] - (3.0 / 20.0)).abs() < 1e-6);
         assert!((fields.stage_preview[6] - 1.0).abs() < 1e-6);
         assert!((fields.stage_preview[7] - (77.0 / 140.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn v12_static_feats_and_range_grid_match_exact_contract() {
+        let mut op = SquadSlotPreset::standard_8op_defaults()[2].clone(); // caster
+        op.is_true_damage = true;
+        op.is_elemental_damage = true;
+        op.has_stun = true;
+        op.has_slow_or_bind = true;
+        op.has_shift_push_pull = true;
+        op.has_def_res_shred = true;
+        op.has_ally_buff = true;
+        op.has_stealth_or_camo = true;
+        op.is_multi_target = false;
+        op.is_aoe = false;
+        op.target_count = 4; // >= 2 -> dim53 = 1.0, dim54 = (4-1)/5 = 0.6
+        op.skill_range_all = false;
+        op.has_summon_or_token = true;
+        op.has_dodge_or_dmg_reduct = true;
+        op.has_res_revive_or_undying = true;
+        op.range_offsets = vec![[0, 0], [1, 0], [-3, -4], [7, 4], [9, 0]]; // [9,0] out of bounds clipped
+        op.skill_range_offsets = Some(vec![[0, 0], [2, 1]]);
+
+        let v11 = op.to_v11_static_feats();
+        let v12 = op.to_v12_static_feats();
+        assert_eq!(&v12[..45], &v11[..]);
+        for idx in 45..=53 {
+            assert_eq!(v12[idx], 1.0, "v12[{idx}] should be 1.0");
+        }
+        assert!((v12[54] - 0.6).abs() < 1e-6);
+        assert_eq!(v12[55], 0.0);
+        assert_eq!(v12[56], 1.0);
+        assert_eq!(v12[57], 1.0);
+        assert_eq!(v12[58], 1.0);
+        assert!((v12[59] - (5.0 / 24.0)).abs() < 1e-6);
+
+        // range_grid [2, 9, 11], origin x=3, y=4
+        let rg = op.to_v12_range_grid();
+        assert_eq!(rg.len(), 198);
+        let at = |ch: usize, dx: i32, dy: i32| -> u8 {
+            rg[ch * 99 + ((dy + 4) as usize) * 11 + ((dx + 3) as usize)]
+        };
+        // ch0: base range_offsets (4 valid, [9,0] clipped)
+        assert_eq!(at(0, 0, 0), 1);
+        assert_eq!(at(0, 1, 0), 1);
+        assert_eq!(at(0, -3, -4), 1);
+        assert_eq!(at(0, 7, 4), 1);
+        assert_eq!(rg[..99].iter().map(|&v| v as usize).sum::<usize>(), 4);
+        // ch1: custom skill_range_offsets
+        assert_eq!(at(1, 0, 0), 1);
+        assert_eq!(at(1, 2, 1), 1);
+        assert_eq!(rg[99..198].iter().map(|&v| v as usize).sum::<usize>(), 2);
+
+        // skill_range_all fills all 99 cells of ch1
+        op.skill_range_all = true;
+        let rg_all = op.to_v12_range_grid();
+        assert_eq!(rg_all[99..198].iter().map(|&v| v as usize).sum::<usize>(), 99);
+        assert_eq!(op.to_v12_static_feats()[55], 1.0);
+
+        // fallback when skill_range_offsets is None -> ch1 copies ch0; empty range_offsets -> [[0,0]]
+        op.skill_range_all = false;
+        op.skill_range_offsets = None;
+        op.range_offsets.clear();
+        let rg_fb = op.to_v12_range_grid();
+        assert_eq!(&rg_fb[..99], &rg_fb[99..198]);
+        assert_eq!(rg_fb[4 * 11 + 3], 1);
+        assert_eq!(rg_fb[..99].iter().map(|&v| v as usize).sum::<usize>(), 1);
+    }
+
+    #[test]
+    fn v12_stage_preview_supports_8d_auto_derivation_and_16d_passthrough() {
+        let mut preset = sample_1_7_preset();
+        preset.stage_preview = Some(vec![0.8, 0.2, 0.3, 0.4, 0.5, 0.15, 1.0, 0.55]);
+        // 加一个地穴/危险格测试 has_hazard_tile
+        preset.tiles[0].tile_key = "tile_hole".to_string();
+        let p16 = preset.to_v12_stage_preview();
+        assert!((p16[0] - 0.8).abs() < 1e-6);
+        assert!((p16[7] - 0.55).abs() < 1e-6);
+        assert!(p16[8] > 0.0 && p16[8] <= 1.0); // n_melee / 40
+        assert!(p16[9] > 0.0 && p16[9] <= 1.0); // n_ranged / 30
+        assert!(p16[10] > 0.0 && p16[10] < 1.0);
+        assert!((p16[11] - 0.15).abs() < 1e-6);
+        assert!((p16[12] - (10.0 / 30.0)).abs() < 1e-6);
+        assert!((p16[13] - 0.5).abs() < 1e-6);
+        assert_eq!(p16[14], 1.0); // hazard tile detected
+        assert!((p16[15] - (8.0 / 12.0)).abs() < 1e-6);
+
+        // 16D JSON 完整透传
+        let custom16: Vec<f32> = (0..16).map(|i| 0.05 * (i as f32 + 1.0)).collect();
+        preset.stage_preview = Some(custom16.clone());
+        let p16_pass = preset.to_v12_stage_preview();
+        for i in 0..16 {
+            assert!((p16_pass[i] - custom16[i]).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn dynamic_roadblock_bfs_reroutes_and_restores_on_clear() {
+        let preset = sample_1_7_preset();
+        let fields = preset.precompute_static_fields();
+        let cols = preset.cols as usize;
+
+        // 1-7 中间道路 (3, 2) 被路障封死后，(3, 3)..(3, 8) 必须经 row=2 或 row=4 绕行，BFS 距离严格 +2
+        let base_d = fields.dist_to_goal[3 * cols + 3];
+        assert_eq!(base_d, 3.0);
+        let mut mask = [0u64; 3];
+        let p_block = 3 * V7_GRID_W_PAD + 2;
+        mask[p_block / 64] |= 1u64 << (p_block % 64);
+
+        let rerouted = fields.recompute_bfs_with_roadblocks(&mask);
+        assert!(!rerouted.walkable[3 * cols + 2]);
+        assert_eq!(rerouted.ground_path_mask[3 * cols + 2], 0.0);
+        assert!(
+            rerouted.dist_to_goal[3 * cols + 3] > base_d,
+            "blocking (3,2) corridor must increase (3,3)->goal BFS distance: base={base_d}, new={}",
+            rerouted.dist_to_goal[3 * cols + 3]
+        );
+
+        // 清除路障位图后应精确还原静态距离
+        let restored = fields.recompute_bfs_with_roadblocks(&[0; 3]);
+        assert_eq!(restored.dist_to_goal[3 * cols + 3], base_d);
+        assert!(restored.walkable[3 * cols + 2]);
+
+        // 红门 (3, 10) 与蓝门 (3, 0) 即使在路障位图中误置位，也必须维持可行走且 BFS 距离不被切断
+        let mut start_end_mask = [0u64; 3];
+        for p in [3 * V7_GRID_W_PAD + 0, 3 * V7_GRID_W_PAD + 10] {
+            start_end_mask[p / 64] |= 1u64 << (p % 64);
+        }
+        let guarded = fields.recompute_bfs_with_roadblocks(&start_end_mask);
+        assert!(guarded.walkable[3 * cols + 0], "tile_end must never be blocked");
+        assert!(guarded.walkable[3 * cols + 10], "tile_start must never be blocked");
+        assert_eq!(guarded.dist_to_goal[3 * cols + 3], base_d);
     }
 }

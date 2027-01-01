@@ -94,6 +94,8 @@ class CaptureService : Service() {
     private var combatBattleGraceFrames = 0
     /** 战斗中连续黑屏帧计数（luma < 0.06）：>=2 帧判定为放弃/重启切场，下次入战干净 resync(true)。 */
     private var combatConsecBlackFrames = 0
+    /** 非高危离战 2 帧防抖计数（防技能爆发/特效单帧误判 home 清空战术状态；danger_* 绝不走此防抖，保持 1 帧零延迟熔断）。 */
+    private var combatDefinitiveExitStreak = 0
     /** 战斗内暂停界面保态冻结标记（避免暂停把已部署站位与空地基线清空）。 */
     private var combatPausedInBattle = false
     /** 作战 AI 异步 OCR 节流状态（严格按 screen_epoch 防过期，零阻塞 4 FPS 捕获循环）。 */
@@ -862,6 +864,7 @@ class CaptureService : Service() {
         combatFailSafeLatched = false
         combatBattleGraceFrames = 0
         combatConsecBlackFrames = 0
+        combatDefinitiveExitStreak = 0
         combatPausedInBattle = false
         a11yWasDown = MowerAccessibilityService.instance == null
         screenOff = !isScreenUnlockedAndInteractive()
@@ -1234,39 +1237,75 @@ class CaptureService : Service() {
                 val hudPresentNow = if (!isBlackFrame) probeBattleHudLite(rgba, fw, fh, activeRect) else false
 
                 // 战斗态 / 暂停保态 / 明确退场状态机：
-                // 1) 高危红线 / 明确结算/放弃/切图 / 连续 >=2 帧黑屏：立刻退场并要求下次入战 resync(true)；
-                // 2) 战斗中弹出暂停界面（battle_pause 或 UNKNOWN 且 HUD 消失非黑屏）：冻结时钟与推理，保留站位与基线；
-                // 3) 手势门控（0 帧）：仅 battle_running 或演习态（detectedScreen==null && hudPresentNow）允许发射手势。
+                // 1) 高危红线（externalDanger）：严格 1 帧零延迟硬熔断（绝不防抖）；
+                // 2) 非高危明确离战页（如结算/home）：2 帧防抖——第 1 帧立即暂停冻结并取消在途手势（零盲点），
+                //    连续 2 帧确认离战才彻底退场并触发下次 resync(true)，避免技能亮标单帧误判丢弃 h_mem 与站位；
+                // 3) 连续 >=2 帧黑屏：彻底退场；单帧黑屏先冻结不重置；
+                // 4) 手势门控（0 帧）：仅 battle_running 或演习态（detectedScreen==null && hudPresentNow）允许发射手势。
                 var inBattle = false
                 var battlePaused = false
                 var definitiveExit = false
                 when {
                     externalDanger -> {
                         combatBattleGraceFrames = 0
+                        combatDefinitiveExitStreak = 0
                         combatPausedInBattle = false
                         definitiveExit = true
                     }
-                    isDefinitiveNonBattle || isBlackScreenExit -> {
+                    isBlackScreenExit -> {
                         combatBattleGraceFrames = 0
+                        combatDefinitiveExitStreak = 0
                         combatPausedInBattle = false
                         definitiveExit = true
+                    }
+                    isDefinitiveNonBattle -> {
+                        if (wasInBattle) {
+                            combatDefinitiveExitStreak += 1
+                            if (combatDefinitiveExitStreak >= 2) {
+                                combatBattleGraceFrames = 0
+                                combatDefinitiveExitStreak = 0
+                                combatPausedInBattle = false
+                                definitiveExit = true
+                            } else {
+                                // 第 1 帧非高危离战：立即进入暂停冻结并取消在途手势（零盲点），保态等待第 2 帧确认
+                                inBattle = true
+                                battlePaused = true
+                            }
+                        } else {
+                            combatBattleGraceFrames = 0
+                            combatDefinitiveExitStreak = 0
+                            combatPausedInBattle = false
+                            definitiveExit = true
+                        }
                     }
                     wasInBattle && isBlackFrame -> {
                         // 单帧黑屏（第 1 帧）先冻结不重置；若下一帧继续黑屏则由 isBlackScreenExit 触发彻底重置
+                        combatDefinitiveExitStreak = 0
                         inBattle = true
                         battlePaused = true
                     }
-                    detectedScreen == "battle_running" -> {
+                    detectedScreen == "battle_running" && (wasInBattle || hudPresentNow) -> {
+                        // 首入战必须确认真实战斗 HUD（[1X/2X]/[||]/DP）已出现，杜绝把暗色 "OPERATION 0-1" 加载屏当 t=0 入战
                         combatBattleGraceFrames = 4
+                        combatDefinitiveExitStreak = 0
+                        combatPausedInBattle = false
+                        inBattle = true
+                    }
+                    !wasInBattle && detectedScreen == null && hudPresentNow -> {
+                        // 演习红标/1X 导致 UiEncoder 返回 null 时，只要三点战斗 HUD 同时就绪亦可干净入战
+                        combatBattleGraceFrames = 4
+                        combatDefinitiveExitStreak = 0
                         combatPausedInBattle = false
                         inBattle = true
                     }
                     wasInBattle && detectedScreen == "battle_pause" -> {
+                        combatDefinitiveExitStreak = 0
                         combatPausedInBattle = true
                         inBattle = true
                         battlePaused = true
                     }
                     wasInBattle && combatPausedInBattle -> {
+                        combatDefinitiveExitStreak = 0
                         if (detectedScreen == null && hudPresentNow) {
                             // 演习/特殊顶标导致解除暂停后 UiEncoder 输出 null，但实时战斗 HUD 已重新出现 -> 无缝恢复
                             combatPausedInBattle = false
@@ -1278,6 +1317,7 @@ class CaptureService : Service() {
                         }
                     }
                     wasInBattle -> {
+                        combatDefinitiveExitStreak = 0
                         if (gestureBusy || (detectedScreen == null && hudPresentNow)) {
                             // 子弹时间压暗或演习红标/1X 按钮使 UiEncoder 输出 null，但战斗仍在进行
                             if (hudPresentNow) combatBattleGraceFrames = 4
@@ -1294,12 +1334,13 @@ class CaptureService : Service() {
                     }
                     else -> {
                         combatBattleGraceFrames = 0
+                        combatDefinitiveExitStreak = 0
                         combatPausedInBattle = false
                     }
                 }
                 val allowGestures = !externalDanger && inBattle && !battlePaused && (
                     detectedScreen == "battle_running" ||
-                        (detectedScreen == null && (hudPresentNow || lastHudPresent))
+                        (detectedScreen == null && hudPresentNow)
                     )
 
                 combatDriver?.onFrame(
@@ -1955,7 +1996,8 @@ class CaptureService : Service() {
                         val stageCode = combatDriver?.currentLoadedStageCode()
                             ?.takeIf { it.isNotEmpty() }
                             ?: RuntimeBus.state.value.targetStage
-                        val sel = CombatGameDataCatalog.buildSmartSquadPresetsJson(this, scanned, stageCode)
+                        val maxSlots = combatDriver?.maxSquadSlots() ?: 8
+                        val sel = CombatGameDataCatalog.buildSmartSquadPresetsJson(this, scanned, stageCode, maxSlots)
                         if (sel != null) {
                             combatDriver?.setSquadPresets(sel.presetsJson, sel.selectedNames)
                         }
@@ -2275,16 +2317,16 @@ class CaptureService : Service() {
         }
 
         val hasSpeed = hasWhiteHudGlyph(
-            actRight - 0.215f * s, actTop + 0.018f * s,
-            actRight - 0.115f * s, actTop + 0.098f * s,
+            actRight - 0.295f * s, actTop + 0.018f * s,
+            actRight - 0.145f * s, actTop + 0.112f * s,
         )
         val hasPause = hasWhiteHudGlyph(
-            actRight - 0.105f * s, actTop + 0.018f * s,
-            actRight - 0.018f * s, actTop + 0.098f * s,
+            actRight - 0.140f * s, actTop + 0.018f * s,
+            actRight - 0.018f * s, actTop + 0.112f * s,
         )
         val hasDp = hasWhiteHudGlyph(
-            actRight - 0.160f * s, actBottom - 0.270f * s,
-            actRight - 0.015f * s, actBottom - 0.185f * s,
+            actRight - 0.200f * s, actBottom - 0.305f * s,
+            actRight - 0.012f * s, actBottom - 0.178f * s,
         )
         return hasSpeed && hasPause && hasDp
     }

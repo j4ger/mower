@@ -21,7 +21,8 @@
 #   mowerctl.sh combat_reload_catalog  清空并重载离线干员/关卡字典
 #   mowerctl.sh combat_stage <关卡>    切换作战关卡地形预设（1-7 / 0-1 / CE-6 / LS-6）
 #   mowerctl.sh combat_diag            同步查询一行作战实时诊断快照
-#   mowerctl.sh combat_push <onnx>     推送 ONNX 模型到外部覆盖目录并热重载
+#   mowerctl.sh combat_push <onnx>     推送策略 ONNX 模型到外部覆盖目录并热重载
+#   mowerctl.sh combat_push_vision <onnx> 推送 CombatVision V2.x 视觉模型并热重载
 #   mowerctl.sh resync [reset_mem]     强制重同步全部引擎（可选传 true 清空 GRU 记忆）
 #   mowerctl.sh reset_trial            重置作战试次视觉基线
 #   mowerctl.sh clear_fail_safe        解除作战熔断锁存并恢复预演态
@@ -165,6 +166,12 @@ case "$cmd" in
     adb_t 10 "${A[@]}" shell mkdir -p "$EXT/models/combat_v7" >/dev/null
     adb_t 120 "${A[@]}" push "$onnx" "$EXT/models/combat_v7/combat.onnx"
     bc --es cmd combat_reload && echo "已推送并热重载：$BC_DATA" ;;
+  combat_push_vision)
+    onnx="${1:?用法: mowerctl.sh combat_push_vision <combat_vision.onnx路径>}"
+    [ -f "$onnx" ] || { echo "文件不存在：$onnx" >&2; exit 1; }
+    adb_t 10 "${A[@]}" shell mkdir -p "$EXT/models/combat_v7" >/dev/null
+    adb_t 60 "${A[@]}" push "$onnx" "$EXT/models/combat_v7/combat_vision.onnx"
+    bc --es cmd combat_reload && echo "已推送视觉模型并热重载：$BC_DATA" ;;
   resync)
     rmem="${1:-false}"
     bc --es cmd resync --ez reset_memory "$rmem" && echo "$BC_DATA" || { echo "$BC_DATA" >&2; exit 1; } ;;

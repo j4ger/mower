@@ -440,18 +440,128 @@ def infer_skill_entry(
     base_taunt = float(char_obj["phases"][-1]["attributesKeyFrames"][-1]["data"].get("tauntLevel", 0)) + talent_taunt
     has_shield = talent_shield or branch in ("unyield",) or bool(re.search(r"护盾|锁血|不死|屏障", desc))
 
-    # V12 扩展钩子（不占 V11 维度，零风险预留）
+    # V12 组合式机制原语（13 bit 紧凑掩码 v12_bits + 目标数 tc，与 Rust SquadSlotPreset 100% 同构）
+    all_text = f"{trait_desc} {talent_desc} {desc}"
+    text_no_self_stun = re.sub(r"自身[^。，；]*?晕眩|技能结束后[^。，；]*?晕眩|结束后[^。，；]*?晕眩", "", all_text)
+    has_true_dmg = "真实伤害" in all_text
+    has_elem_dmg = (
+        branch in ("ritualist", "primcaster", "primguard", "primprotector")
+        or bool(re.search(r"造成[^。；]*?(元素|凋亡|灼燃|神经|侵蚀)损伤|附带[^。；]*?(元素|凋亡|灼燃|神经|侵蚀)损伤|元素伤害", all_text))
+    )
+    has_stun = bool(re.search(r"晕眩|冻结|沉睡|浮空|战栗|寒冷", text_no_self_stun))
+    has_slow_or_bind = (
+        branch == "slower"
+        or any(re.search(r"sluggish|bind", k) or ("move_speed" in k and v < 0.0) for k, v in bb.items())
+        or bool(re.search(r"停顿|束缚|移动速度(降低|下降|减少)|减速|失重", all_text))
+    )
+    has_shift = (
+        branch in ("pusher", "hookmaster")
+        or bool(re.search(r"推开|拉向|拉近|拉拽|力度[^。；]*?(推|拉)|(小|中等|较大|大|极大)力度", all_text))
+    )
+    has_def_res_shred = (
+        branch == "underminer"
+        or bb.get("def", 0.0) <= -50.0
+        or bb.get("magic_resistance", 0.0) <= -5.0
+        or bool(
+            re.search(
+                r"(目标|敌人|敌军|敌方)[^。，；]*?(防御力|法术抗性)(-|降低|下降|减少)|防御力(降低|下降|减少)|无视[^。，；]*?防御|法术抗性(降低|下降|减少)|无视[^。，；]*?法术抗性|脆弱|受到的(物理|法术|所有)?伤害(提升|增加)",
+                all_text,
+            )
+        )
+    )
+    has_ally_buff = (
+        branch in ("bard", "blessing", "craftsman", "instructor", "counsellor")
+        or bool(
+            re.search(
+                r"鼓舞|激励|(友方|我方|周围|范围内|所有|其他)(干员|单位|角色)[^。；]*?(攻击力|防御力|攻击速度|技力|最大生命|法术抗性|闪避|庇护|抵抗|屏障|提升|增加|回复\d*点?技力)|使[^。；]*?(友方|我方)[^。；]*?(攻击|防御|技力|攻速|攻击速度)",
+                all_text,
+            )
+        )
+    )
+    has_stealth_or_camo = bool(re.search(r"迷彩|隐匿|反隐|显形", all_text))
+    has_summon_or_token = (
+        bool(char_obj.get("displayTokenDict"))
+        or branch in ("summoner", "tactician", "traper", "craftsman")
+        or bool(
+            re.search(
+                r"召唤物|可以使用[^。；]*?(召唤|装置|陷阱|替身|无人机|幻影|海嗣|流形|Mon3tr|战术装备|机械水獭|支援装置|鸟笼)|部署[^。；]*?(召唤|陷阱|装置|幻影|战术点)",
+                all_text,
+            )
+        )
+    )
+    has_dodge_or_dmg_reduct = (
+        any(re.search(r"dodge|damage_reduction|shelter", k) for k in bb.keys())
+        or bool(re.search(r"闪避|庇护|受到的(物理|法术|所有)?伤害(降低|减少)|减伤|抵挡一次伤害", all_text))
+    )
+    has_res_revive_or_undying = (
+        branch == "dollkeeper"
+        or bool(
+            re.search(
+                r"替身|锁血|不死|生命值不低于|生命值(不会|最低)降到1以下|受到致命伤时|受到致命伤害时|复活|保留1点生命|阻挡致命伤害",
+                all_text,
+            )
+        )
+    )
+
+    # 目标数 tc 估计（对应 obs_encoder_v12 [53..54]）
+    cn_num_map = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8}
+    tc = 1
+    if branch in ("splashcaster", "aoesniper", "blastcaster", "bombarder", "phalanx", "stalker", "reaper"):
+        tc = max(tc, 6)
+    elif branch == "ringhealer":
+        tc = max(tc, 3)
+    elif branch in ("chain", "chainhealer"):
+        tc = max(tc, 4)
+    elif branch in ("centurion", "fighter") and "阻挡的所有敌人" in trait_desc:
+        tc = max(tc, 3)
+    bb_mt = int(round(max(
+        bb.get("max_target", 0.0),
+        bb.get("attack@max_target", 0.0),
+        bb.get("target_cnt", 0.0),
+        bb.get("attack@target_cnt", 0.0),
+    )))
+    if bb_mt > tc:
+        tc = bb_mt
+    if re.search(r"攻击范围内的?(所有|全部)敌人|范围内所有敌人|对周围所有敌人|群体(物理|法术|真实)?伤害|溅射|爆炸", desc):
+        tc = max(tc, 6)
+    m_sim = re.search(r"同时(攻击|治疗|锁定)([0-9一二两三四五六七八])名?个?", desc)
+    if m_sim:
+        v_raw = m_sim.group(2)
+        tc = max(tc, int(v_raw) if v_raw.isdigit() else cn_num_map.get(v_raw, 1))
+    m_ext = re.search(r"额外(攻击|治疗)([0-9一二两三四五六])名?个?", desc)
+    if m_ext:
+        v_raw = m_ext.group(2)
+        tc = max(tc, 1 + (int(v_raw) if v_raw.isdigit() else cn_num_map.get(v_raw, 1)))
+    tc = min(12, max(1, tc))
+    is_multi_target = (tc >= 2) or is_aoe
+
+    v12_bits = (
+        ((1 << 0) if has_true_dmg else 0)
+        | ((1 << 1) if has_elem_dmg else 0)
+        | ((1 << 2) if has_stun else 0)
+        | ((1 << 3) if has_slow_or_bind else 0)
+        | ((1 << 4) if has_shift else 0)
+        | ((1 << 5) if has_def_res_shred else 0)
+        | ((1 << 6) if has_ally_buff else 0)
+        | ((1 << 7) if has_stealth_or_camo else 0)
+        | ((1 << 8) if is_multi_target else 0)
+        | ((1 << 9) if skill_range_all else 0)
+        | ((1 << 10) if has_summon_or_token else 0)
+        | ((1 << 11) if has_dodge_or_dmg_reduct else 0)
+        | ((1 << 12) if has_res_revive_or_undying else 0)
+    )
+
     dmg_channels = [
         0 if (is_arts or is_heal_pure) else 1,  # phys
-        1 if (is_arts and "真实伤害" not in desc) else 0,  # arts
-        1 if "真实伤害" in desc else 0,  # true
-        1 if "损伤" in desc else 0,  # elemental
+        1 if (is_arts and not has_true_dmg) else 0,  # arts
+        1 if has_true_dmg else 0,  # true
+        1 if has_elem_dmg else 0,  # elemental
     ]
     cc_flags = (
-        (1 if re.search(r"晕眩|冻结|沉睡", desc) else 0)
-        | (2 if re.search(r"停顿|减速|束缚", desc) else 0)
-        | (4 if re.search(r"推开|拉近|力度", desc) else 0)
-        | (8 if re.search(r"脆弱|防御力-|法术抗性-", desc) else 0)
+        (1 if has_stun else 0)
+        | (2 if has_slow_or_bind else 0)
+        | (4 if has_shift else 0)
+        | (8 if has_def_res_shred else 0)
     )
 
     out: dict[str, Any] = {
@@ -480,9 +590,11 @@ def infer_skill_entry(
         "shd": has_shield,
         "rexp": range_expand,
         "rall": skill_range_all,
-        # V12 扩展钩子
+        # V12 扩展字段
         "dmgc": dmg_channels,
         "cc": cc_flags,
+        "v12": v12_bits,
+        "tc": tc,
     }
     if skill_range_id:
         out["srid"] = skill_range_id
@@ -707,6 +819,8 @@ def build_ops_catalog(
                     "rall": False,
                     "dmgc": [0 if (prof in ("CASTER", "SUPPORT") or is_heal_pure) else 1, 1 if prof in ("CASTER", "SUPPORT") else 0, 0, 0],
                     "cc": 0,
+                    "v12": (1 << 8) if (branch in AOE_BRANCHES) else 0,
+                    "tc": 6 if (branch in AOE_BRANCHES) else 1,
                 }
             )
 
@@ -857,43 +971,86 @@ def build_stages_catalog(
         avg_def: float | None = None
         avg_res: float | None = None
 
+        # 统计地形特征（供 V12 16D stage_preview [8..15]）
+        n_melee_tiles = 0
+        n_ranged_tiles = 0
+        has_hazard_tile = 0.0
+        for row_cells in tiles_td:
+            for cell in row_cells:
+                bt = int(cell.get("buildableType", 0))
+                if bt in (1, 3):
+                    n_melee_tiles += 1
+                if bt in (2, 3):
+                    n_ranged_tiles += 1
+                tk = str(cell.get("tileKey", ""))
+                if re.search(r"infection|volcano|icestr|poison|lava|fire|burn|toxic|hazard|acid|gas", tk, re.I):
+                    has_hazard_tile = 1.0
+
         ex_obj = ex_by_sid.get(sid)
         if ex_obj:
-            opts = (ex_obj.get("level") or {}).get("options") or {}
+            lvl_obj = ex_obj.get("level") or {}
+            opts = lvl_obj.get("options") or {}
             init_dp = float(opts.get("initialCost", 10.0))
             cit = float(opts.get("costIncreaseTime", 1.0))
             dp_rate = round(1.0 / max(0.25, cit), 3)
             deploy_limit = int(opts.get("characterLimit", 8))
             life_points = int(opts.get("maxLifePoint", 3))
             enemies = ex_obj.get("enemies") or {}
+            # 优先按真实波次刷怪数加权，与 obs_encoder_v12.mjs 100% 同构
+            spawn_counts: dict[str, int] = {}
+            for wave in lvl_obj.get("waves") or []:
+                for frag in wave.get("fragments") or []:
+                    for act in frag.get("actions") or []:
+                        if act.get("type") == "SPAWN" and act.get("key"):
+                            k = str(act["key"])
+                            spawn_counts[k] = spawn_counts.get(k, 0) + int(act.get("count", 1))
             if isinstance(enemies, dict) and enemies:
-                defs = []
-                ress = []
-                n_air = 0
-                n_boss = 0
-                n_ranged = 0
-                for e in enemies.values():
+                total_e = 0
+                air_e = 0
+                hi_def_e = 0
+                hi_res_e = 0
+                elite_boss_e = 0
+                ranged_e = 0
+                sum_def = 0.0
+                sum_res = 0.0
+                for ek, e in enemies.items():
+                    cnt = spawn_counts.get(ek, 1) if spawn_counts else 1
                     attrs = e.get("attributes") or e
-                    defs.append(float(attrs.get("def", 200.0)))
-                    ress.append(float(attrs.get("magicResistance", 0.0)))
+                    df_val = float(attrs.get("def", 200.0))
+                    rs_val = float(attrs.get("magicResistance", 0.0))
+                    total_e += cnt
+                    sum_def += df_val * cnt
+                    sum_res += rs_val * cnt
                     if e.get("motion") == "FLY" or e.get("applyWay") == "FLY":
-                        n_air += 1
-                    if e.get("levelType") in ("BOSS", 2):
-                        n_boss += 1
+                        air_e += cnt
+                    if df_val >= 500.0:
+                        hi_def_e += cnt
+                    if rs_val >= 30.0:
+                        hi_res_e += cnt
+                    if e.get("levelType") in ("ELITE", "BOSS", 1, 2):
+                        elite_boss_e += cnt
                     if e.get("applyWay") in ("RANGED", "ALL"):
-                        n_ranged += 1
-                n_e = max(1, len(enemies))
-                avg_def = round(clamp((sum(defs) / n_e) / 1000.0, 0.0, 2.0), 3)
-                avg_res = round(clamp((sum(ress) / n_e) / 100.0, 0.0, 1.0), 3)
+                        ranged_e += cnt
+                denom_e = max(1, total_e)
+                avg_def = round(clamp((sum_def / denom_e) / 1000.0, 0.0, 2.0), 3)
+                avg_res = round(clamp((sum_res / denom_e) / 100.0, 0.0, 1.0), 3)
                 preview = [
-                    round(clamp(n_e / 12.0, 0.0, 1.0), 3),
-                    round(n_air / n_e, 3),
-                    round(min(1.0, n_boss * 0.5), 3),
-                    round(avg_def, 3),
-                    round(avg_res, 3),
-                    round(n_ranged / n_e, 3),
-                    round(clamp(deploy_limit / 10.0, 0.0, 1.0), 3),
+                    round(clamp(total_e / 80.0, 0.0, 2.0), 3),
+                    round(clamp(air_e / denom_e, 0.0, 2.0), 3),
+                    round(clamp(hi_def_e / denom_e, 0.0, 2.0), 3),
+                    round(clamp(hi_res_e / denom_e, 0.0, 2.0), 3),
+                    round(clamp(elite_boss_e / denom_e, 0.0, 2.0), 3),
+                    round(clamp(life_points / 20.0, 0.0, 2.0), 3),
+                    round(clamp(dp_rate, 0.0, 2.0), 3),
+                    round(clamp((rows * cols) / 140.0, 0.0, 2.0), 3),
+                    round(clamp(n_melee_tiles / 40.0, 0.0, 1.0), 3),
+                    round(clamp(n_ranged_tiles / 30.0, 0.0, 1.0), 3),
+                    round(n_ranged_tiles / max(1, n_melee_tiles + n_ranged_tiles), 3),
+                    round(clamp(ranged_e / denom_e, 0.0, 1.0), 3),
                     round(clamp(init_dp / 30.0, 0.0, 1.0), 3),
+                    round(clamp(dp_rate / 2.0, 0.0, 1.0), 3),
+                    has_hazard_tile,
+                    round(clamp(deploy_limit / 12.0, 0.0, 1.0), 3),
                 ]
 
         # 从 stage_table 获取关卡名用于 UI 展示

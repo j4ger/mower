@@ -82,11 +82,23 @@ class CombatDriver(
     @Volatile
     private var lastSquadSummary: String = ""
 
+    @Volatile
+    private var lastSquadPresetsJson: String? = null
+
+    @Volatile
+    private var lastSquadDisplayNames: List<String> = emptyList()
+
+    @Volatile
+    private var activeMaxSquadSlots: Int = 8
+
     fun isLastBattleHudPresent(): Boolean = lastBattleHudPresent
 
     fun isInActiveBattle(): Boolean = wasInBattle
 
     fun currentLoadedStageCode(): String = loadedStageCode
+
+    /** 当前活跃后端支持的策略槽位数：V12 为 12 槽，V11/V7/Demo 为 8 槽。 */
+    fun maxSquadSlots(): Int = activeMaxSquadSlots
 
     /** 输出一行结构化作战诊断快照（供 Debug 广播 `cmd=combat_diag` 即时查询）。 */
     fun diagnosticsSnapshot(): String {
@@ -100,6 +112,8 @@ class CombatDriver(
 
     /** 注入编队页实时 OCR 扫描出的干员静态先验 JSON（跨关卡切换保留，t=0 自动二分图匹配底栏）。 */
     fun setSquadPresets(presetsJson: String, displayNames: List<String>): Int {
+        lastSquadPresetsJson = presetsJson
+        lastSquadDisplayNames = displayNames
         val count = rwLock.readLock().withLock {
             if (closed) return 0
             val s = session ?: return 0
@@ -167,9 +181,11 @@ class CombatDriver(
         }
     }
 
-    /** 当前已加载或明确损坏（`ModelLoadFailed`）的 ORT 文件指纹，防止损坏文件死循环重试。 */
+    /** 当前已加载或明确损坏（`ModelLoadFailed`）的 ORT / CombatVision 文件指纹，防止损坏文件死循环重试。 */
     private var activeOrtKey: String? = null
     private var lastFailedOrtKey: String? = null
+    private var activeVisionKey: String? = null
+    private var lastFailedVisionKey: String? = null
 
     val available: Boolean
         get() = !closed && session != null
@@ -196,6 +212,9 @@ class CombatDriver(
             }
             val ortFileKey = ortModelPath?.let { modelFingerprint(it) }
             val canTryOrt = ortModelPath != null && ortFileKey != lastFailedOrtKey
+            val visionModelPath = probe.visionModelPath
+            val visionFileKey = visionModelPath?.let { modelFingerprint(it) }
+            val canTryVision = visionModelPath != null && visionFileKey != lastFailedVisionKey
 
             val effectiveExec = if (ortModelPath == null && state.combatModelStatus == CombatModelStatus.NOT_IMPORTED) {
                 CombatExecMode.DRY_RUN
@@ -212,15 +231,29 @@ class CombatDriver(
 
             var created: CombatSession? = null
             var label = "演示模式"
+            var loadedVisionKey: String? = null
             if (canTryOrt && ortModelPath != null) {
                 val ortLibPath = OrtRuntimeLoader.resolveLibPath(context)
+                val targetVisionPath = if (canTryVision) visionModelPath else null
                 created = try {
-                    val s = CombatSession.newOrt(
+                    val s = CombatSession.newOrtWithVision(
                         ortLibPath = ortLibPath,
                         modelPath = ortModelPath,
+                        visionModelPath = targetVisionPath,
                         config = targetCfg,
                     )
-                    label = formatBackendLabel(s.telemetry().backendName, "ORT INT8")
+                    val bname = s.telemetry().backendName
+                    activeMaxSquadSlots = if (bname.contains("ort-v12", ignoreCase = true)) 12 else 8
+                    if (targetVisionPath != null && bname.contains("+cv2", ignoreCase = true)) {
+                        loadedVisionKey = visionFileKey
+                        lastFailedVisionKey = null
+                    } else if (targetVisionPath != null) {
+                        // Rust 侧优雅回落启发式：记入视觉模型黑名单，但绝不降级 V12 策略模型
+                        lastFailedVisionKey = visionFileKey
+                        Log.w(TAG, "CombatVision V2 加载失败已安全回落启发式（策略模型继续运行）")
+                        RuntimeBus.log("战场视觉模型格式异常，已安全回落启发式感知")
+                    }
+                    label = formatBackendLabel(bname, "ORT INT8")
                     s
                 } catch (e: CombatException.ModelLoadFailed) {
                     // 仅对明确模型加载损坏记入黑名单，InitFailed 等环境瞬态异常允许后续重试
@@ -264,10 +297,13 @@ class CombatDriver(
                 currentConfig = demoCfg
                 usingOrtBackend = false
                 activeOrtKey = null
+                activeVisionKey = null
+                activeMaxSquadSlots = 8
             } else {
                 currentConfig = targetCfg
                 usingOrtBackend = true
                 activeOrtKey = ortFileKey
+                activeVisionKey = loadedVisionKey
                 lastFailedOrtKey = null
             }
 
@@ -278,6 +314,19 @@ class CombatDriver(
                 // 会话刚建立即加载当前关卡预设，确保第 1 帧就激活 BattleStateEstimator 与精确 3D 投影
                 val activeStage = state.targetStage.ifBlank { RuntimeBus.state.value.targetStage }.ifBlank { "1-7" }
                 applyStagePresetLocked(created, context, activeStage)
+                // 热重建后端后自动回填最近一次编队 OCR 扫描结果，避免热替换模型丢弃编队先验
+                val cachedPresets = lastSquadPresetsJson
+                if (!cachedPresets.isNullOrBlank()) {
+                    val applied = runCatching { created.setSquadPresets(cachedPresets).toInt() }.getOrDefault(0)
+                    if (applied > 0) {
+                        lastSquadSummary = lastSquadDisplayNames.joinToString("·")
+                        Log.i(TAG, "CombatDriver re-applied cached squad presets ($applied ops) after session restart")
+                    } else {
+                        lastSquadSummary = ""
+                    }
+                } else {
+                    lastSquadSummary = ""
+                }
 
                 val isDry = currentExecMode != CombatExecMode.TAKEOVER
                 RuntimeBus.updateCombatHud {
@@ -303,6 +352,9 @@ class CombatDriver(
         val ortPath = if (state.combatModelStatus == CombatModelStatus.V7_INT8_READY) probe.modelPath else null
         val ortKey = ortPath?.let { modelFingerprint(it) }
         val wantOrt = ortPath != null && ortKey != lastFailedOrtKey
+        val visionPath = probe.visionModelPath
+        val visionKey = visionPath?.let { modelFingerprint(it) }
+        val wantVisionKey = if (visionPath != null && visionKey != lastFailedVisionKey) visionKey else null
 
         var needRestartBackend = false
         var cancelReason: String? = null
@@ -311,7 +363,7 @@ class CombatDriver(
             if (closed) return
             val s = session
             needRestartBackend = s == null ||
-                (wantOrt && (!usingOrtBackend || ortKey != activeOrtKey)) ||
+                (wantOrt && (!usingOrtBackend || ortKey != activeOrtKey || wantVisionKey != activeVisionKey)) ||
                 (!wantOrt && usingOrtBackend && state.combatModelStatus != CombatModelStatus.V7_INT8_READY)
 
             if (!needRestartBackend && s != null) {
@@ -619,6 +671,7 @@ class CombatDriver(
         currentConfig = null
         usingOrtBackend = false
         activeOrtKey = null
+        activeVisionKey = null
         loadedStageCode = ""
     }
 
@@ -664,14 +717,20 @@ class CombatDriver(
             CombatExecMode.TAKEOVER -> CombatMode.ACTIVE_CONTROL
         }
 
-        private fun formatBackendLabel(backendName: String, fallback: String): String = when {
-            backendName.contains("ort-v11", ignoreCase = true) ->
-                if (backendName.contains("vobs", ignoreCase = true)) "V11 INT8·LCB" else "V11 INT8"
-            backendName.contains("ort-v7", ignoreCase = true) -> "V7 INT8"
-            backendName.contains("ort", ignoreCase = true) -> "ORT INT8"
-            backendName.contains("demo", ignoreCase = true) -> "演示模式"
-            backendName.isNotBlank() -> backendName
-            else -> fallback
+        private fun formatBackendLabel(backendName: String, fallback: String): String {
+            val hasCv2 = backendName.contains("+cv2", ignoreCase = true)
+            val base = when {
+                backendName.contains("ort-v12", ignoreCase = true) ->
+                    if (backendName.contains("vobs", ignoreCase = true)) "V12 INT8·LCB" else "V12 INT8"
+                backendName.contains("ort-v11", ignoreCase = true) ->
+                    if (backendName.contains("vobs", ignoreCase = true)) "V11 INT8·LCB" else "V11 INT8"
+                backendName.contains("ort-v7", ignoreCase = true) -> "V7 INT8"
+                backendName.contains("ort", ignoreCase = true) -> "ORT INT8"
+                backendName.contains("demo", ignoreCase = true) -> "演示模式"
+                backendName.isNotBlank() -> backendName
+                else -> fallback
+            }
+            return if (hasCv2 && !base.contains("CV2")) "$base + CV2" else base
         }
 
         private fun projectDecisionToHud(

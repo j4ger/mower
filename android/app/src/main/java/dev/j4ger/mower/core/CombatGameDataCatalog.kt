@@ -62,6 +62,8 @@ object CombatGameDataCatalog {
         val rangeAll: Boolean,
         val skillRangeId: String?,
         val skillRangeOffsets: List<Pair<Int, Int>>?,
+        val v12Bits: Int = 0,
+        val targetCount: Int = 1,
     )
 
     data class OpEntry(
@@ -188,7 +190,7 @@ object CombatGameDataCatalog {
             put("life_points", stg.lifePoints)
             put("tiles", tiles)
             stg.preview?.let { prv ->
-                if (prv.size == 8) {
+                if (prv.size == 8 || prv.size == 16) {
                     put("stage_preview", JSONArray().apply { prv.forEach { put(it) } })
                 }
             }
@@ -282,18 +284,19 @@ object CombatGameDataCatalog {
     }
 
     /**
-     * 将编队页扫描到的干员列表（1..13 人）精选为 V11 策略 8 槽位，并输出 `SquadSlotPreset[]` JSON：
-     * - `<= 8` 人全量保留，Rust 侧自动封死空槽绝不塞假人；
-     * - `> 8` 人按角色均衡（低费先手/地面阻挡/对空狙击/法伤/治疗/高稀有主力）精选 8 人，
-     *   按当前精英化真实费用降序排列并附带 `portrait_dhash` 供战斗 `t=0` 二分图匹配。
+     * 将编队页扫描到的干员列表（1..13 人）精选为 V12（12 槽）或 V11（8 槽）策略槽位，并输出 `SquadSlotPreset[]` JSON：
+     * - `<= maxSlots` 人全量保留，Rust 侧自动封死空槽绝不塞假人；
+     * - `> maxSlots` 人按角色均衡精选，按当前精英化真实费用降序排列并附带 `portrait_dhash` 供战斗 `t=0` 二分图匹配。
      */
     fun buildSmartSquadPresetsJson(
         context: Context,
         scanned: List<ScannedSquadCard>,
         stageCode: String? = null,
+        maxSlots: Int = 12,
     ): SquadSelectionResult? {
         val loaded = ensureOps(context) ?: return null
         if (scanned.isEmpty()) return null
+        val cap = maxSlots.coerceIn(1, 12)
 
         // 去重同一干员 ID（保留 OCR 置信度更高者）
         val dedup = linkedMapOf<String, ScannedSquadCard>()
@@ -306,10 +309,10 @@ object CombatGameDataCatalog {
         val pool = dedup.values.toList()
         val stageMeta = stageCode?.let { getStageMeta(context, it) }
 
-        val chosen = if (pool.size <= 8) {
+        val chosen = if (pool.size <= cap) {
             pool
         } else {
-            selectBalanced8OfN(pool, stageMeta)
+            selectBalancedKOfN(pool, stageMeta, cap)
         }
 
         // 先对全部扫描到的编队干员（最多 12 人）按费用降序计算真实底栏先验位次 0..N-1，
@@ -419,6 +422,21 @@ object CombatGameDataCatalog {
                     put("skill_range_offsets", encodeOffsets(skillRange))
                 }
                 put("skill_range_all", sk.rangeAll)
+                // V12 组合式机制原语（与 Rust SquadSlotPreset::to_v12_static_feats 100% 对齐）
+                val b = sk.v12Bits
+                put("is_true_damage", (b and (1 shl 0)) != 0)
+                put("is_elemental_damage", (b and (1 shl 1)) != 0)
+                put("has_stun", (b and (1 shl 2)) != 0)
+                put("has_slow_or_bind", (b and (1 shl 3)) != 0)
+                put("has_shift_push_pull", (b and (1 shl 4)) != 0)
+                put("has_def_res_shred", (b and (1 shl 5)) != 0)
+                put("has_ally_buff", (b and (1 shl 6)) != 0)
+                put("has_stealth_or_camo", (b and (1 shl 7)) != 0)
+                put("is_multi_target", ((b and (1 shl 8)) != 0) || sk.isAoe || sk.targetCount >= 2)
+                put("target_count", sk.targetCount.coerceIn(1, 12))
+                put("has_summon_or_token", (b and (1 shl 10)) != 0)
+                put("has_dodge_or_dmg_reduct", (b and (1 shl 11)) != 0)
+                put("has_res_revive_or_undying", (b and (1 shl 12)) != 0)
             }
             arr.put(presetObj)
             names.add("${op.name}(${ph.cost})")
@@ -430,14 +448,15 @@ object CombatGameDataCatalog {
         )
     }
 
-    private fun selectBalanced8OfN(
+    private fun selectBalancedKOfN(
         pool: List<ScannedSquadCard>,
         stageMeta: StageEntry?,
+        cap: Int,
     ): List<ScannedSquadCard> {
         val selected = mutableListOf<ScannedSquadCard>()
         val used = mutableSetOf<String>()
         fun pick(pred: (ScannedSquadCard) -> Boolean, cmp: Comparator<ScannedSquadCard>) {
-            if (selected.size >= 8) return
+            if (selected.size >= cap) return
             val cand = pool.filter { it.op.id !in used && pred(it) }.minWithOrNull(cmp) ?: return
             selected.add(cand)
             used.add(cand.op.id)
@@ -473,10 +492,10 @@ object CombatGameDataCatalog {
         }
         // 7. 第二名近战主力输出/阻挡
         pick({ it.op.pos == "MELEE" && phaseFor(it).blockCnt >= 1 }, byStrongThenLowCost)
-        // 8. 余位按综合战力与合理费用补齐至 8 人
+        // 8. 余位按综合战力与合理费用补齐至 cap 人
         val remaining = pool.filter { it.op.id !in used }.sortedWith(byStrongThenLowCost)
         for (c in remaining) {
-            if (selected.size >= 8) break
+            if (selected.size >= cap) break
             selected.add(c)
             used.add(c.op.id)
         }
@@ -635,6 +654,29 @@ object CombatGameDataCatalog {
                         }
                         list
                     }
+                    val hasTok = o.optBoolean("has_tok", false)
+                    val subProf = o.optString("sub_prof", "")
+                    val v12Bits = if (so.has("v12")) {
+                        so.optInt("v12", 0)
+                    } else {
+                        // 兼容旧版 ops_catalog.json.gz：由 dmgc / cc / rall / has_tok 合成基础 V12 掩码
+                        val dmgc = so.optJSONArray("dmgc")
+                        val cc = so.optInt("cc", 0)
+                        val isAoeLegacy = so.optBoolean("aoe", false)
+                        val isRallLegacy = so.optBoolean("rall", false)
+                        ((if (dmgc != null && dmgc.optInt(2, 0) != 0) 1 shl 0 else 0)
+                            or (if ((dmgc != null && dmgc.optInt(3, 0) != 0) || subProf in setOf("ritualist", "primcaster", "primguard", "primprotector")) 1 shl 1 else 0)
+                            or (if ((cc and 1) != 0) 1 shl 2 else 0)
+                            or (if ((cc and 2) != 0 || subProf == "slower") 1 shl 3 else 0)
+                            or (if ((cc and 4) != 0 || subProf in setOf("pusher", "hookmaster")) 1 shl 4 else 0)
+                            or (if ((cc and 8) != 0 || subProf == "underminer") 1 shl 5 else 0)
+                            or (if (subProf in setOf("bard", "blessing", "craftsman", "instructor", "counsellor")) 1 shl 6 else 0)
+                            or (if (isAoeLegacy) 1 shl 8 else 0)
+                            or (if (isRallLegacy) 1 shl 9 else 0)
+                            or (if (hasTok || subProf in setOf("summoner", "tactician", "traper", "craftsman")) 1 shl 10 else 0)
+                            or (if (subProf == "dollkeeper") 1 shl 12 else 0))
+                    }
+                    val tc = so.optInt("tc", if (so.optBoolean("aoe", false)) 3 else 1).coerceIn(1, 12)
                     skills.add(
                         OpSkill(
                             sid = so.optString("sid", ""),
@@ -664,6 +706,8 @@ object CombatGameDataCatalog {
                             rangeAll = so.optBoolean("rall", false),
                             skillRangeId = so.optString("srid", "").takeIf { it.isNotEmpty() },
                             skillRangeOffsets = sroff,
+                            v12Bits = v12Bits,
+                            targetCount = tc,
                         ),
                     )
                 }
@@ -720,8 +764,8 @@ object CombatGameDataCatalog {
                 val vsArr = s.optJSONArray("vs") ?: continue
                 if (vArr.length() < 3 || vsArr.length() < 3) continue
                 val prvArr = s.optJSONArray("prv")
-                val prv = if (prvArr != null && prvArr.length() == 8) {
-                    DoubleArray(8) { idx -> prvArr.getDouble(idx) }
+                val prv = if (prvArr != null && (prvArr.length() == 8 || prvArr.length() == 16)) {
+                    DoubleArray(prvArr.length()) { idx -> prvArr.getDouble(idx) }
                 } else {
                     null
                 }
