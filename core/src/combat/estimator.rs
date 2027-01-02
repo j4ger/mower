@@ -10,6 +10,8 @@
 
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::combat::backend::{
     quant_dir_bias_u8, CombatModelVersion, V11TensorBatch, V12TensorBatch, V7TensorBatch,
     MAX_SQUAD_SLOTS, V11_DIR_BIAS_FEAT, V11_ENTITY_FEAT, V11_GLOB_FEAT, V11_GRID_CHANNELS,
@@ -19,6 +21,7 @@ use crate::combat::backend::{
     V7_GRID_CHANNELS, V7_GRID_H_PAD, V7_GRID_W_PAD, V7_MASK_TYPES, V7_SQUAD_FEAT, V7_SQUAD_SLOTS,
     V7_TILES_PAD,
 };
+use crate::combat::config::{CombatPolicyConfig, TrialProgress};
 use crate::combat::geometry::{
     dock_slot_box_phys, sanitize_norm, DockSpec, GridSpec, ScreenLayout, TileProjectionTable,
     MAX_PHYS_DOCK_SLOTS,
@@ -124,9 +127,110 @@ pub struct EstimatorStats {
     pub cv2_boss_tiles: u32,
 }
 
+/// 单试次 4 通道空间失败与结果快照（用于 Best-So-Far + Latest 通道分型有界合并，杜绝退化覆写与 OOD 饱和）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrialSpatialSnapshot {
+    pub leak_corridor: [f32; V7_TILES_PAD],
+    pub ally_death_map: [f32; V7_TILES_PAD],
+    pub high_pressure_map: [f32; V7_TILES_PAD],
+    pub deploy_outcome_map: [f32; V7_TILES_PAD],
+    pub leaks: u32,
+    pub kills_ratio: f32,
+    pub op_deaths: u32,
+    pub first_leak_t_s: Option<f32>,
+    pub won: bool,
+}
+
+impl TrialSpatialSnapshot {
+    #[inline]
+    pub fn progress(&self) -> TrialProgress {
+        TrialProgress {
+            won: self.won,
+            leaks: self.leaks,
+            kills_ratio: self.kills_ratio,
+            first_leak_t_s: self.first_leak_t_s,
+            op_deaths: self.op_deaths,
+        }
+    }
+
+    /// 比较两个试次快照作为 Best-So-Far 空间锚点的优劣（漏怪更少 → 击杀比更高 → 阵亡更少 → 首漏更晚）。
+    #[inline]
+    pub fn is_better_anchor_than(&self, other: &Self) -> bool {
+        self.progress().is_better_than(&other.progress())
+    }
+}
+
+/// Try-3+ 反事实因果分支禁手类型（零改 ONNX，直接作用于模型输入掩码 `mask_tile`/`mask_slot`/`mask_type`）。
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CausalBanKind {
+    /// 禁止逻辑槽位 `slot` 部署到 `tiles`（`10×14` 线性格点索引 `r * 14 + c`）。
+    BanDeployTile { slot: u8, tiles: Vec<u16> },
+    /// 禁止部署逻辑槽位 `slot`。
+    BanDeploySlot { slot: u8 },
+    /// 禁止指定动作类型 `act_type_idx`（`0=Deploy, 1=SkillOn, 2=SkillOff, 3=Retreat`）。
+    BanActionType { act_type_idx: u8 },
+}
+
+/// 状态锚定反事实禁手计划（抗真机 `±3s` 时钟漂移，并严格配合 Guardrail #1 掩码向上传播防 NaN）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CausalBanPlan {
+    pub kind: CausalBanKind,
+    pub target_t_s: f32,
+    pub target_kills_ratio: f32,
+    pub t_tol_s: f32,
+    pub kills_tol: f32,
+    pub triggered: bool,
+}
+
+impl CausalBanPlan {
+    /// 判定当前战斗状态 `(elapsed_s, kills_ratio)` 是否落入状态锚定反事实触发窗内。
+    #[inline]
+    pub fn matches_window(&self, elapsed_s: f32, kills_ratio: f32) -> bool {
+        (elapsed_s - self.target_t_s).abs() <= self.t_tol_s
+            && (kills_ratio - self.target_kills_ratio).abs() <= self.kills_tol
+    }
+}
+
+/// 单槽位试次表现摘要（供后续 DraftSkill 换人/换技能归因诊断）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SlotPerfSummary {
+    pub slot: u8,
+    pub op_id: String,
+    pub role: String,
+    pub deployed_s: f32,
+    pub unused_affordable_s: f32,
+    pub died: bool,
+}
+
+/// 结构化单试次结算摘要（融合局内物理裕度与外部结算页星级双确认）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TrialSummary {
+    pub trial_idx: u32,
+    pub squad_fingerprint: u64,
+    pub elapsed_s: f32,
+    pub won: bool,
+    pub settlement_stars: Option<u8>,
+    pub confirmed_leaks: u32,
+    pub op_deaths_count: u32,
+    pub kills_ratio: f32,
+    pub first_leak_t_s: Option<f32>,
+    pub min_deployed_hp_seen: f32,
+    pub min_unblocked_dist_tiles: f32,
+    pub is_clean_three_star: bool,
+    pub slot_perfs: Vec<SlotPerfSummary>,
+}
+
 /// 实时视觉到 V7 / V11 / V12 结构化张量的状态估计器（持有全部预分配缓冲，4 FPS 热循环零堆分配）。
 pub struct BattleStateEstimator {
     model_version: CombatModelVersion,
+    policy_config: CombatPolicyConfig,
+    /// 当前激活编队的确定性 64-bit FNV-1a 指纹（换队/换技能时自动清空跨试次空间记忆与 `trial_idx`）。
+    squad_fingerprint: u64,
+    /// 跨试次空间记忆锚点（Best-So-Far）与最新试次快照（Latest）。
+    anchor_snapshot: Option<TrialSpatialSnapshot>,
+    latest_snapshot: Option<TrialSpatialSnapshot>,
+    /// Try-3+ 掩码注入反事实禁手计划（状态锚定窗内触发 + Guardrail #1 向上传播防 NaN）。
+    causal_ban: Option<CausalBanPlan>,
     preset: Option<StagePreset>,
     static_fields: Option<StageStaticFields>,
     /// 外部编队识别注入的真实干员先验（最多 12 人）；若为 `Some`，在重新加载关卡时保留覆盖并仅重算新地图射程表。
@@ -224,6 +328,22 @@ pub struct BattleStateEstimator {
     last_dp_mutation_ms: u64,
     /// 最近一帧墙钟时间戳（供无显式时间戳的动作回调更新 `last_dp_mutation_ms`）。
     last_frame_ts_ms: u64,
+    /// 未显式调用 `set_wall_time_ms` 时的单调合成墙钟毫秒计数（供离线单测短窗血量骤降计算）。
+    synthetic_wall_ms: u64,
+    /// 已部署槽位最近 4 帧 `(wall_ms, hp_ratio)` 短窗样本环（用于 `max_hp_drop_within_ms(600)` 零测速噪声骤降血检测）。
+    hp_samples: [[Option<(u64, f32)>; 4]; MAX_SQUAD_SLOTS],
+    /// 本试次全过程观测到真实青蓝血条的已部署干员最低血量比例（`None` 表示尚未观测，Clean-3★ Fail-Closed）。
+    min_deployed_hp_seen: Option<f32>,
+    /// 本试次全过程未阻挡敌人距蓝门观测到的最小格距（Clean-3★ 物理裕度判据）。
+    min_unblocked_dist_tiles: f32,
+    /// 本试次首次确认漏怪时刻（游戏秒），用于 Try-3+ 战略回溯窗口 `[max(0, t - 25s), t]`。
+    first_leak_t_s: Option<f32>,
+    /// 本试次已记录友方阵亡总次数。
+    op_deaths_count: u32,
+    /// 各槽位本试次在场时长、费用充足却未部署时长与阵亡标志（供 `TrialSummary` 统计）。
+    op_perf_deployed_s: [f32; MAX_SQUAD_SLOTS],
+    op_perf_unused_affordable_s: [f32; MAX_SQUAD_SLOTS],
+    op_perf_died: [bool; MAX_SQUAD_SLOTS],
     /// 单帧 `>15` 费用跳变的二次确认暂存（需连续 2 帧误差 `<=3.0` 才接受，过滤单帧 OCR 误读）。
     pending_dp_jump: Option<f32>,
     /// 关卡最大目标生命点（源自 `StagePreset.life_points`，默认 3）与防抖确认后的当前剩余生命。
@@ -324,6 +444,11 @@ impl BattleStateEstimator {
         slot_active[..V7_SQUAD_SLOTS].fill(true);
         Self {
             model_version: CombatModelVersion::V7,
+            policy_config: CombatPolicyConfig::default(),
+            squad_fingerprint: 0,
+            anchor_snapshot: None,
+            latest_snapshot: None,
+            causal_ban: None,
             preset: None,
             static_fields: None,
             override_squad_presets: None,
@@ -392,6 +517,15 @@ impl BattleStateEstimator {
             last_dp_ocr_captured_ms: None,
             last_dp_mutation_ms: 0,
             last_frame_ts_ms: 0,
+            synthetic_wall_ms: 0,
+            hp_samples: [[None; 4]; MAX_SQUAD_SLOTS],
+            min_deployed_hp_seen: None,
+            min_unblocked_dist_tiles: f32::INFINITY,
+            first_leak_t_s: None,
+            op_deaths_count: 0,
+            op_perf_deployed_s: [0.0; MAX_SQUAD_SLOTS],
+            op_perf_unused_affordable_s: [0.0; MAX_SQUAD_SLOTS],
+            op_perf_died: [false; MAX_SQUAD_SLOTS],
             pending_dp_jump: None,
             max_life: 3,
             confirmed_life: 3,
@@ -479,6 +613,241 @@ impl BattleStateEstimator {
         self.model_version
     }
 
+    /// 设置策略物理门控配置（由 `CombatSession` 透传或离线测试自定义）。
+    #[inline]
+    pub fn set_policy_config(&mut self, cfg: CombatPolicyConfig) {
+        self.policy_config = cfg;
+    }
+
+    #[inline]
+    pub fn policy_config(&self) -> &CombatPolicyConfig {
+        &self.policy_config
+    }
+
+    /// 安装或清空 Try-3+ 掩码注入反事实禁手计划（`None` 清空）。
+    #[inline]
+    pub fn set_causal_ban(&mut self, plan: Option<CausalBanPlan>) {
+        self.causal_ban = plan;
+    }
+
+    #[inline]
+    pub fn causal_ban(&self) -> Option<&CausalBanPlan> {
+        self.causal_ban.as_ref()
+    }
+
+    #[inline]
+    pub fn anchor_snapshot(&self) -> Option<&TrialSpatialSnapshot> {
+        self.anchor_snapshot.as_ref()
+    }
+
+    #[inline]
+    pub fn latest_snapshot(&self) -> Option<&TrialSpatialSnapshot> {
+        self.latest_snapshot.as_ref()
+    }
+
+    #[inline]
+    pub fn squad_fingerprint(&self) -> u64 {
+        self.squad_fingerprint
+    }
+
+    #[inline]
+    pub fn trial_idx(&self) -> u32 {
+        self.trial_idx
+    }
+
+    #[inline]
+    pub fn elapsed_s(&self) -> f32 {
+        self.elapsed_s
+    }
+
+    #[inline]
+    pub fn first_leak_t_s(&self) -> Option<f32> {
+        self.first_leak_t_s
+    }
+
+    #[inline]
+    pub fn kills_ratio(&self) -> f32 {
+        self.hud_glob_ratios().1
+    }
+
+    /// 构造本试次结构化结算摘要，结合结算页星级探针结果与全试次物理裕度判定 Clean-3★。
+    /// 若本试次未观测到任何真实青蓝血条（`min_deployed_hp_seen == None`），按 `0.0` Fail-Closed，绝不盲放单局直通。
+    pub fn build_trial_summary(
+        &self,
+        settlement_stars: Option<u8>,
+        cfg: &CombatPolicyConfig,
+    ) -> TrialSummary {
+        let kills_ratio = self.hud_glob_ratios().1;
+        let min_hp = self.min_deployed_hp_seen.unwrap_or(0.0);
+        let min_unblocked_dist_finite = if self.min_unblocked_dist_tiles.is_finite() {
+            self.min_unblocked_dist_tiles
+        } else {
+            99.0
+        };
+        let is_clean_three_star = settlement_stars == Some(3)
+            && self.confirmed_leaks == 0
+            && self.op_deaths_count == 0
+            && min_hp >= cfg.clean_3s_min_hp
+            && min_unblocked_dist_finite >= cfg.clean_3s_min_unblocked_dist;
+
+        let model_slots = self.model_version.max_squad_slots();
+        let mut slot_perfs = Vec::with_capacity(model_slots);
+        for k in 0..model_slots {
+            if !self.slot_active[k] {
+                continue;
+            }
+            let (op_id, role) = self
+                .squad_presets
+                .get(k)
+                .map(|op| (op.op_id.clone(), op.role.clone()))
+                .unwrap_or_default();
+            slot_perfs.push(SlotPerfSummary {
+                slot: k as u8,
+                op_id,
+                role,
+                deployed_s: self.op_perf_deployed_s[k],
+                unused_affordable_s: self.op_perf_unused_affordable_s[k],
+                died: self.op_perf_died[k],
+            });
+        }
+
+        TrialSummary {
+            trial_idx: self.trial_idx,
+            squad_fingerprint: self.squad_fingerprint,
+            elapsed_s: self.elapsed_s,
+            won: self.last_trial_won,
+            settlement_stars,
+            confirmed_leaks: self.confirmed_leaks,
+            op_deaths_count: self.op_deaths_count,
+            kills_ratio,
+            first_leak_t_s: self.first_leak_t_s,
+            min_deployed_hp_seen: min_hp,
+            min_unblocked_dist_tiles: min_unblocked_dist_finite,
+            is_clean_three_star,
+            slot_perfs,
+        }
+    }
+
+    /// 清空全部跨试次空间记忆、锚点、历史事件、因果禁手与试次计数（换队或全量重置时调用）。
+    fn clear_cross_trial_memory(&mut self) {
+        self.anchor_snapshot = None;
+        self.latest_snapshot = None;
+        self.causal_ban = None;
+        self.visual_events.clear();
+        self.trial_idx = 0;
+        self.prev_fail_heatmap.fill(0.0);
+        self.prev_trial_end_s = 0.0;
+        self.prev_win = 0.0;
+        self.prev_leaks_norm = 0.0;
+        self.prev_kills_ratio = 0.0;
+        self.prev_leak_corridor.fill(0.0);
+        self.prev_ally_death_map.fill(0.0);
+        self.prev_high_pressure_map.fill(0.0);
+        self.prev_deploy_outcome_map.fill(0.0);
+    }
+
+    /// 基于当前激活槽位的身份、费用、射程及全部技能/机制参数计算确定性 64-bit FNV-1a 编队指纹
+    /// （单人同干员换技能 S1↔S2↔S3 亦必改变指纹并自动清空旧队伍空间记忆）。
+    fn compute_squad_fingerprint(&self) -> u64 {
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(FNV_PRIME);
+            }
+        };
+        let quant_i32 = |v: f32, scale: f32| -> i32 {
+            if v.is_finite() {
+                (v * scale).round() as i32
+            } else {
+                0
+            }
+        };
+
+        let model_slots = self.model_version.max_squad_slots();
+        let mut h = FNV_OFFSET;
+        let mut any_active = false;
+        for k in 0..model_slots {
+            if !self.slot_active[k] {
+                continue;
+            }
+            let Some(op) = self.squad_presets.get(k) else {
+                continue;
+            };
+            any_active = true;
+            mix(&mut h, &[k as u8]);
+            let id_bytes = if !op.op_id.trim().is_empty() {
+                op.op_id.trim().as_bytes()
+            } else {
+                op.role.trim().as_bytes()
+            };
+            mix(&mut h, id_bytes);
+            mix(&mut h, &[0xff]);
+            // 费用四舍五入至整数后再哈希，避免 t=0 OCR 潜能微调误判为更换编队
+            let cost_u16 = op.cost.max(0.0).round() as u16;
+            mix(&mut h, &cost_u16.to_le_bytes());
+            mix(&mut h, &quant_i32(op.init_sp, 10.0).to_le_bytes());
+            mix(&mut h, &quant_i32(op.skill_cost, 10.0).to_le_bytes());
+            mix(&mut h, &quant_i32(op.skill_duration, 10.0).to_le_bytes());
+            mix(&mut h, &quant_i32(op.skill_dps_mult, 100.0).to_le_bytes());
+            mix(
+                &mut h,
+                &[
+                    op.target_count,
+                    u8::from(op.is_manual),
+                    u8::from(op.is_melee),
+                    u8::from(op.is_ranged),
+                    u8::from(op.skill_range_all),
+                    u8::from(op.is_auto),
+                    u8::from(op.is_forever),
+                    u8::from(op.is_ammo),
+                    u8::from(op.sp_type_time),
+                    u8::from(op.sp_type_attack),
+                    u8::from(op.sp_type_hurt),
+                    u8::from(op.can_stop),
+                    u8::from(op.can_hit_air),
+                    u8::from(op.is_aoe),
+                    u8::from(op.is_arts),
+                    u8::from(op.drops_block_on_skill),
+                    u8::from(op.has_heal_skill_or_trait),
+                    u8::from(op.adds_def_or_block),
+                    u8::from(op.has_self_shield_or_invuln),
+                    u8::from(op.skill_expands_range),
+                    u8::from(op.is_true_damage),
+                    u8::from(op.is_elemental_damage),
+                    u8::from(op.has_stun),
+                    u8::from(op.has_slow_or_bind),
+                    u8::from(op.has_shift_push_pull),
+                    u8::from(op.has_def_res_shred),
+                    u8::from(op.has_ally_buff),
+                    u8::from(op.has_stealth_or_camo),
+                    u8::from(op.is_multi_target),
+                    u8::from(op.has_summon_or_token),
+                    u8::from(op.has_dodge_or_dmg_reduct),
+                    u8::from(op.has_res_revive_or_undying),
+                ],
+            );
+            mix(&mut h, &(op.range_offsets.len() as u16).to_le_bytes());
+            for &[dx, dy] in &op.range_offsets {
+                mix(&mut h, &[dx as u8, dy as u8]);
+            }
+            if let Some(ref sr) = op.skill_range_offsets {
+                mix(&mut h, &(sr.len() as u16).to_le_bytes());
+                for &[dx, dy] in sr {
+                    mix(&mut h, &[dx as u8, dy as u8]);
+                }
+            }
+        }
+        if !any_active {
+            0
+        } else if h == 0 {
+            1
+        } else {
+            h
+        }
+    }
+
     #[inline]
     pub fn has_stage_preset(&self) -> bool {
         self.preset.is_some()
@@ -523,7 +892,10 @@ impl BattleStateEstimator {
     }
 
     /// 注入外部编队识别得到的真实干员先验（最多 12 人，V7/V11 自动取前 8 人），跨关卡加载持久保留。
+    /// 若新编队的确定性 64-bit 指纹与旧编队不同，自动清空跨试次空间记忆、锚点、因果禁手与 `trial_idx`，
+    /// 防止旧队伍的失败热力图误导新队伍。
     pub fn set_squad_presets(&mut self, presets: Vec<SquadSlotPreset>) {
+        let old_fp = self.squad_fingerprint;
         let clamped: Vec<SquadSlotPreset> = presets.into_iter().take(MAX_SQUAD_SLOTS).collect();
         self.override_squad_presets = Some(clamped);
         self.dock_ref_hashes.fill(None);
@@ -537,7 +909,11 @@ impl BattleStateEstimator {
         self.slot_crown_streak.fill(0);
         self.slot_radial_backoff_until_ms.fill(0);
         self.rebuild_squad_and_reach();
-        if self.preset.is_some() {
+        if old_fp != 0 && self.squad_fingerprint != old_fp {
+            // 换队/换技能时全量复位（清空 cur_*、prev_*、锚点、漏怪/时长/基线与因果禁手），
+            // 杜绝旧队伍残留的 cur_* 在后续 begin_next_trial() 晋升污染新队伍的 prev_*！
+            self.reset();
+        } else if self.preset.is_some() {
             self.seed_static_tensors();
         }
     }
@@ -670,8 +1046,65 @@ impl BattleStateEstimator {
     pub fn set_wall_time_ms(&mut self, now_ms: u64) {
         if now_ms < self.last_frame_ts_ms {
             self.slot_radial_backoff_until_ms.fill(0);
+            self.hp_samples = [[None; 4]; MAX_SQUAD_SLOTS];
         }
         self.last_frame_ts_ms = now_ms;
+        self.synthetic_wall_ms = now_ms;
+    }
+
+    #[inline]
+    fn effective_wall_ms(&self) -> u64 {
+        if self.last_frame_ts_ms > 0 {
+            self.last_frame_ts_ms
+        } else {
+            self.synthetic_wall_ms
+        }
+    }
+
+    /// 记录单槽位在 `now_ms` 时刻的已平滑血量样本（零堆分配固定 4 槽滑动窗口，供短窗骤降血线危机门控查询）。
+    pub fn record_slot_hp_sample(&mut self, slot: usize, now_ms: u64, hp: f32) {
+        if slot >= MAX_SQUAD_SLOTS || !hp.is_finite() {
+            return;
+        }
+        let clamped_hp = hp.clamp(0.0, 1.0);
+        let row = &mut self.hp_samples[slot];
+        for i in 0..4 {
+            if row[i].is_none() {
+                row[i] = Some((now_ms, clamped_hp));
+                return;
+            }
+        }
+        row[0] = row[1];
+        row[1] = row[2];
+        row[2] = row[3];
+        row[3] = Some((now_ms, clamped_hp));
+    }
+
+    /// 计算槽位 `slot` 在最近 `window_ms`（如 600ms）内的最大相对血量跌幅（占最大生命比例 `[0.0, 1.0]`）。
+    pub fn max_hp_drop_within_ms(&self, slot: usize, now_ms: u64, window_ms: u64) -> f32 {
+        if slot >= MAX_SQUAD_SLOTS {
+            return 0.0;
+        }
+        let row = &self.hp_samples[slot];
+        let mut latest: Option<(u64, f32)> = None;
+        for sample in row.iter().flatten() {
+            if sample.0 <= now_ms && latest.map_or(true, |cur| sample.0 >= cur.0) {
+                latest = Some(*sample);
+            }
+        }
+        let Some((t_latest, hp_latest)) = latest else {
+            return 0.0;
+        };
+        if now_ms.saturating_sub(t_latest) > window_ms {
+            return 0.0;
+        }
+        let mut max_prior = hp_latest;
+        for &(t, hp) in row.iter().flatten() {
+            if t <= t_latest && t_latest.saturating_sub(t) <= window_ms && hp > max_prior {
+                max_prior = hp;
+            }
+        }
+        (max_prior - hp_latest).max(0.0)
     }
 
     /// 记录某槽位轮盘（技能/撤退）闭环视觉探测失误，施加 `backoff_ms`（如 3000ms）退避冷却。
@@ -812,6 +1245,9 @@ impl BattleStateEstimator {
 
     /// 将确认漏怪归因到距离最近检出敌人最近的蓝门 `tile_end`（无最近敌人时回退首个蓝门）并写入事件银行与 V13 漏怪走廊快照。
     fn push_leak_event(&mut self, drop_amt: u32) {
+        if self.first_leak_t_s.is_none() {
+            self.first_leak_t_s = Some(self.elapsed_s);
+        }
         let (leak_r, leak_c) = self.resolve_leak_tile();
         // 同步更新 V13 `cur_leak_corridor`（高斯 `exp(-d²/2)`，`d² <= 4`，上限 2.0，对齐 `sim_worker_v13.mjs:1214-1226`）
         if let Some(fields) = &self.static_fields {
@@ -970,6 +1406,7 @@ impl BattleStateEstimator {
         }
 
         self.squad_presets = squad_presets;
+        self.squad_fingerprint = self.compute_squad_fingerprint();
         self.rebuild_reach_only();
     }
 
@@ -1404,6 +1841,7 @@ impl BattleStateEstimator {
             self.slot_hp_ring[s].reset();
             self.slot_hp_ring_tile[s] = None;
             self.prev_slot_hp[s] = None;
+            self.hp_samples[s] = [None; 4];
             self.slot_last_ranged_hit_s[s] = None;
             self.slot_crown_streak[s] = 0;
             self.slot_radial_backoff_until_ms[s] = 0;
@@ -1435,6 +1873,7 @@ impl BattleStateEstimator {
             self.slot_hp_ring[s].reset();
             self.slot_hp_ring_tile[s] = None;
             self.prev_slot_hp[s] = None;
+            self.hp_samples[s] = [None; 4];
             self.slot_last_ranged_hit_s[s] = None;
             self.slot_crown_streak[s] = 0;
             self.slot_radial_backoff_until_ms[s] = 0;
@@ -1468,6 +1907,7 @@ impl BattleStateEstimator {
 
     /// 记录友方干员阵亡事件到事件银行与 V13 阵亡热力/部署结果图（供同局与跨试次 Try-2 记忆）。
     pub fn record_op_died(&mut self, row: u8, col: u8) {
+        self.op_deaths_count = self.op_deaths_count.saturating_add(1);
         for s in 0..MAX_SQUAD_SLOTS {
             if let Some(u) = self.deployed_slots_obs[s] {
                 if u.row == row && u.col == col {
@@ -1475,7 +1915,9 @@ impl BattleStateEstimator {
                     self.slot_hp_ring[s].reset();
                     self.slot_hp_ring_tile[s] = None;
                     self.prev_slot_hp[s] = None;
+                    self.hp_samples[s] = [None; 4];
                     self.slot_last_ranged_hit_s[s] = None;
+                    self.op_perf_died[s] = true;
                 }
             }
         }
@@ -1526,9 +1968,11 @@ impl BattleStateEstimator {
             self.slot_hp_ring[s].reset();
             self.slot_hp_ring_tile[s] = None;
             self.prev_slot_hp[s] = None;
+            self.hp_samples[s] = [None; 4];
             self.slot_last_ranged_hit_s[s] = None;
             self.slot_crown_streak[s] = 0;
             self.slot_radial_backoff_until_ms[s] = 0;
+            self.op_perf_died[s] = true;
         }
         self.record_op_died(row, col);
     }
@@ -1545,6 +1989,8 @@ impl BattleStateEstimator {
     pub fn reset_for_trial_mode(&mut self, clear_events: bool, promote_trial: bool) {
         let ended_at = self.elapsed_s;
         let ended_leaks = self.confirmed_leaks;
+        let ended_op_deaths = self.op_deaths_count;
+        let ended_first_leak_t_s = self.first_leak_t_s;
         let ended_max_life = self.max_life.max(1);
         let ended_kills_ratio = if self.ocr_total_enemies > 0 {
             (self.ocr_kills as f32 / self.ocr_total_enemies as f32).clamp(0.0, 1.0)
@@ -1598,6 +2044,7 @@ impl BattleStateEstimator {
         self.slot_hp_ring.fill(HpMedianRing::default());
         self.slot_hp_ring_tile.fill(None);
         self.prev_slot_hp.fill(None);
+        self.hp_samples = [[None; 4]; MAX_SQUAD_SLOTS];
         self.slot_last_ranged_hit_s.fill(None);
         self.recent_ranged_hit_tiles.fill(None);
         self.slot_retreat_or_death_s.fill(None);
@@ -1619,29 +2066,31 @@ impl BattleStateEstimator {
             self.ocr_kills = 0;
             self.ocr_total_enemies = 0;
             self.elapsed_s = 0.0;
+            self.first_leak_t_s = None;
+            self.op_deaths_count = 0;
+            self.min_deployed_hp_seen = None;
+            self.min_unblocked_dist_tiles = f32::INFINITY;
+            self.op_perf_deployed_s.fill(0.0);
+            self.op_perf_unused_affordable_s.fill(0.0);
+            self.op_perf_died.fill(false);
         }
 
         if clear_events {
-            self.visual_events.clear();
-            self.trial_idx = 0;
-            self.prev_fail_heatmap.fill(0.0);
-            self.prev_trial_end_s = 0.0;
-            self.prev_win = 0.0;
-            self.prev_leaks_norm = 0.0;
-            self.prev_kills_ratio = 0.0;
-            self.prev_leak_corridor.fill(0.0);
-            self.prev_ally_death_map.fill(0.0);
-            self.prev_high_pressure_map.fill(0.0);
-            self.prev_deploy_outcome_map.fill(0.0);
+            self.clear_cross_trial_memory();
             self.cur_leak_corridor.fill(0.0);
             self.cur_ally_death_map.fill(0.0);
             self.cur_high_pressure_map.fill(0.0);
             self.cur_deploy_outcome_map.fill(0.0);
         } else if promote_trial {
-            // 跨试次保留 Try-1 事件并构建 V11 高斯失败热力图（exp(-d²/2), d²<=6）及 V13 4 通道空间失败快照（grid[44..47]）
+            // 跨试次保留历史事件并按通道分型合并 `(Best-So-Far, Latest)` 至 V13 4 通道空间失败快照（grid[44..47]）
             self.trial_idx = self.trial_idx.saturating_add(1);
+            // 已在上一试次触发消费过的因果禁手自动清零，避免旧禁手残留；刚武装未触发的新禁手保留至本试次生效
+            if self.causal_ban.as_ref().is_some_and(|p| p.triggered) {
+                self.causal_ban = None;
+            }
             let has_cur_spatial = ended_at > 0.0
                 || ended_leaks > 0
+                || ended_op_deaths > 0
                 || ended_had_frames
                 || self.cur_leak_corridor.iter().any(|&v| v != 0.0)
                 || self.cur_ally_death_map.iter().any(|&v| v != 0.0)
@@ -1652,10 +2101,51 @@ impl BattleStateEstimator {
                 self.prev_win = if ended_won { 1.0 } else { 0.0 };
                 self.prev_leaks_norm = (ended_leaks as f32 / ended_max_life as f32).clamp(0.0, 1.0);
                 self.prev_kills_ratio = ended_kills_ratio;
-                self.prev_leak_corridor.copy_from_slice(&self.cur_leak_corridor);
-                self.prev_ally_death_map.copy_from_slice(&self.cur_ally_death_map);
-                self.prev_high_pressure_map.copy_from_slice(&self.cur_high_pressure_map);
-                self.prev_deploy_outcome_map.copy_from_slice(&self.cur_deploy_outcome_map);
+
+                let cur_snap = TrialSpatialSnapshot {
+                    leak_corridor: self.cur_leak_corridor,
+                    ally_death_map: self.cur_ally_death_map,
+                    high_pressure_map: self.cur_high_pressure_map,
+                    deploy_outcome_map: self.cur_deploy_outcome_map,
+                    leaks: ended_leaks,
+                    kills_ratio: ended_kills_ratio,
+                    op_deaths: ended_op_deaths,
+                    first_leak_t_s: ended_first_leak_t_s,
+                    won: ended_won,
+                };
+                // 更新 Best-So-Far 锚点（仅当尚无锚点或本试次严格更优时替换，防止后续退化冲毁最优先验）
+                let update_anchor = match &self.anchor_snapshot {
+                    None => true,
+                    Some(anchor) => cur_snap.is_better_anchor_than(anchor),
+                };
+                if update_anchor {
+                    self.anchor_snapshot = Some(cur_snap.clone());
+                }
+                self.latest_snapshot = Some(cur_snap);
+
+                if let Some(latest) = &self.latest_snapshot {
+                    let anchor = self.anchor_snapshot.as_ref().unwrap_or(latest);
+                    for i in 0..V7_TILES_PAD {
+                        // ch44/45: Best-So-Far ∪ Latest，严格保持原生 [0.0, 2.0] 幅值
+                        self.prev_leak_corridor[i] = anchor.leak_corridor[i]
+                            .max(latest.leak_corridor[i])
+                            .clamp(0.0, 2.0);
+                        self.prev_ally_death_map[i] = anchor.ally_death_map[i]
+                            .max(latest.ally_death_map[i])
+                            .clamp(0.0, 2.0);
+                        // ch46: high_pressure_map 严格仅取 Latest 单试次（100% 对齐 V13 训练分布）
+                        self.prev_high_pressure_map[i] =
+                            latest.high_pressure_map[i].clamp(0.0, 2.0);
+                        // ch47: deploy_outcome_map 阵亡优先有符号合并（绝不以 .max() 擦除 -1.0 阵亡格）
+                        let a = anchor.deploy_outcome_map[i];
+                        let b = latest.deploy_outcome_map[i];
+                        self.prev_deploy_outcome_map[i] = if a < 0.0 || b < 0.0 {
+                            -1.0
+                        } else {
+                            a.max(b).min(1.0)
+                        };
+                    }
+                }
                 self.cur_leak_corridor.fill(0.0);
                 self.cur_ally_death_map.fill(0.0);
                 self.cur_high_pressure_map.fill(0.0);
@@ -1970,7 +2460,7 @@ impl BattleStateEstimator {
         )
     }
 
-    /// 扩展视觉估计入口：支持 `build_if_crisis == true` 时在 4 FPS 视觉更新后立即评估 `is_crisis()`，
+    /// 扩展视觉估计入口：支持 `build_if_crisis == true` 时在 4 FPS 视觉更新后立即评估因果安全危机门控，
     /// 仅当命中危机条件时原地组装张量批供半步冻结 `h_mem` 前瞻推理使用（零额外分配）。
     #[allow(clippy::too_many_arguments)]
     pub fn update_from_frame_with_vision_and_crisis(
@@ -1988,6 +2478,48 @@ impl BattleStateEstimator {
         deploy_cooldown_mask: &[bool],
         build_tensors: bool,
         build_if_crisis: bool,
+        vision: Option<&CombatVisionFrame>,
+    ) -> CombatObsView<'_> {
+        let cfg = self.policy_config.clone();
+        self.update_from_frame_with_vision_and_crisis_alert(
+            rgba,
+            width,
+            height,
+            stride_bytes,
+            layout,
+            dock,
+            dt_s,
+            ocr_dp,
+            tracked_deployed,
+            pending_deploy_slot,
+            deploy_cooldown_mask,
+            build_tensors,
+            build_if_crisis,
+            &cfg,
+            false,
+            vision,
+        )
+    }
+
+    /// 完整危机门控视觉估计入口：支持传入策略物理配置 `policy_cfg` 与一步后置价值锁存 `high_alert`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_from_frame_with_vision_and_crisis_alert(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        stride_bytes: usize,
+        layout: &ScreenLayout,
+        dock: &DockSpec,
+        dt_s: f32,
+        ocr_dp: Option<f32>,
+        tracked_deployed: &[Option<TrackedDeploy>],
+        pending_deploy_slot: Option<u8>,
+        deploy_cooldown_mask: &[bool],
+        build_tensors: bool,
+        build_if_crisis: bool,
+        policy_cfg: &CombatPolicyConfig,
+        high_alert: bool,
         vision: Option<&CombatVisionFrame>,
     ) -> CombatObsView<'_> {
         if width == 0 || height == 0 || stride_bytes < (width as usize) * 4 {
@@ -2079,6 +2611,12 @@ impl BattleStateEstimator {
         };
 
         // 2) 更新游戏时钟与实时费用（全部物理积分统一使用 dt_game_s；优先采用外部注入 OCR 费用）
+        if self.last_frame_ts_ms == 0 {
+            self.synthetic_wall_ms = self
+                .synthetic_wall_ms
+                .saturating_add((dt_wall_s * 1000.0).round() as u64);
+        }
+        let eff_wall_ms = self.effective_wall_ms();
         self.elapsed_s = (self.elapsed_s + dt_game_s).min(600.0);
         if let Some(dp) = ocr_dp.filter(|v| v.is_finite()) {
             self.dp_est = dp.clamp(0.0, 99.0);
@@ -2113,6 +2651,20 @@ impl BattleStateEstimator {
                     self.deployed_slots_obs[k] = Some(*unit);
                     deployed_count += 1;
                 }
+            }
+        }
+        // 累计单槽位在场时长与“有费未下场”闲置时长（供 TrialSummary 与 DraftSkill 归因）
+        for k in 0..model_slots {
+            if !self.slot_active[k] {
+                continue;
+            }
+            if self.deployed_slots_obs[k].is_some() {
+                self.op_perf_deployed_s[k] += dt_game_s;
+            } else if pending_deploy_slot != Some(k as u8)
+                && self.slot_retreat_or_death_s[k].is_none()
+                && self.dp_est >= self.effective_deploy_cost(k)
+            {
+                self.op_perf_unused_affordable_s[k] += dt_game_s;
             }
         }
 
@@ -2900,6 +3452,7 @@ impl BattleStateEstimator {
                     self.slot_hp_ring[k].reset();
                     self.slot_hp_ring_tile[k] = None;
                     self.prev_slot_hp[k] = None;
+                    self.hp_samples[k] = [None; 4];
                     continue;
                 };
                 let ur = unit.row as usize;
@@ -2910,10 +3463,20 @@ impl BattleStateEstimator {
                     self.slot_hp_ring[k].reset();
                     self.slot_hp_ring_tile[k] = Some(coord);
                     self.prev_slot_hp[k] = None;
+                    self.hp_samples[k] = [None; 4];
                 }
                 let raw_hp = self.ally_hp[p_idx].clamp(0.0, 1.0);
                 let cur_hp = self.slot_hp_ring[k].push_and_median(raw_hp);
                 self.ally_hp[p_idx] = cur_hp;
+                if cur_hp > 0.0 {
+                    self.record_slot_hp_sample(k, eff_wall_ms, cur_hp);
+                    if self.last_tile_cyan_hits[p_idx] >= 1 {
+                        self.min_deployed_hp_seen = Some(
+                            self.min_deployed_hp_seen
+                                .map_or(cur_hp, |prev| prev.min(cur_hp)),
+                        );
+                    }
+                }
                 self.ally_injured[p_idx] = if tile_unhealable[p_idx] {
                     0.0
                 } else {
@@ -2961,10 +3524,19 @@ impl BattleStateEstimator {
                 }
                 self.prev_slot_hp[k] = Some(cur_hp);
             }
+            // 更新全试次未阻挡敌人距蓝门最小格距裕度（用于 Clean-3★ 物理裕度判据）
+            let (cur_min_unblocked, _) = self.crisis_metrics();
+            if cur_min_unblocked.is_finite() {
+                self.min_unblocked_dist_tiles =
+                    self.min_unblocked_dist_tiles.min(cur_min_unblocked);
+            }
         }
 
         // V11/V12/V13 1 Hz 门控的中间帧：已完成全部 4 FPS 视觉采样与探针更新，非危机前瞻时直接跳过张量构建
-        if !build_tensors && !(build_if_crisis && self.is_crisis()) {
+        if !build_tensors
+            && !(build_if_crisis
+                && self.is_crisis_with_config(eff_wall_ms, policy_cfg, high_alert))
+        {
             return CombatObsView::None;
         }
 
@@ -4361,6 +4933,58 @@ impl BattleStateEstimator {
             self.v12_batch.squad[d_off + 13] = under_ranged_fire;
         }
 
+        // 4.5) Try-3+ 掩码注入反事实因果分支 + Guardrail #1 向上传播（杜绝全 -inf softmax NaN）
+        let (life_ratio, kills_ratio, leaks_ratio, rem_wave_ratio) = self.hud_glob_ratios();
+        if let Some(plan) = self.causal_ban.as_mut() {
+            if plan.matches_window(self.elapsed_s, kills_ratio) {
+                plan.triggered = true;
+                match &plan.kind {
+                    CausalBanKind::BanDeployTile { slot, tiles } => {
+                        let s = *slot as usize;
+                        if s < V12_SQUAD_SLOTS {
+                            let tile_base = s * V7_TILES_PAD;
+                            for &tid in tiles {
+                                let t_idx = tid as usize;
+                                if t_idx < V7_TILES_PAD {
+                                    self.v12_batch.mask_tile[tile_base + t_idx] = 0.0;
+                                }
+                            }
+                        }
+                    }
+                    CausalBanKind::BanDeploySlot { slot } => {
+                        let s = *slot as usize;
+                        if s < V12_SQUAD_SLOTS {
+                            self.v12_batch.mask_slot[0 * V12_SQUAD_SLOTS + s] = 0.0;
+                            let tile_base = s * V7_TILES_PAD;
+                            self.v12_batch.mask_tile[tile_base..tile_base + V7_TILES_PAD]
+                                .fill(0.0);
+                        }
+                    }
+                    CausalBanKind::BanActionType { act_type_idx } => {
+                        let t = *act_type_idx as usize;
+                        if t < V7_MASK_TYPES {
+                            for k in 0..V12_SQUAD_SLOTS {
+                                self.v12_batch.mask_slot[t * V12_SQUAD_SLOTS + k] = 0.0;
+                            }
+                            if t == 0 {
+                                self.v12_batch.mask_tile.fill(0.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Guardrail #1 强制向上传播：任一槽位 mask_tile 全 0 -> 清零 mask_slot[Deploy, slot]；
+        // 任一动作类型 mask_slot 全 0 -> 清零 mask_type[act_type]（Wait 恒合法，ONNX 零 NaN 风险）。
+        for k in 0..V12_SQUAD_SLOTS {
+            let tile_base = k * V7_TILES_PAD;
+            let any_tile = self.v12_batch.mask_tile[tile_base..tile_base + V7_TILES_PAD]
+                .iter()
+                .any(|&v| v > 0.5);
+            if !any_tile {
+                self.v12_batch.mask_slot[0 * V12_SQUAD_SLOTS + k] = 0.0;
+            }
+        }
         for t in 0..V7_MASK_TYPES {
             let any = (0..V12_SQUAD_SLOTS)
                 .any(|k| self.v12_batch.mask_slot[t * V12_SQUAD_SLOTS + k] > 0.5);
@@ -4368,7 +4992,6 @@ impl BattleStateEstimator {
         }
 
         // 5) 填充 glob[1, 36]（glob[9..10] 按 /12.0，glob[19]=1.0 visionCoarse，glob[20..36]=16D stage_preview）
-        let (life_ratio, kills_ratio, leaks_ratio, rem_wave_ratio) = self.hud_glob_ratios();
         self.v12_batch.glob.fill(0.0);
         self.v12_batch.glob[0] = (self.dp_est / 99.0).clamp(0.0, 1.0);
         self.v12_batch.glob[1] = dp_rate_per_sec.clamp(0.0, 1.0);
@@ -4765,11 +5388,59 @@ impl BattleStateEstimator {
         (min_unblocked_dist, min_ally_hp_ratio)
     }
 
-    /// 战局危机判定（只读、零堆分配）：未阻挡敌人距蓝门 `<= 3.0` 格，或已部署友方存在残血（`< 35%`）。
+    /// 因果安全零 ONNX 危机判定（只读、零堆分配）：
+    /// 1. 一步后置价值骤降锁存 `high_alert == true`（由上个常规 1 Hz 步置位，无因果倒置）；
+    /// 2. 未阻挡敌人距蓝门 `<= cfg.crisis_dist_threshold_tiles(detected_speed_x)`（保守高速敌物理 ETA）；
+    /// 3. 任意已部署干员 0.5s 短窗血量骤降 `>= cfg.burst_hp_drop_threshold` 或跌破职业安全底线
+    ///    （重装 `0.30` / 近战 `0.40` / 高台远程 `0.55`）。
+    pub fn is_crisis_with_config(
+        &self,
+        now_ms: u64,
+        cfg: &CombatPolicyConfig,
+        high_alert: bool,
+    ) -> bool {
+        if high_alert {
+            return true;
+        }
+        let (min_unblocked_dist, _) = self.crisis_metrics();
+        let dist_thresh = cfg.crisis_dist_threshold_tiles(self.detected_speed_x.max(1) as f32);
+        if min_unblocked_dist <= dist_thresh {
+            return true;
+        }
+        let model_slots = self.model_version.max_squad_slots();
+        for k in 0..model_slots {
+            let Some(unit) = self.deployed_slots_obs[k] else {
+                continue;
+            };
+            if self.max_hp_drop_within_ms(k, now_ms, cfg.burst_hp_window_ms)
+                >= cfg.burst_hp_drop_threshold
+            {
+                return true;
+            }
+            let p_idx = (unit.row as usize) * V7_GRID_W_PAD + (unit.col as usize);
+            if p_idx < V7_TILES_PAD {
+                let hp = self.ally_hp[p_idx];
+                if hp > 0.0 {
+                    let (is_defender, is_ranged) =
+                        self.squad_presets.get(k).map_or((false, false), |op| {
+                            let is_def = !op.is_ranged
+                                && (op.block_cnt >= 3.0
+                                    || op.role.eq_ignore_ascii_case("defender"));
+                            (is_def, op.is_ranged)
+                        });
+                    if hp < cfg.role_hp_floor(is_defender, is_ranged) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// 战局危机判定兼容入口（按当前 `policy_config` 与有效墙钟执行因果安全零 ONNX 门控）。
     #[inline]
     pub fn is_crisis(&self) -> bool {
-        let (min_unblocked_dist, min_ally_hp) = self.crisis_metrics();
-        min_unblocked_dist <= 3.0 || (min_ally_hp > 0.0 && min_ally_hp < 0.35)
+        self.is_crisis_with_config(self.effective_wall_ms(), &self.policy_config, false)
     }
 
     /// 汇总供 V7/V11 `glob[2..=4]` 与 `glob[8]` 使用的实时目标生命、击杀进度、漏怪比例与剩余波次比例。
@@ -8808,6 +9479,477 @@ mod tests {
         assert_eq!(
             est.confirmed_leaks, 3,
             "clean 2-frame debounced defeat (confirmed_life == 0) must NOT add a phantom 4th leak"
+        );
+    }
+
+    #[test]
+    fn phase_a_channel_typed_spatial_memory_preserves_negative_deaths_scale_and_best_anchor() {
+        let preset_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../android/app/src/main/assets/combat/stages/1-7.json");
+        let preset_json = std::fs::read_to_string(preset_path).unwrap();
+
+        let mut est = BattleStateEstimator::new();
+        est.set_model_version(CombatModelVersion::V13);
+        est.load_stage_preset(&preset_json).unwrap();
+
+        let p_death_then_zero = 3 * V7_GRID_W_PAD + 2;
+        let p_death_then_alive = 3 * V7_GRID_W_PAD + 4;
+        let p_alive_only = 3 * V7_GRID_W_PAD + 5;
+        let p_leak = 3 * V7_GRID_W_PAD + 0;
+        let p_hp_t1 = 2 * V7_GRID_W_PAD + 3;
+        let p_hp_t2 = 4 * V7_GRID_W_PAD + 6;
+
+        // Trial 1（最优失败锚点：仅 1 漏、kills_ratio=0.80）：
+        // - p_death_then_zero 与 p_death_then_alive 阵亡 (-1.0)
+        // - p_leak 漏怪累计 1.8（验证原生 [0, 2] 幅值不被截断至 1.0）
+        // - p_death_then_zero 阵亡热力 1.6（验证原生 [0, 2] 幅值不被截断至 1.0）
+        // - p_hp_t1 高压承压 1.3
+        est.elapsed_s = 60.0;
+        est.ocr_total_enemies = 50;
+        est.ocr_kills = 40;
+        est.confirmed_leaks = 1;
+        est.first_leak_t_s = Some(55.0);
+        est.cur_deploy_outcome_map[p_death_then_zero] = -1.0;
+        est.cur_deploy_outcome_map[p_death_then_alive] = -1.0;
+        est.cur_deploy_outcome_map[p_alive_only] = 1.0;
+        est.cur_leak_corridor[p_leak] = 1.8;
+        est.cur_ally_death_map[p_death_then_zero] = 1.6;
+        est.cur_high_pressure_map[p_hp_t1] = 1.3;
+        est.reset_for_trial(false); // -> Try-2
+
+        assert_eq!(est.trial_idx(), 1);
+        assert_eq!(est.anchor_snapshot().unwrap().leaks, 1);
+        assert!((est.prev_leak_corridor[p_leak] - 1.8).abs() < 1e-5);
+        assert!((est.prev_ally_death_map[p_death_then_zero] - 1.6).abs() < 1e-5);
+        assert_eq!(est.prev_deploy_outcome_map[p_death_then_zero], -1.0);
+        assert_eq!(est.prev_deploy_outcome_map[p_death_then_alive], -1.0);
+        assert_eq!(est.prev_deploy_outcome_map[p_alive_only], 1.0);
+
+        // Trial 2（退化试次：3 漏、kills_ratio=0.30）：
+        // - p_death_then_zero 本局为 0.0 -> 与锚点 -1.0 合并必须保 -1.0！
+        // - p_death_then_alive 本局为 +1.0 -> 与锚点 -1.0 合并必须保 -1.0（绝不被 .max() 擦除）！
+        // - p_hp_t1 本局无承压 (0.0)，p_hp_t2 有承压 0.9 -> prev_high_pressure_map 必须严格仅取 Latest！
+        est.elapsed_s = 35.0;
+        est.ocr_total_enemies = 50;
+        est.ocr_kills = 15;
+        est.confirmed_leaks = 3;
+        est.first_leak_t_s = Some(20.0);
+        est.cur_deploy_outcome_map[p_death_then_zero] = 0.0;
+        est.cur_deploy_outcome_map[p_death_then_alive] = 1.0;
+        est.cur_high_pressure_map[p_hp_t2] = 0.9;
+        est.reset_for_trial(false); // -> Try-3
+
+        assert_eq!(est.trial_idx(), 2);
+        // Best-So-Far 锚点必须仍锁定在 Trial 1（1 漏、0.80 击杀），不被退化的 Trial 2（3 漏、0.30）覆写
+        let anchor = est.anchor_snapshot().unwrap();
+        assert_eq!(anchor.leaks, 1);
+        assert!((anchor.kills_ratio - 0.80).abs() < 1e-5);
+        assert_eq!(est.latest_snapshot().unwrap().leaks, 3);
+
+        // 验证 4 通道各自合并语义
+        assert_eq!(
+            est.prev_deploy_outcome_map[p_death_then_zero], -1.0,
+            "0.0 merged with -1.0 MUST preserve -1.0"
+        );
+        assert_eq!(
+            est.prev_deploy_outcome_map[p_death_then_alive], -1.0,
+            "-1.0 merged with +1.0 MUST preserve -1.0 (death-dominant)"
+        );
+        assert_eq!(est.prev_deploy_outcome_map[p_alive_only], 1.0);
+        assert!(
+            (est.prev_leak_corridor[p_leak] - 1.8).abs() < 1e-5,
+            "prev_leak_corridor MUST preserve native [0.0, 2.0] scale"
+        );
+        assert!(
+            (est.prev_ally_death_map[p_death_then_zero] - 1.6).abs() < 1e-5,
+            "prev_ally_death_map MUST preserve native [0.0, 2.0] scale"
+        );
+        assert_eq!(
+            est.prev_high_pressure_map[p_hp_t1], 0.0,
+            "prev_high_pressure_map MUST be Latest-only (not unioned with Trial 1)"
+        );
+        assert!((est.prev_high_pressure_map[p_hp_t2] - 0.9).abs() < 1e-5);
+
+        // 验证 glob[12] 饱和边界：trial_idx = 0,1,2,3,4 -> 0, 1/3, 2/3, 1.0, 1.0
+        let w = 640u32;
+        let h = 360u32;
+        let stride = (w as usize) * 4;
+        let frame = vec![60u8; stride * (h as usize)];
+        let layout = ScreenLayout::new(w, h).unwrap();
+        let dock = DockSpec::default();
+        let none_dep = [None; MAX_SQUAD_SLOTS];
+        let no_cd = [false; MAX_SQUAD_SLOTS];
+
+        let CombatObsView::V13(b_t2) = est.update_from_frame_with_vision(
+            &frame, w, h, stride, &layout, &dock, 0.25, Some(20.0), &none_dep, None, &no_cd, true,
+            None,
+        ) else {
+            panic!("expected V13 batch");
+        };
+        assert!((b_t2.glob[12] - (2.0 / 3.0)).abs() < 1e-5);
+
+        est.reset_for_trial(false); // trial_idx = 3
+        let CombatObsView::V13(b_t3) = est.update_from_frame_with_vision(
+            &frame, w, h, stride, &layout, &dock, 0.25, Some(20.0), &none_dep, None, &no_cd, true,
+            None,
+        ) else {
+            panic!("expected V13 batch");
+        };
+        assert_eq!(b_t3.glob[12], 1.0);
+
+        est.reset_for_trial(false); // trial_idx = 4 (saturated at 1.0)
+        assert_eq!(est.trial_idx(), 4);
+        let CombatObsView::V13(b_t4) = est.update_from_frame_with_vision(
+            &frame, w, h, stride, &layout, &dock, 0.25, Some(20.0), &none_dep, None, &no_cd, true,
+            None,
+        ) else {
+            panic!("expected V13 batch");
+        };
+        assert_eq!(b_t4.glob[12], 1.0);
+    }
+
+    #[test]
+    fn phase_a_squad_fingerprint_change_wipes_spatial_memory_while_identical_squad_keeps_it() {
+        let preset_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../android/app/src/main/assets/combat/stages/1-7.json");
+        let preset_json = std::fs::read_to_string(preset_path).unwrap();
+
+        let mut est = BattleStateEstimator::new();
+        est.set_model_version(CombatModelVersion::V13);
+        est.load_stage_preset(&preset_json).unwrap();
+
+        let mut squad_a = SquadSlotPreset::standard_8op_defaults();
+        squad_a[0].op_id = "char_151_myrtle".into();
+        est.set_squad_presets(squad_a.clone());
+        let fp_a = est.squad_fingerprint();
+        assert_ne!(fp_a, 0);
+
+        // 制造 Try-1 失败空间记忆与 CausalBanPlan
+        let p_tile = 3 * V7_GRID_W_PAD + 2;
+        est.cur_leak_corridor[p_tile] = 1.5;
+        est.cur_deploy_outcome_map[p_tile] = -1.0;
+        est.record_op_died_slot(0, 3, 2);
+        est.reset_for_trial(false);
+        est.set_causal_ban(Some(CausalBanPlan {
+            kind: CausalBanKind::BanDeploySlot { slot: 0 },
+            target_t_s: 10.0,
+            target_kills_ratio: 0.2,
+            t_tol_s: 4.0,
+            kills_tol: 0.1,
+            triggered: false,
+        }));
+        assert_eq!(est.trial_idx(), 1);
+        assert!(est.anchor_snapshot().is_some());
+        assert_eq!(est.prev_deploy_outcome_map[p_tile], -1.0);
+
+        // 再次注入完全相同的编队：指纹不变，跨试次记忆与因果禁手必须完整保留
+        est.set_squad_presets(squad_a.clone());
+        assert_eq!(est.squad_fingerprint(), fp_a);
+        assert_eq!(est.trial_idx(), 1);
+        assert!(est.anchor_snapshot().is_some());
+        assert!(est.causal_ban().is_some());
+        assert_eq!(est.prev_deploy_outcome_map[p_tile], -1.0);
+
+        // 更换 0 号位干员 -> 指纹变化 -> 必须全清跨试次空间记忆、锚点、事件、禁手与 trial_idx
+        let mut squad_b = squad_a;
+        squad_b[0].op_id = "char_102_texas".into();
+        squad_b[0].cost = 13.0;
+        est.set_squad_presets(squad_b);
+        assert_ne!(est.squad_fingerprint(), fp_a);
+        assert_eq!(est.trial_idx(), 0);
+        assert!(est.anchor_snapshot().is_none());
+        assert!(est.latest_snapshot().is_none());
+        assert!(est.causal_ban().is_none());
+        assert!(est.prev_leak_corridor.iter().all(|&v| v == 0.0));
+        assert!(est.prev_ally_death_map.iter().all(|&v| v == 0.0));
+        assert!(est.prev_high_pressure_map.iter().all(|&v| v == 0.0));
+        assert!(est.prev_deploy_outcome_map.iter().all(|&v| v == 0.0));
+        assert!(est.visual_events.is_empty());
+    }
+
+    #[test]
+    fn phase_a_causal_ban_state_anchored_window_and_guardrail1_nan_safe_upward_propagation() {
+        let preset_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../android/app/src/main/assets/combat/stages/1-7.json");
+        let preset_json = std::fs::read_to_string(preset_path).unwrap();
+
+        let mut est = BattleStateEstimator::new();
+        est.set_model_version(CombatModelVersion::V13);
+        est.load_stage_preset(&preset_json).unwrap();
+        // 仅激活 1 个槽位，使禁止其所有可部署格后必然触发完整三级向上传播：
+        // all-zero mask_tile[0, :] -> mask_slot[Deploy, 0] = 0 -> mask_type[Deploy] = 0！
+        let mut single_op = SquadSlotPreset::standard_8op_defaults().remove(0);
+        single_op.cost = 10.0;
+        est.set_squad_presets(vec![single_op]);
+
+        let w = 640u32;
+        let h = 360u32;
+        let stride = (w as usize) * 4;
+        let mut frame = vec![60u8; stride * (h as usize)];
+        let layout = ScreenLayout::new(w, h).unwrap();
+        let dock = DockSpec::default();
+        // 点亮 p=0 物理卡槽（使 slot 0 判定为可部署）
+        let rect0 = dock_slot_box_phys(&layout, &dock, 0).unwrap();
+        let x0 = (rect0.x0 * w as f32).floor() as usize;
+        let y0 = (rect0.y0 * h as f32).floor() as usize;
+        let x1 = (rect0.x1 * w as f32).ceil() as usize;
+        let y1 = (rect0.y1 * h as f32).ceil() as usize;
+        for py in y0..y1.min(h as usize) {
+            let row = py * stride;
+            for px in x0..x1.min(w as usize) {
+                frame[row + px * 4..row + px * 4 + 4].copy_from_slice(&[250, 250, 250, 255]);
+            }
+        }
+        let none_dep = [None; MAX_SQUAD_SLOTS];
+        let no_cd = [false; MAX_SQUAD_SLOTS];
+
+        // 收集该关卡全部合法近战部署格索引
+        let all_melee_tiles: Vec<u16> = (0..V7_TILES_PAD)
+            .filter(|&p| est.static_ch0_6[1 * V7_TILES_PAD + p] > 0.5)
+            .map(|p| p as u16)
+            .collect();
+        assert!(!all_melee_tiles.is_empty());
+
+        // 安装状态锚定禁手：目标 t=20.0s ± 4.0s, kills_ratio=0.50 ± 0.10
+        est.set_causal_ban(Some(CausalBanPlan {
+            kind: CausalBanKind::BanDeployTile {
+                slot: 0,
+                tiles: all_melee_tiles,
+            },
+            target_t_s: 20.0,
+            target_kills_ratio: 0.50,
+            t_tol_s: 4.0,
+            kills_tol: 0.10,
+            triggered: false,
+        }));
+
+        // 1) 窗外（t=10.0s）：不应触发禁手，slot 0 可部署且 mask_type[Deploy] == 1.0
+        est.elapsed_s = 10.0;
+        est.ocr_total_enemies = 40;
+        est.ocr_kills = 20; // kills_ratio = 0.50
+        let CombatObsView::V13(b_out) = est.update_from_frame_with_vision(
+            &frame, w, h, stride, &layout, &dock, 0.25, Some(30.0), &none_dep, None, &no_cd, true,
+            None,
+        ) else {
+            panic!("expected V13 batch");
+        };
+        assert_eq!(b_out.mask_type[0], 1.0, "outside window Deploy must remain legal");
+        assert_eq!(b_out.mask_slot[0], 1.0);
+        assert!(!est.causal_ban().unwrap().triggered);
+
+        // 2) 窗内（模拟真机 +3.0s 时钟漂移：t=23.0s 仍在 20±4s 内，kills_ratio=0.45 仍在 0.50±0.10 内）：
+        //    禁止全部可部署格 -> Guardrail #1 必须向上清零 mask_slot[Deploy, 0] 与 mask_type[Deploy]！
+        est.elapsed_s = 23.0;
+        est.ocr_kills = 18; // 18 / 40 = 0.45
+        let CombatObsView::V13(b_in) = est.update_from_frame_with_vision(
+            &frame, w, h, stride, &layout, &dock, 0.25, Some(30.0), &none_dep, None, &no_cd, true,
+            None,
+        ) else {
+            panic!("expected V13 batch");
+        };
+        assert!(
+            b_in.mask_tile[0..V7_TILES_PAD].iter().all(|&v| v == 0.0),
+            "all banned tiles must be 0.0"
+        );
+        assert_eq!(
+            b_in.mask_slot[0], 0.0,
+            "Guardrail #1: all-zero mask_tile[0] MUST zero mask_slot[Deploy, 0]"
+        );
+        assert_eq!(
+            b_in.mask_type[0], 0.0,
+            "Guardrail #1: all-zero mask_slot[Deploy, :] MUST zero mask_type[Deploy] (zero NaN risk)"
+        );
+        assert!(est.causal_ban().unwrap().triggered);
+    }
+
+    #[test]
+    fn phase_a_causally_sound_crisis_gate_and_clean_three_star_summary() {
+        let preset_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../android/app/src/main/assets/combat/stages/1-7.json");
+        let preset_json = std::fs::read_to_string(preset_path).unwrap();
+
+        let mut est = BattleStateEstimator::new();
+        est.set_model_version(CombatModelVersion::V13);
+        est.load_stage_preset(&preset_json).unwrap();
+        let cfg = CombatPolicyConfig::default();
+
+        // 1) 物理 ETA 危机阈值随 1×/2× 缩放：在 dist ≈ 3.3 格处放置未阻挡敌人
+        //    1× (~3.06 格) 不触发；2× (~3.54 格) 必须触发！
+        let p_mid = 3 * V7_GRID_W_PAD + 3;
+        est.static_dist_raw[p_mid] = 3.3;
+        est.ground_enemy[p_mid] = 1.0;
+        est.detected_speed_x = 1;
+        assert!(
+            !est.is_crisis_with_config(1000, &cfg, false),
+            "dist=3.3 > 3.06@1x must NOT trigger crisis"
+        );
+        est.detected_speed_x = 2;
+        assert!(
+            est.is_crisis_with_config(1000, &cfg, false),
+            "dist=3.3 <= 3.54@2x MUST trigger crisis"
+        );
+        est.ground_enemy[p_mid] = 0.0;
+        est.detected_speed_x = 1;
+
+        // 2) 职业安全血线底线区分：重装 (slot 4, floor=0.30) vs 近战 (slot 0, floor=0.40) vs 高台远程 (slot 1, floor=0.55)
+        //    standard_8op_defaults: 0=vanguard(melee), 1=sniper(ranged), 4=defender(block=3)
+        let p_def = 3 * V7_GRID_W_PAD + 4;
+        est.deployed_slots_obs[4] = Some(TrackedDeploy {
+            row: 3,
+            col: 4,
+            dir: CombatDirection::Right,
+            deploy_seq: 1,
+        });
+        est.ally_hp[p_def] = 0.35;
+        assert!(
+            !est.is_crisis_with_config(1000, &cfg, false),
+            "defender at 0.35 (>=0.30 floor) must NOT trigger crisis"
+        );
+        est.ally_hp[p_def] = 0.28;
+        assert!(
+            est.is_crisis_with_config(1000, &cfg, false),
+            "defender at 0.28 (<0.30 floor) MUST trigger crisis"
+        );
+        est.deployed_slots_obs[4] = None;
+
+        // 高台远程在 0.50 (< 0.55) 触发危机，而常规近战在 0.50 (>= 0.40) 不触发
+        let p_rng = 2 * V7_GRID_W_PAD + 4;
+        est.deployed_slots_obs[1] = Some(TrackedDeploy {
+            row: 2,
+            col: 4,
+            dir: CombatDirection::Right,
+            deploy_seq: 2,
+        });
+        est.ally_hp[p_rng] = 0.50;
+        assert!(
+            est.is_crisis_with_config(1000, &cfg, false),
+            "ranged at 0.50 (<0.55 floor) MUST trigger crisis"
+        );
+        est.deployed_slots_obs[1] = None;
+
+        let p_mel = 3 * V7_GRID_W_PAD + 5;
+        est.deployed_slots_obs[0] = Some(TrackedDeploy {
+            row: 3,
+            col: 5,
+            dir: CombatDirection::Right,
+            deploy_seq: 3,
+        });
+        est.ally_hp[p_mel] = 0.50;
+        assert!(!est.is_crisis_with_config(1000, &cfg, false));
+
+        // 3) 0.5s 短窗骤降血线 >= 0.25 触发危机（即使当前血量仍在 0.65 > 0.40 之上）
+        est.ally_hp[p_mel] = 0.65;
+        est.record_slot_hp_sample(0, 1000, 0.95);
+        est.record_slot_hp_sample(0, 1500, 0.65); // 500ms 内掉血 0.30 >= 0.25
+        assert!(
+            est.is_crisis_with_config(1500, &cfg, false),
+            "0.30 HP drop within 500ms MUST trigger crisis even above floor"
+        );
+        // 超过 600ms 窗口后（now=2200ms），旧的骤降样本过期不再触发
+        assert!(
+            !est.is_crisis_with_config(2200, &cfg, false),
+            "stale burst HP drop outside 600ms window must NOT trigger crisis"
+        );
+
+        // 4) high_alert 标志直接触发
+        assert!(est.is_crisis_with_config(2200, &cfg, true));
+
+        // 5) TrialSummary::is_clean_three_star 必须 Fail-Closed：未观测到青蓝血条（None -> 0.0）时即使 3★ 也拒绝放行
+        est.last_trial_won = true;
+        est.confirmed_leaks = 0;
+        est.op_deaths_count = 0;
+        est.min_deployed_hp_seen = None;
+        est.min_unblocked_dist_tiles = 3.2;
+        let unobserved_sum = est.build_trial_summary(Some(3), &cfg);
+        assert_eq!(unobserved_sum.min_deployed_hp_seen, 0.0);
+        assert!(
+            !unobserved_sum.is_clean_three_star,
+            "unobserved cyan HP bar (None) MUST fail closed for Clean-3★"
+        );
+
+        // 观测到有效血量 >= 0.35 后，必须同时满足 settlement_stars==Some(3) 与全部物理裕度
+        est.min_deployed_hp_seen = Some(0.60);
+        assert!(est.build_trial_summary(Some(3), &cfg).is_clean_three_star);
+        assert!(
+            !est.build_trial_summary(Some(2), &cfg).is_clean_three_star,
+            "2 stars must NOT be clean 3-star"
+        );
+        assert!(
+            !est.build_trial_summary(None, &cfg).is_clean_three_star,
+            "missing settlement stars must NOT be clean 3-star"
+        );
+        est.min_deployed_hp_seen = Some(0.20);
+        assert!(
+            !est.build_trial_summary(Some(3), &cfg).is_clean_three_star,
+            "low HP margin (<0.35) must fail clean 3-star"
+        );
+        est.min_deployed_hp_seen = Some(0.60);
+        est.min_unblocked_dist_tiles = 1.8;
+        assert!(
+            !est.build_trial_summary(Some(3), &cfg).is_clean_three_star,
+            "close unblocked enemy (<2.5 tiles) must fail clean 3-star"
+        );
+        est.min_unblocked_dist_tiles = 3.2;
+        est.op_deaths_count = 1;
+        assert!(
+            !est.build_trial_summary(Some(3), &cfg).is_clean_three_star,
+            "any operator death must fail clean 3-star"
+        );
+    }
+
+    #[test]
+    fn phase_a_audit_single_skill_swap_same_op_changes_fingerprint_and_clears_cur_and_prev() {
+        let preset_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../android/app/src/main/assets/combat/stages/1-7.json");
+        let preset_json = std::fs::read_to_string(preset_path).unwrap();
+
+        let mut est = BattleStateEstimator::new();
+        est.set_model_version(CombatModelVersion::V13);
+        est.load_stage_preset(&preset_json).unwrap();
+
+        let mut squad_s1 = SquadSlotPreset::standard_8op_defaults();
+        squad_s1[4].op_id = "char_202_demkni".into(); // 塞雷娅 S1 vs S2（同 op_id/cost/is_manual/range）
+        squad_s1[4].skill_cost = 7.0;
+        squad_s1[4].has_heal_skill_or_trait = true;
+        est.set_squad_presets(squad_s1.clone());
+        let fp_s1 = est.squad_fingerprint();
+
+        // 在 S1 下制造 Try-1 prev_* 与 Try-2 cur_* 残留
+        let p_tile = 3 * V7_GRID_W_PAD + 2;
+        est.cur_leak_corridor[p_tile] = 1.4;
+        est.cur_deploy_outcome_map[p_tile] = -1.0;
+        est.reset_for_trial(false);
+        est.cur_leak_corridor[p_tile] = 1.7;
+        est.confirmed_leaks = 2;
+        est.elapsed_s = 42.0;
+
+        // 仅切换同一干员技能参数（skill_cost 7 -> 18，op_id/cost/is_manual/range 完全不变）
+        let mut squad_s2 = squad_s1.clone();
+        squad_s2[4].skill_cost = 18.0;
+        est.set_squad_presets(squad_s2.clone());
+        let fp_s2 = est.squad_fingerprint();
+        assert_ne!(
+            fp_s2, fp_s1,
+            "swapping skill_cost on same operator MUST change squad_fingerprint"
+        );
+        assert_eq!(est.trial_idx(), 0);
+        assert!(est.anchor_snapshot().is_none());
+        assert!(est.prev_leak_corridor.iter().all(|&v| v == 0.0));
+        assert!(
+            est.cur_leak_corridor.iter().all(|&v| v == 0.0),
+            "HIGH #1: squad/skill swap MUST also clear cur_* accumulators"
+        );
+        assert_eq!(est.confirmed_leaks, 0);
+        assert_eq!(est.elapsed_s(), 0.0);
+
+        // 仅切换布尔技能机制标记（has_heal_skill_or_trait true -> false）同样必须改变指纹
+        let mut squad_s3 = squad_s2;
+        squad_s3[4].has_heal_skill_or_trait = false;
+        est.set_squad_presets(squad_s3);
+        assert_ne!(
+            est.squad_fingerprint(),
+            fp_s2,
+            "toggling has_heal_skill_or_trait on same operator MUST change squad_fingerprint"
         );
     }
 }

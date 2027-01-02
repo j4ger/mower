@@ -247,6 +247,12 @@ pub struct RawCombatOutput {
     pub note: Option<String>,
     /// 可选 V11 价值观测诊断 `(v_obs_mean, v_obs_std)`；V7 与未导出价值头的模型恒为 `None`。
     pub v_obs: Option<(f32, f32)>,
+    /// `act5_logits` 香农熵（nats，由已有 logits 直接算出，零额外 ONNX 调用；启发式/Mock 后端为 `0.0`）。
+    pub h_act5: f32,
+    /// `slot_logits` 香农熵（nats，零额外 ONNX 调用；启发式/Mock 后端为 `0.0`）。
+    pub h_slot: f32,
+    /// `td_logits` 香农熵（nats，零额外 ONNX 调用；启发式/Mock 后端为 `0.0`）。
+    pub h_td: f32,
 }
 
 /// 作战推理后端统一抽象。
@@ -457,6 +463,9 @@ impl CombatBackend for DemoHeuristicBackend {
                 latency_ms: t0.elapsed().as_secs_f32() * 1000.0,
                 note: None,
                 v_obs: None,
+                h_act5: 0.0,
+                h_slot: 0.0,
+                h_td: 0.0,
             });
         }
 
@@ -564,6 +573,9 @@ impl CombatBackend for DemoHeuristicBackend {
             latency_ms: t0.elapsed().as_secs_f32() * 1000.0,
             note: None,
             v_obs: None,
+            h_act5: 0.0,
+            h_slot: 0.0,
+            h_td: 0.0,
         })
     }
 }
@@ -1154,6 +1166,9 @@ pub fn decode_combat_outputs(
     };
     let (slot_idx, _) = argmax(&slot_logits[..slot_limit]);
     let (a_td, _) = argmax(td_logits);
+    let h_act5 = shannon_entropy_logits(act5_logits);
+    let h_slot = shannon_entropy_logits(&slot_logits[..slot_limit]);
+    let h_td = shannon_entropy_logits(td_logits);
 
     let tile_idx = a_td / V7_DIRS;
     let dir_idx = a_td % V7_DIRS;
@@ -1190,7 +1205,51 @@ pub fn decode_combat_outputs(
         latency_ms,
         note: None,
         v_obs,
+        h_act5,
+        h_slot,
+        h_td,
     })
+}
+
+/// 从已有 logits 计算香农熵（nats，对屏蔽大负值数值稳定，零额外分配与推理）。
+pub(crate) fn shannon_entropy_logits(logits: &[f32]) -> f32 {
+    if logits.is_empty() {
+        return 0.0;
+    }
+    let mut max_v = f32::NEG_INFINITY;
+    for &v in logits {
+        if v.is_finite() && v > max_v {
+            max_v = v;
+        }
+    }
+    if !max_v.is_finite() {
+        return 0.0;
+    }
+    let mut sum_exp = 0.0f64;
+    for &v in logits {
+        if v.is_finite() {
+            let diff = (v - max_v) as f64;
+            if diff > -60.0 {
+                sum_exp += diff.exp();
+            }
+        }
+    }
+    if sum_exp <= 0.0 || !sum_exp.is_finite() {
+        return 0.0;
+    }
+    let mut entropy = 0.0f64;
+    for &v in logits {
+        if v.is_finite() {
+            let diff = (v - max_v) as f64;
+            if diff > -60.0 {
+                let p = diff.exp() / sum_exp;
+                if p > 1e-12 {
+                    entropy -= p * p.ln();
+                }
+            }
+        }
+    }
+    entropy.max(0.0) as f32
 }
 
 /// V7 兼容解码封装（固定校验 `h_out` 长度为 `V7_MEM_LEN = 6144`，`v_obs = None`）。
@@ -1934,6 +1993,9 @@ impl OrtCombatBackend {
                 latency_ms: 0.0,
                 note: Some("waiting_v7_obs".to_string()),
                 v_obs: None,
+                h_act5: 0.0,
+                h_slot: 0.0,
+                h_td: 0.0,
             });
         };
 
@@ -2124,6 +2186,9 @@ impl OrtCombatBackend {
                 latency_ms: 0.0,
                 note: Some("waiting_v11_obs".to_string()),
                 v_obs: None,
+                h_act5: 0.0,
+                h_slot: 0.0,
+                h_td: 0.0,
             });
         };
 
@@ -2365,6 +2430,9 @@ impl OrtCombatBackend {
                 latency_ms: 0.0,
                 note: Some(waiting_note.to_string()),
                 v_obs: None,
+                h_act5: 0.0,
+                h_slot: 0.0,
+                h_td: 0.0,
             });
         };
 
@@ -3422,5 +3490,56 @@ mod tests {
 
         backend.reset_memory();
         assert!(backend.h_mem().iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn decode_combat_outputs_computes_shannon_entropies_accurately() {
+        let grid = GridSpec::with_dimensions(2, 2);
+        let dock = DockSpec::default();
+        let h_out = vec![0.0f32; V7_MEM_LEN];
+
+        // 1) 完全均匀 logits -> 最大熵 ln(N)
+        let uniform_act5 = [0.0f32; V7_ACT5_CLASSES];
+        let uniform_slot = [0.0f32; V7_SQUAD_SLOTS];
+        let uniform_td = [0.0f32; 2 * 2 * V7_DIRS];
+        let out_u = decode_combat_outputs(
+            &uniform_act5,
+            &uniform_slot,
+            &uniform_td,
+            &h_out,
+            V7_MEM_LEN,
+            &grid,
+            &dock,
+            1.0,
+            None,
+        )
+        .unwrap();
+        assert!((out_u.h_act5 - (V7_ACT5_CLASSES as f32).ln()).abs() < 1e-4);
+        assert!((out_u.h_slot - (V7_SQUAD_SLOTS as f32).ln()).abs() < 1e-4);
+        assert!((out_u.h_td - (16.0f32).ln()).abs() < 1e-4);
+
+        // 2) 确定性尖峰 + 大负值屏蔽项 -> 熵趋近 0.0，绝不 NaN
+        let mut sharp_act5 = [-1e9f32; V7_ACT5_CLASSES];
+        sharp_act5[1] = 10.0;
+        let mut sharp_slot = [-1e9f32; V7_SQUAD_SLOTS];
+        sharp_slot[0] = 5.0;
+        sharp_slot[1] = 5.0; // 两项等概 -> ln(2)
+        let mut sharp_td = [-1e9f32; 16];
+        sharp_td[3] = 8.0;
+        let out_s = decode_combat_outputs(
+            &sharp_act5,
+            &sharp_slot,
+            &sharp_td,
+            &h_out,
+            V7_MEM_LEN,
+            &grid,
+            &dock,
+            1.0,
+            None,
+        )
+        .unwrap();
+        assert!(out_s.h_act5 < 1e-5 && out_s.h_act5 >= 0.0);
+        assert!((out_s.h_slot - 2.0f32.ln()).abs() < 1e-4);
+        assert!(out_s.h_td < 1e-5 && out_s.h_td >= 0.0);
     }
 }

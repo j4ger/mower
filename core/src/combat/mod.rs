@@ -6,12 +6,16 @@
 //! - `stage`：MIT 关卡地形预设（`StagePreset`）、`Arknights-Tile-Pos` 4×4 相机投影与静态 BFS 距离场；
 //! - `estimator`：零堆分配原始 RGBA -> V7/V11 张量批视觉状态估计器（`BattleStateEstimator`）；
 //! - `backend`：`CombatBackend` 抽象、零模型 `DemoHeuristicBackend` 与自动兼容 V7/V11-85M 的 `OrtCombatBackend`；
+//! - `config`：策略物理常量、危机预算公式、试次进展偏序与自动冲 3★ 配置收口；
+//! - `settlement`：结算页星级确定性像素探针（`SettlementStarProbe`）；
 //! - `session`：含双锁隔离、安全熔断/冷却/结构性 Dry-Run 保证的 `IntentToGesturePlanner` 与 `CombatSession` 门面。
 
 pub mod backend;
+pub mod config;
 pub mod estimator;
 pub mod geometry;
 pub mod session;
+pub mod settlement;
 pub mod stage;
 pub mod types;
 pub mod vision;
@@ -32,7 +36,15 @@ pub use backend::{
     V7_MEM_DIM, V7_MEM_LEN, V7_MEM_SLOTS, V7_REQUIRED_INPUTS, V7_REQUIRED_OUTPUTS, V7_SQUAD_FEAT,
     V7_SQUAD_SLOTS, V7_TILES_PAD,
 };
-pub use estimator::{BattleStateEstimator, CombatObsView, EstimatorStats, TileCoord, TrackedDeploy};
+pub use config::{AutoThreeStarConfig, CombatPolicyConfig, TrialProgress};
+pub use estimator::{
+    BattleStateEstimator, CausalBanKind, CausalBanPlan, CombatObsView, EstimatorStats,
+    SlotPerfSummary, TileCoord, TrackedDeploy, TrialSpatialSnapshot, TrialSummary,
+};
+pub use settlement::{
+    combat_probe_settlement_stars, probe_settlement_stars, probe_settlement_stars_with_stride,
+    SettlementStarResult, SETTLEMENT_STAR_BOXES_VP,
+};
 pub use geometry::{
     direction_drag_end, dock_slot_box, dock_slot_box_phys, dock_slot_center,
     dock_slot_center_phys, radial_retreat_point, radial_skill_point, radial_target_box,

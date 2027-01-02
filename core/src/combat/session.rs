@@ -9,16 +9,18 @@
 //! - `CombatMode::DryRunPreview` 在规划出口做结构性强制清零 `steps` 并置 `ghost.dry_run = true`，
 //!   且仅在 `ActiveControl` 实际放行手势后才更新 `deployed_slots`。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::combat::backend::{
     CombatBackend, CombatFrameObs, CombatModelVersion, DemoHeuristicBackend, OrtCombatBackend,
-    RawCombatOutput, MAX_SQUAD_SLOTS,
+    RawCombatOutput, MAX_SQUAD_SLOTS, V7_GRID_W_PAD,
 };
+use crate::combat::config::CombatPolicyConfig;
 use crate::combat::estimator::{
-    frame_center_luma, probe_operator_radial, BattleStateEstimator, CombatObsView, TrackedDeploy,
+    frame_center_luma, probe_operator_radial, BattleStateEstimator, CausalBanKind, CausalBanPlan,
+    CombatObsView, TrackedDeploy,
 };
 use crate::combat::geometry::{
     detect_active_viewport, direction_drag_end, dock_slot_box_phys, dock_slot_center_phys,
@@ -1015,6 +1017,26 @@ impl IntentToGesturePlanner {
     }
 }
 
+/// 单试次战略决策轨迹环形缓冲区上限（仅记录非 Wait 关键决策，供 Try-3+ 因果分支回溯）。
+const DECISION_TRACE_CAP: usize = 64;
+
+#[derive(Clone, Debug, PartialEq)]
+struct DecisionTraceEntry {
+    elapsed_s: f32,
+    kills_ratio: f32,
+    intent: CombatIntent,
+    h_act5: f32,
+    h_slot: f32,
+    h_td: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CausalBanKey {
+    DeployTile { slot: u8, tile: u16 },
+    DeploySlot { slot: u8 },
+    ActionType { act_type_idx: u8 },
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PendingOcrHud {
     kills: Option<u32>,
@@ -1027,6 +1049,20 @@ struct SessionState {
     backend_name: String,
     model_ready: bool,
     config: CombatConfig,
+    policy_config: CombatPolicyConfig,
+    /// Guardrail #2 一次性后置价值警报锁存：仅当常规 1 Hz 步出现 `v_obs_mean` 骤降时置位，
+    /// 下一个 `+0.5s` 危机前瞻消费后或 `resync`/`begin_next_trial` 立即自动清零。
+    high_alert_next_half: bool,
+    /// 上一个常规 1 Hz 步记录的 `v_obs_mean`，用于计算跨步奖励尺度骤降。
+    prev_v_obs_mean: Option<f32>,
+    /// 本试次已执行的战略非 Wait 决策轨迹（有界 64 条）。
+    decision_trace: VecDeque<DecisionTraceEntry>,
+    /// 上一试次快照的战略非 Wait 决策轨迹（确保 `begin_next_trial()` 前后调用 `arm_next_causal_ban()` 均可命中）。
+    last_trial_trace: Vec<DecisionTraceEntry>,
+    last_trial_first_leak_t_s: Option<f32>,
+    last_trial_elapsed_s: f32,
+    /// 同一关卡+编队下已尝试过的反事实禁手集合，防止重复尝试相同分支。
+    tried_causal_bans: Vec<CausalBanKey>,
     planner: IntentToGesturePlanner,
     in_foreground: bool,
     /// 从 `ActiveControl` 切出至 `Off`/`DryRunPreview` 时锁存一次性取消信号，
@@ -1159,6 +1195,7 @@ impl SessionState {
         self.planner.clear_deployed_slots();
         self.pending_radial = None;
         self.last_policy_ghost = None;
+        self.high_alert_next_half = false;
         if old_mode == CombatMode::Off || new_mode == CombatMode::Off {
             self.next_policy_step_ms = None;
         }
@@ -1185,6 +1222,8 @@ impl SessionState {
         self.crisis_peeked_this_interval = false;
         self.last_policy_ghost = None;
         self.last_v_obs = None;
+        self.high_alert_next_half = false;
+        self.prev_v_obs_mean = None;
         self.last_cv2_summary = None;
         self.fail_safe_reason = None;
         self.pending_ocr_dp = None;
@@ -1199,10 +1238,18 @@ impl SessionState {
 
         if reset_memory || !self.config.multi_trial_memory {
             self.trial_idx = 0;
+            self.decision_trace.clear();
+            self.last_trial_trace.clear();
+            self.last_trial_first_leak_t_s = None;
+            self.last_trial_elapsed_s = 0.0;
+            self.tried_causal_bans.clear();
             true
         } else {
             if promote_trial {
                 self.trial_idx = self.trial_idx.saturating_add(1);
+                if !self.decision_trace.is_empty() {
+                    self.last_trial_trace = self.decision_trace.drain(..).collect();
+                }
             }
             false
         }
@@ -1212,6 +1259,7 @@ impl SessionState {
         self.pending_cancel = false;
         self.pending_radial = None;
         self.last_policy_ghost = None;
+        self.high_alert_next_half = false;
         self.last_latency_ms = latency_ms;
         self.last_intent_label = "FAILSAFE".to_string();
         self.last_confidence = 0.0;
@@ -1286,13 +1334,23 @@ impl CombatSession {
         let model_ready = backend.model_ready();
         let model_version = backend.model_version();
         let policy_interval_ms = backend.policy_step_interval_ms();
+        let policy_config = CombatPolicyConfig::default();
         let mut estimator = BattleStateEstimator::new();
         estimator.set_model_version(model_version);
+        estimator.set_policy_config(policy_config.clone());
         Ok(Self {
             state: Mutex::new(SessionState {
                 backend_name,
                 model_ready,
                 config,
+                policy_config,
+                high_alert_next_half: false,
+                prev_v_obs_mean: None,
+                decision_trace: VecDeque::with_capacity(DECISION_TRACE_CAP),
+                last_trial_trace: Vec::new(),
+                last_trial_first_leak_t_s: None,
+                last_trial_elapsed_s: 0.0,
+                tried_causal_bans: Vec::new(),
                 planner: IntentToGesturePlanner::new(),
                 in_foreground: true,
                 pending_cancel: false,
@@ -1343,6 +1401,153 @@ impl CombatSession {
         st.cv2_load_warning.clone()
     }
 
+    /// 设置策略物理门控配置（严格分离快/慢锁，绝不双锁）。
+    pub fn set_policy_config(&self, cfg: CombatPolicyConfig) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.policy_config = cfg.clone();
+        }
+        let mut slot = self.backend_slot.lock().unwrap_or_else(|e| e.into_inner());
+        slot.estimator.set_policy_config(cfg);
+    }
+
+    /// 读取当前策略物理门控配置快照。
+    pub fn policy_config(&self) -> CombatPolicyConfig {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.policy_config.clone()
+    }
+
+    /// 从最近试次战略窗口 `[max(0, first_leak_t - 25s), first_leak_t]`（最多 `K=3` 个非 Wait 关键决策）中
+    /// 挑选不确定性最高（破平取距首漏最近）且尚未尝试的反事实禁手，并注入到估计器掩码中。
+    /// 若已无可用新分支则返回 `None`。
+    pub fn plan_next_causal_ban(&self) -> Option<CausalBanPlan> {
+        // 先读取估计器当前试次的 `first_leak_t_s` 与 `elapsed_s`（随即释放慢锁，绝不同时持双锁）
+        let (cur_first_leak, cur_elapsed) = {
+            let slot = self.backend_slot.lock().unwrap_or_else(|e| e.into_inner());
+            (slot.estimator.first_leak_t_s(), slot.estimator.elapsed_s())
+        };
+
+        let chosen_plan = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let use_current = !st.decision_trace.is_empty();
+            let anchor_end = if use_current {
+                cur_first_leak.unwrap_or(cur_elapsed)
+            } else {
+                st.last_trial_first_leak_t_s
+                    .unwrap_or(st.last_trial_elapsed_s)
+            };
+            let lookback = st.policy_config.causal_window_lookback_s.max(0.0);
+            let max_k = st.policy_config.causal_window_max_decisions.max(1);
+            let win_start = (anchor_end - lookback).max(0.0);
+
+            let mut window_entries: Vec<DecisionTraceEntry> = if use_current {
+                st.decision_trace
+                    .iter()
+                    .filter(|e| e.elapsed_s >= win_start && e.elapsed_s <= anchor_end + 1e-3)
+                    .cloned()
+                    .collect()
+            } else {
+                st.last_trial_trace
+                    .iter()
+                    .filter(|e| e.elapsed_s >= win_start && e.elapsed_s <= anchor_end + 1e-3)
+                    .cloned()
+                    .collect()
+            };
+            if window_entries.len() > max_k {
+                let keep_from = window_entries.len() - max_k;
+                window_entries.drain(0..keep_from);
+            }
+
+            let mut best: Option<(f32, f32, CausalBanKey, CausalBanPlan)> = None;
+            for entry in &window_entries {
+                let candidate = match entry.intent {
+                    CombatIntent::Deploy { slot, row, col, .. } => {
+                        let tile = (row as u16) * (V7_GRID_W_PAD as u16) + (col as u16);
+                        let tile_key = CausalBanKey::DeployTile { slot, tile };
+                        if !st.tried_causal_bans.contains(&tile_key) {
+                            Some((
+                                tile_key,
+                                CausalBanKind::BanDeployTile {
+                                    slot,
+                                    tiles: vec![tile],
+                                },
+                            ))
+                        } else {
+                            let slot_key = CausalBanKey::DeploySlot { slot };
+                            if !st.tried_causal_bans.contains(&slot_key) {
+                                Some((slot_key, CausalBanKind::BanDeploySlot { slot }))
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                    CombatIntent::SkillOn { .. } => {
+                        let key = CausalBanKey::ActionType { act_type_idx: 1 };
+                        (!st.tried_causal_bans.contains(&key))
+                            .then_some((key, CausalBanKind::BanActionType { act_type_idx: 1 }))
+                    }
+                    CombatIntent::SkillOff { .. } => {
+                        let key = CausalBanKey::ActionType { act_type_idx: 2 };
+                        (!st.tried_causal_bans.contains(&key))
+                            .then_some((key, CausalBanKind::BanActionType { act_type_idx: 2 }))
+                    }
+                    CombatIntent::Retreat { .. } => {
+                        let key = CausalBanKey::ActionType { act_type_idx: 3 };
+                        (!st.tried_causal_bans.contains(&key))
+                            .then_some((key, CausalBanKind::BanActionType { act_type_idx: 3 }))
+                    }
+                    CombatIntent::Wait | CombatIntent::FailSafe { .. } => None,
+                };
+                let Some((key, kind)) = candidate else {
+                    continue;
+                };
+                let h_total = match entry.intent {
+                    CombatIntent::Deploy { .. } => entry.h_act5 + entry.h_slot + entry.h_td,
+                    _ => entry.h_act5 + entry.h_slot,
+                };
+                let dist_to_leak = (anchor_end - entry.elapsed_s).abs();
+                let is_better = match &best {
+                    None => true,
+                    Some((best_h, best_dist, _, _)) => {
+                        if (h_total - *best_h).abs() > 1e-4 {
+                            h_total > *best_h
+                        } else {
+                            dist_to_leak < *best_dist
+                        }
+                    }
+                };
+                if is_better {
+                    best = Some((
+                        h_total,
+                        dist_to_leak,
+                        key,
+                        CausalBanPlan {
+                            kind,
+                            target_t_s: entry.elapsed_s,
+                            target_kills_ratio: entry.kills_ratio,
+                            t_tol_s: st.policy_config.causal_anchor_t_tol_s,
+                            kills_tol: st.policy_config.causal_anchor_kills_tol,
+                            triggered: false,
+                        },
+                    ));
+                }
+            }
+
+            if let Some((_, _, key, plan)) = best {
+                st.tried_causal_bans.push(key);
+                Some(plan)
+            } else {
+                None
+            }
+        };
+
+        if let Some(ref plan) = chosen_plan {
+            let mut slot = self.backend_slot.lock().unwrap_or_else(|e| e.into_inner());
+            slot.estimator.set_causal_ban(Some(plan.clone()));
+        }
+        chosen_plan
+    }
+
     /// 零拷贝切片入口，供 Rust 内部与离线基准测试复用。
     pub fn on_frame_slice(
         &self,
@@ -1359,6 +1564,7 @@ impl CombatSession {
         let (
             grid_snap,
             dock_snap,
+            policy_config_snap,
             epoch_before,
             tracked_deployed,
             pending_deploy_snap,
@@ -1370,6 +1576,7 @@ impl CombatSession {
             camera_settling_now,
             due_for_policy,
             crisis_peek_eligible,
+            high_alert_snap,
         ) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             // 帧时钟回退保护（如模拟器重启/NTP 校准）：重锚策略门控、手势窗口与规划器计时器，防永久死锁
@@ -1502,9 +1709,16 @@ impl CombatSession {
                 && !st.crisis_peeked_this_interval
                 && half_elapsed;
 
+            let high_alert_snap = if crisis_peek_eligible {
+                std::mem::take(&mut st.high_alert_next_half)
+            } else {
+                false
+            };
+
             (
                 st.config.grid,
                 st.config.dock,
+                st.policy_config.clone(),
                 st.epoch,
                 st.planner.deployed_slots_array(),
                 st.planner.pending_deploy_snapshot(),
@@ -1516,6 +1730,7 @@ impl CombatSession {
                 camera_settling_now,
                 due_for_policy,
                 crisis_peek_eligible,
+                high_alert_snap,
             )
         };
 
@@ -1605,7 +1820,7 @@ impl CombatSession {
                 };
                 let cv2_summary = cv2_frame.as_ref().map(CombatVisionSummary::from);
 
-                let obs_view = estimator.update_from_frame_with_vision_and_crisis(
+                let obs_view = estimator.update_from_frame_with_vision_and_crisis_alert(
                     rgba,
                     width,
                     height,
@@ -1619,6 +1834,8 @@ impl CombatSession {
                     &deploy_cooldown_mask,
                     due_for_policy,
                     crisis_peek_eligible,
+                    &policy_config_snap,
+                    high_alert_snap,
                     cv2_frame.as_ref(),
                 );
                 let is_crisis_peek = !due_for_policy
@@ -1681,6 +1898,8 @@ impl CombatSession {
                 }
                 let hud_present = estimator.battle_hud_present();
                 let detected_speed_x = estimator.detected_speed_x();
+                let est_elapsed_s = estimator.elapsed_s();
+                let est_kills_ratio = estimator.kills_ratio();
                 Some((
                     res,
                     is_crisis_peek,
@@ -1692,6 +1911,8 @@ impl CombatSession {
                     empty_tile_flags,
                     hud_present,
                     detected_speed_x,
+                    est_elapsed_s,
+                    est_kills_ratio,
                     cv2_summary,
                 ))
             }
@@ -1709,6 +1930,8 @@ impl CombatSession {
             empty_tile_flags,
             hud_present,
             detected_speed_x,
+            est_elapsed_s,
+            est_kills_ratio,
             cv2_summary,
         )) = phase2
         else {
@@ -1844,6 +2067,9 @@ impl CombatSession {
             let mut raw = match infer_res {
                 Ok(raw) => raw,
                 Err(CombatError::InferenceFailed(reason)) => {
+                    if is_crisis_peek {
+                        st.crisis_peeked_this_interval = true;
+                    }
                     st.step_count = st.step_count.saturating_add(1);
                     return Ok(st.record_fail_safe(format!("策略推理异常: {reason}"), elapsed_ms));
                 }
@@ -1960,6 +2186,8 @@ impl CombatSession {
                 && !matches!(planned.intent, CombatIntent::Wait | CombatIntent::FailSafe { .. })
                 && planned.steps.is_empty();
             if is_crisis_peek {
+                // Guardrail #2: 一次性 `high_alert_next_half` 在半步危机前瞻消费瞬间立即清零，杜绝跨步残留
+                st.high_alert_next_half = false;
                 let peek_committed = !is_waiting_obs
                     && !matches!(planned.intent, CombatIntent::Wait | CombatIntent::FailSafe { .. })
                     && !action_suppressed;
@@ -1972,6 +2200,9 @@ impl CombatSession {
                     st.crisis_peeked_this_interval = false;
                     st.last_policy_intent_was_wait = false;
                     st.policy_step_count = st.policy_step_count.saturating_add(1);
+                    if let Some((cur_v, _)) = raw.v_obs {
+                        st.prev_v_obs_mean = Some(cur_v);
+                    }
                     if !peek_already_discarded {
                         feedback.peek_resolution = Some((epoch_before, true));
                     }
@@ -1984,6 +2215,33 @@ impl CombatSession {
                 }
             } else if !is_waiting_obs {
                 st.last_policy_intent_was_wait = matches!(planned.intent, CombatIntent::Wait);
+                // Guardrail #2: 仅在常规 1 Hz 策略步上根据 `v_obs_mean` 跨步骤降锁存下一步半拍警报（零因果倒置）
+                if let Some((cur_v, _)) = raw.v_obs {
+                    st.high_alert_next_half = st
+                        .prev_v_obs_mean
+                        .is_some_and(|prev_v| cur_v - prev_v <= -st.policy_config.v_obs_alert_drop);
+                    st.prev_v_obs_mean = Some(cur_v);
+                } else {
+                    st.high_alert_next_half = false;
+                }
+            }
+            // 仅在 ActiveControl 下记录实际放行的战略非 Wait 决策（含子头香农熵），供 Try-3+ 反事实因果分支回溯
+            if cfg.mode == CombatMode::ActiveControl
+                && !is_waiting_obs
+                && !action_suppressed
+                && !matches!(planned.intent, CombatIntent::Wait | CombatIntent::FailSafe { .. })
+            {
+                if st.decision_trace.len() >= DECISION_TRACE_CAP {
+                    st.decision_trace.pop_front();
+                }
+                st.decision_trace.push_back(DecisionTraceEntry {
+                    elapsed_s: est_elapsed_s,
+                    kills_ratio: est_kills_ratio,
+                    intent: planned.intent.clone(),
+                    h_act5: raw.h_act5,
+                    h_slot: raw.h_slot,
+                    h_td: raw.h_td,
+                });
             }
             st.step_count = st.step_count.saturating_add(1);
             st.last_latency_ms = elapsed_ms;
@@ -2435,6 +2693,13 @@ impl CombatSession {
         st.crisis_peeked_this_interval = false;
         st.last_policy_ghost = None;
         st.last_v_obs = None;
+        st.high_alert_next_half = false;
+        st.prev_v_obs_mean = None;
+        st.decision_trace.clear();
+        st.last_trial_trace.clear();
+        st.last_trial_first_leak_t_s = None;
+        st.last_trial_elapsed_s = 0.0;
+        st.tried_causal_bans.clear();
         st.last_cv2_summary = None;
         st.battle_hud_present = false;
         st.detected_speed_x = 1;
@@ -2450,17 +2715,37 @@ impl CombatSession {
     pub fn set_squad_presets(&self, presets_json: String) -> Result<u32, CombatError> {
         let presets: Vec<SquadSlotPreset> = serde_json::from_str(&presets_json)
             .map_err(|e| CombatError::InvalidConfig(format!("解析 SquadSlotPreset JSON 失败: {e}")))?;
-        let (count, names) = {
+        let (count, names, squad_changed) = {
             let mut slot = self.backend_slot.lock().unwrap_or_else(|e| e.into_inner());
+            let old_fp = slot.estimator.squad_fingerprint();
             slot.estimator.set_squad_presets(presets);
+            let new_fp = slot.estimator.squad_fingerprint();
+            let squad_changed = old_fp != 0 && new_fp != old_fp;
+            if squad_changed {
+                slot.backend.reset_memory();
+                if let Some(ref mut vis) = slot.vision {
+                    vis.reset_hidden();
+                }
+            }
             (
                 slot.estimator.active_slot_count() as u32,
                 slot.estimator.squad_names(),
+                squad_changed,
             )
         };
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.squad_names = names;
         st.last_policy_ghost = None;
+        if squad_changed {
+            st.trial_idx = 0;
+            st.high_alert_next_half = false;
+            st.prev_v_obs_mean = None;
+            st.decision_trace.clear();
+            st.last_trial_trace.clear();
+            st.last_trial_first_leak_t_s = None;
+            st.last_trial_elapsed_s = 0.0;
+            st.tried_causal_bans.clear();
+        }
         Ok(count)
     }
 
@@ -2526,8 +2811,17 @@ impl CombatSession {
     /// 显式跨试次切换（Try-N -> Try-(N+1)）：将本试次累计的空间失败图（`cur_*`）与胜负/漏怪/击杀摘要
     /// 晋升至 `prev_*` / `glob[13..15]` 并递增 `trial_idx`；未开启 `multi_trial_memory` 时等价全量清空。
     pub fn begin_next_trial(&self) {
+        // 先无双锁读取本试次的首漏时间与时长，供跨试次后调用 `arm_next_causal_ban()` 仍能定位战略窗
+        let (prev_first_leak, prev_elapsed) = {
+            let slot = self.backend_slot.lock().unwrap_or_else(|e| e.into_inner());
+            (slot.estimator.first_leak_t_s(), slot.estimator.elapsed_s())
+        };
         let (need_reset_backend, new_epoch) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.config.multi_trial_memory && !st.decision_trace.is_empty() {
+                st.last_trial_first_leak_t_s = prev_first_leak;
+                st.last_trial_elapsed_s = prev_elapsed;
+            }
             let need_reset = st.apply_resync_state(false, true);
             (need_reset, st.epoch)
         };
@@ -2541,6 +2835,25 @@ impl CombatSession {
         if need_reset_backend || slot.backend.model_version() == CombatModelVersion::V13 {
             slot.backend.reset_memory();
         }
+    }
+
+    /// 导出结构化单试次结算摘要 JSON（结合外部结算页星级探针结果与局内物理裕度给出 `is_clean_three_star`）。
+    pub fn get_trial_summary_json(&self, settlement_stars: Option<u8>) -> String {
+        let policy_cfg = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.policy_config.clone()
+        };
+        let summary = {
+            let slot = self.backend_slot.lock().unwrap_or_else(|e| e.into_inner());
+            slot.estimator.build_trial_summary(settlement_stars, &policy_cfg)
+        };
+        serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// 从上一试次战略决策轨迹中选择并武装下一条未尝试的反事实因果禁手（Try-3+）；
+    /// 返回 `true` 表示成功武装新禁手，返回 `false` 表示当前窗口内候选已耗尽。
+    pub fn arm_next_causal_ban(&self) -> bool {
+        self.plan_next_causal_ban().is_some()
     }
 
     /// 开启新一轮试次（兼容别名，等价于 `begin_next_trial()`）。
@@ -2691,6 +3004,7 @@ impl CombatSession {
             st.last_frame_ms = None;
             st.last_policy_anchor_ms = None;
             st.next_policy_step_ms = None;
+            st.high_alert_next_half = false;
             st.external_gesture_busy = false;
             st.bullet_time_until_ms = 0;
             st.camera_settling_until_ms = 0;
@@ -2965,6 +3279,9 @@ mod tests {
                 latency_ms: 1.0,
                 note: None,
                 v_obs: None,
+                h_act5: 0.0,
+                h_slot: 0.0,
+                h_td: 0.0,
             },
             RawCombatOutput {
                 intent: CombatIntent::SkillOn { slot: 1 },
@@ -2973,6 +3290,9 @@ mod tests {
                 latency_ms: 1.0,
                 note: None,
                 v_obs: None,
+                h_act5: 0.0,
+                h_slot: 0.0,
+                h_td: 0.0,
             },
         ]);
         let sess = CombatSession::with_backend(Box::new(backend), cfg.clone()).unwrap();
@@ -3007,6 +3327,9 @@ mod tests {
                 latency_ms: 1.0,
                 note: None,
                 v_obs: None,
+                h_act5: 0.0,
+                h_slot: 0.0,
+                h_td: 0.0,
             },
             RawCombatOutput {
                 intent: CombatIntent::Deploy {
@@ -3020,6 +3343,9 @@ mod tests {
                 latency_ms: 1.0,
                 note: None,
                 v_obs: None,
+                h_act5: 0.0,
+                h_slot: 0.0,
+                h_td: 0.0,
             },
             RawCombatOutput {
                 intent: CombatIntent::SkillOn { slot: 2 },
@@ -3028,6 +3354,9 @@ mod tests {
                 latency_ms: 1.0,
                 note: None,
                 v_obs: None,
+                h_act5: 0.0,
+                h_slot: 0.0,
+                h_td: 0.0,
             },
         ]);
         let sess2 = CombatSession::with_backend(Box::new(backend2), active_cfg).unwrap();
@@ -3069,6 +3398,9 @@ mod tests {
                 latency_ms: 2.0,
                 note: None,
                 v_obs: None,
+                h_act5: 0.0,
+                h_slot: 0.0,
+                h_td: 0.0,
             },
             RawCombatOutput {
                 intent: CombatIntent::SkillOn { slot: 1 },
@@ -3077,6 +3409,9 @@ mod tests {
                 latency_ms: 2.0,
                 note: None,
                 v_obs: None,
+                h_act5: 0.0,
+                h_slot: 0.0,
+                h_td: 0.0,
             },
             RawCombatOutput {
                 intent: CombatIntent::Retreat { slot: 1 },
@@ -3085,6 +3420,9 @@ mod tests {
                 latency_ms: 2.0,
                 note: None,
                 v_obs: None,
+                h_act5: 0.0,
+                h_slot: 0.0,
+                h_td: 0.0,
             },
         ]);
         let session = CombatSession::with_backend(Box::new(backend), cfg).unwrap();
@@ -3218,6 +3556,9 @@ mod tests {
             latency_ms: 1.0,
             note: None,
             v_obs: None,
+            h_act5: 0.0,
+            h_slot: 0.0,
+            h_td: 0.0,
         }]);
         let sess_nan = CombatSession::with_backend(Box::new(nan_backend), cfg.clone()).unwrap();
         let d_nan = sess_nan
@@ -3240,6 +3581,9 @@ mod tests {
             latency_ms: 1.0,
             note: None,
             v_obs: None,
+            h_act5: 0.0,
+            h_slot: 0.0,
+            h_td: 0.0,
         }]);
         let sess_oob = CombatSession::with_backend(Box::new(oob_backend), cfg.clone()).unwrap();
         let d_oob = sess_oob
@@ -3286,6 +3630,9 @@ mod tests {
                 latency_ms: 1.0,
                 note: None,
                 v_obs: None,
+                h_act5: 0.0,
+                h_slot: 0.0,
+                h_td: 0.0,
             },
             &bad_cfg,
             &layout,
@@ -3352,6 +3699,9 @@ mod tests {
                     latency_ms: 1.0,
                     note: None,
                     v_obs: None,
+                    h_act5: 0.0,
+                    h_slot: 0.0,
+                    h_td: 0.0,
                 }),
                 Ok(RawCombatOutput {
                     intent: CombatIntent::SkillOn { slot: 0 },
@@ -3360,6 +3710,9 @@ mod tests {
                     latency_ms: 1.0,
                     note: None,
                     v_obs: None,
+                    h_act5: 0.0,
+                    h_slot: 0.0,
+                    h_td: 0.0,
                 }),
             ],
             resets.clone(),
@@ -3418,6 +3771,9 @@ mod tests {
                     latency_ms: 5.0,
                     note: None,
                     v_obs: None,
+                    h_act5: 0.0,
+                    h_slot: 0.0,
+                    h_td: 0.0,
                 })
             }
             fn reset_memory(&mut self) {}
@@ -3472,6 +3828,9 @@ mod tests {
             latency_ms: 0.0,
             note: Some("waiting_v7_obs".to_string()),
             v_obs: None,
+            h_act5: 0.0,
+            h_slot: 0.0,
+            h_td: 0.0,
         }]);
         let sess = CombatSession::with_backend(Box::new(backend), cfg).unwrap();
         let frame = vec![0u8; 320 * 180 * 4];
@@ -3507,6 +3866,9 @@ mod tests {
                 latency_ms: 1.5,
                 note: None,
                 v_obs: None,
+                h_act5: 0.0,
+                h_slot: 0.0,
+                h_td: 0.0,
             }]);
             let sess = CombatSession::with_backend(Box::new(backend), dry_cfg.clone()).unwrap();
             let dec = sess
@@ -3533,6 +3895,9 @@ mod tests {
                 latency_ms: 1.5,
                 note: None,
                 v_obs: None,
+                h_act5: 0.0,
+                h_slot: 0.0,
+                h_td: 0.0,
             }]);
             let sess = CombatSession::with_backend(Box::new(backend), act_cfg.clone()).unwrap();
             let dec = sess
@@ -3579,6 +3944,9 @@ mod tests {
                     latency_ms: 2.0,
                     note: None,
                     v_obs: None,
+                    h_act5: 0.0,
+                    h_slot: 0.0,
+                    h_td: 0.0,
                 })
             }
             fn reset_memory(&mut self) {}
@@ -3674,6 +4042,9 @@ mod tests {
             latency_ms: 1.0,
             note: None,
             v_obs: None,
+            h_act5: 0.0,
+            h_slot: 0.0,
+            h_td: 0.0,
         };
         let dep_out = RawCombatOutput {
             intent: CombatIntent::Deploy {
@@ -3687,6 +4058,9 @@ mod tests {
             latency_ms: 1.0,
             note: None,
             v_obs: None,
+            h_act5: 0.0,
+            h_slot: 0.0,
+            h_td: 0.0,
         };
         let backend = FixedBackend::new(vec![
             wait_out.clone(),
@@ -3905,6 +4279,9 @@ mod tests {
             latency_ms: 14.0,
             note: None,
             v_obs: Some((0.83, 0.12)),
+            h_act5: 0.0,
+            h_slot: 0.0,
+            h_td: 0.0,
         };
         let wait_out = RawCombatOutput {
             intent: CombatIntent::Wait,
@@ -3913,6 +4290,9 @@ mod tests {
             latency_ms: 11.0,
             note: None,
             v_obs: Some((0.80, 0.11)),
+            h_act5: 0.0,
+            h_slot: 0.0,
+            h_td: 0.0,
         };
 
         let mut cfg = default_combat_config();
@@ -4039,6 +4419,9 @@ mod tests {
             latency_ms: 0.0,
             note: Some("waiting_v11_obs".to_string()),
             v_obs: None,
+            h_act5: 0.0,
+            h_slot: 0.0,
+            h_td: 0.0,
         }]);
         let waiting_sess =
             CombatSession::with_backend(Box::new(waiting_backend), default_combat_config()).unwrap();
@@ -4097,6 +4480,9 @@ mod tests {
             latency_ms: 0.0,
             note: Some("waiting_v11_obs".to_string()),
             v_obs: None,
+            h_act5: 0.0,
+            h_slot: 0.0,
+            h_td: 0.0,
         };
         let normal_wait = RawCombatOutput {
             intent: CombatIntent::Wait,
@@ -4105,6 +4491,9 @@ mod tests {
             latency_ms: 5.0,
             note: None,
             v_obs: None,
+            h_act5: 0.0,
+            h_slot: 0.0,
+            h_td: 0.0,
         };
         let sess1 = CombatSession::with_backend(
             Box::new(ScriptedV11Backend {
@@ -4158,6 +4547,9 @@ mod tests {
             latency_ms: 5.0,
             note: None,
             v_obs: None,
+            h_act5: 0.0,
+            h_slot: 0.0,
+            h_td: 0.0,
         };
         let skill_out = RawCombatOutput {
             intent: CombatIntent::SkillOn { slot: 0 },
@@ -4166,6 +4558,9 @@ mod tests {
             latency_ms: 5.0,
             note: None,
             v_obs: None,
+            h_act5: 0.0,
+            h_slot: 0.0,
+            h_td: 0.0,
         };
         let wait_ok = RawCombatOutput {
             intent: CombatIntent::Wait,
@@ -4174,6 +4569,9 @@ mod tests {
             latency_ms: 5.0,
             note: None,
             v_obs: None,
+            h_act5: 0.0,
+            h_slot: 0.0,
+            h_td: 0.0,
         };
         let sess2 = CombatSession::with_backend(
             Box::new(ScriptedV11Backend {
@@ -4337,6 +4735,9 @@ mod tests {
             latency_ms: 4.0,
             note: None,
             v_obs: None,
+            h_act5: 0.0,
+            h_slot: 0.0,
+            h_td: 0.0,
         };
         let mut fb = EstimatorFeedback::default();
         let mut opened_radial = None;
@@ -4543,6 +4944,9 @@ mod tests {
                         latency_ms: 8.0,
                         note: None,
                         v_obs: None,
+                        h_act5: 0.0,
+                        h_slot: 0.0,
+                        h_td: 0.0,
                     },
                     RawCombatOutput {
                         intent: CombatIntent::SkillOn { slot: 1 },
@@ -4551,6 +4955,9 @@ mod tests {
                         latency_ms: 8.0,
                         note: None,
                         v_obs: None,
+                        h_act5: 0.0,
+                        h_slot: 0.0,
+                        h_td: 0.0,
                     },
                     RawCombatOutput {
                         intent: CombatIntent::Retreat { slot: 2 },
@@ -4559,6 +4966,9 @@ mod tests {
                         latency_ms: 8.0,
                         note: None,
                         v_obs: None,
+                        h_act5: 0.0,
+                        h_slot: 0.0,
+                        h_td: 0.0,
                     },
                 ],
             }),
@@ -4636,6 +5046,9 @@ mod tests {
                         latency_ms: 5.0,
                         note: None,
                         v_obs: None,
+                        h_act5: 0.0,
+                        h_slot: 0.0,
+                        h_td: 0.0,
                     },
                     RawCombatOutput {
                         intent: CombatIntent::SkillOn { slot: 0 },
@@ -4644,6 +5057,9 @@ mod tests {
                         latency_ms: 5.0,
                         note: None,
                         v_obs: None,
+                        h_act5: 0.0,
+                        h_slot: 0.0,
+                        h_td: 0.0,
                     },
                 ],
             }),
@@ -4695,6 +5111,9 @@ mod tests {
             latency_ms: 4.0,
             note: None,
             v_obs: None,
+            h_act5: 0.0,
+            h_slot: 0.0,
+            h_td: 0.0,
         };
         let mut planner = IntentToGesturePlanner::new();
         let planned =
@@ -4745,6 +5164,9 @@ mod tests {
                     latency_ms: 1.0,
                     note: None,
                     v_obs: None,
+                    h_act5: 0.0,
+                    h_slot: 0.0,
+                    h_td: 0.0,
                 })
             }
             fn reset_memory(&mut self) {}
@@ -4818,6 +5240,9 @@ mod tests {
             latency_ms: 1.0,
             note: None,
             v_obs: None,
+            h_act5: 0.0,
+            h_slot: 0.0,
+            h_td: 0.0,
         };
         let dep_out = RawCombatOutput {
             intent: CombatIntent::Deploy {
@@ -4831,6 +5256,9 @@ mod tests {
             latency_ms: 1.0,
             note: None,
             v_obs: None,
+            h_act5: 0.0,
+            h_slot: 0.0,
+            h_td: 0.0,
         };
         let backend = FixedBackend::new(vec![
             wait_out.clone(),
@@ -4967,6 +5395,9 @@ mod tests {
                         latency_ms: 8.5,
                         note: None,
                         v_obs: Some((0.82, 0.11)),
+                        h_act5: 0.0,
+                        h_slot: 0.0,
+                        h_td: 0.0,
                     },
                     _ => RawCombatOutput {
                         intent: CombatIntent::Wait,
@@ -4975,6 +5406,9 @@ mod tests {
                         latency_ms: 8.0,
                         note: None,
                         v_obs: Some((0.85, 0.10)),
+                        h_act5: 0.0,
+                        h_slot: 0.0,
+                        h_td: 0.0,
                     },
                 };
                 self.step += 1;
@@ -5035,6 +5469,9 @@ mod tests {
                     latency_ms: 1.0,
                     note: None,
                     v_obs: None,
+                    h_act5: 0.0,
+                    h_slot: 0.0,
+                    h_td: 0.0,
                 })
             }
             fn reset_memory(&mut self) {}
@@ -5335,6 +5772,9 @@ mod tests {
                     latency_ms: 1.0,
                     note: None,
                     v_obs: None,
+                    h_act5: 0.0,
+                    h_slot: 0.0,
+                    h_td: 0.0,
                 },
                 RawCombatOutput {
                     intent: CombatIntent::SkillOn { slot: 1 },
@@ -5343,6 +5783,9 @@ mod tests {
                     latency_ms: 1.0,
                     note: None,
                     v_obs: None,
+                    h_act5: 0.0,
+                    h_slot: 0.0,
+                    h_td: 0.0,
                 },
                 RawCombatOutput {
                     intent: CombatIntent::Retreat { slot: 1 },
@@ -5351,6 +5794,9 @@ mod tests {
                     latency_ms: 1.0,
                     note: None,
                     v_obs: None,
+                    h_act5: 0.0,
+                    h_slot: 0.0,
+                    h_td: 0.0,
                 },
             ],
         };
@@ -5480,6 +5926,9 @@ mod tests {
                 latency_ms: 1.0,
                 note: None,
                 v_obs: None,
+                h_act5: 0.0,
+                h_slot: 0.0,
+                h_td: 0.0,
             },
             RawCombatOutput {
                 intent: CombatIntent::SkillOn { slot: 0 },
@@ -5488,6 +5937,9 @@ mod tests {
                 latency_ms: 1.0,
                 note: None,
                 v_obs: None,
+                h_act5: 0.0,
+                h_slot: 0.0,
+                h_td: 0.0,
             },
         ]);
         let sess_a = CombatSession::with_backend(Box::new(backend_a), cfg.clone()).unwrap();
@@ -5547,6 +5999,9 @@ mod tests {
                 latency_ms: 1.0,
                 note: None,
                 v_obs: None,
+                h_act5: 0.0,
+                h_slot: 0.0,
+                h_td: 0.0,
             },
             RawCombatOutput {
                 intent: CombatIntent::Retreat { slot: 0 },
@@ -5555,6 +6010,9 @@ mod tests {
                 latency_ms: 1.0,
                 note: None,
                 v_obs: None,
+                h_act5: 0.0,
+                h_slot: 0.0,
+                h_td: 0.0,
             },
         ]);
         let sess_b = CombatSession::with_backend(Box::new(backend_b), cfg).unwrap();
@@ -5602,6 +6060,9 @@ mod tests {
                     latency_ms: 1.0,
                     note: None,
                     v_obs: None,
+                    h_act5: 0.0,
+                    h_slot: 0.0,
+                    h_td: 0.0,
                 },
                 RawCombatOutput {
                     intent: CombatIntent::SkillOn { slot: 0 },
@@ -5610,6 +6071,9 @@ mod tests {
                     latency_ms: 1.0,
                     note: None,
                     v_obs: None,
+                    h_act5: 0.0,
+                    h_slot: 0.0,
+                    h_td: 0.0,
                 },
             ]);
             let s = CombatSession::with_backend(Box::new(backend), cfg.clone()).unwrap();
@@ -5748,6 +6212,9 @@ mod tests {
                     latency_ms: 1.0,
                     note: None,
                     v_obs: None,
+                    h_act5: 0.0,
+                    h_slot: 0.0,
+                    h_td: 0.0,
                 })
             }
         }
@@ -5872,6 +6339,9 @@ mod tests {
                     latency_ms: 1.0,
                     note: None,
                     v_obs: None,
+                    h_act5: 0.0,
+                    h_slot: 0.0,
+                    h_td: 0.0,
                 })
             }
         }
@@ -5992,6 +6462,9 @@ mod tests {
                     latency_ms: 1.0,
                     note: None,
                     v_obs: None,
+                    h_act5: 0.0,
+                    h_slot: 0.0,
+                    h_td: 0.0,
                 })
             }
             fn step_peek(&mut self, _obs: &CombatFrameObs<'_>) -> Result<RawCombatOutput, CombatError> {
@@ -6010,6 +6483,9 @@ mod tests {
                     latency_ms: 1.0,
                     note: None,
                     v_obs: None,
+                    h_act5: 0.0,
+                    h_slot: 0.0,
+                    h_td: 0.0,
                 })
             }
             fn commit_peek(&mut self) {
@@ -6208,6 +6684,9 @@ mod tests {
             latency_ms: 1.0,
             note: None,
             v_obs: None,
+            h_act5: 0.0,
+            h_slot: 0.0,
+            h_td: 0.0,
         };
         let mut fb = EstimatorFeedback::default();
         let mut radial = None;
@@ -6229,6 +6708,9 @@ mod tests {
             latency_ms: 1.0,
             note: None,
             v_obs: None,
+            h_act5: 0.0,
+            h_slot: 0.0,
+            h_td: 0.0,
         };
         let p_sk1 = planner.plan_with_context(
             &raw_sk1, &cfg, &layout, None, None, None, true, false, now_ms, true, false, &mut fb,
@@ -6248,6 +6730,9 @@ mod tests {
             latency_ms: 1.0,
             note: None,
             v_obs: None,
+            h_act5: 0.0,
+            h_slot: 0.0,
+            h_td: 0.0,
         };
         let p_sk0_rad = planner.plan_with_context(
             &raw_sk0, &cfg, &layout, None, None, None, true, true, now_ms, true, false, &mut fb,
@@ -6297,6 +6782,9 @@ mod tests {
                 latency_ms: 1.0,
                 note: None,
                 v_obs: None,
+                h_act5: 0.0,
+                h_slot: 0.0,
+                h_td: 0.0,
             },
             RawCombatOutput {
                 intent: CombatIntent::SkillOn { slot: 0 },
@@ -6305,6 +6793,9 @@ mod tests {
                 latency_ms: 1.0,
                 note: None,
                 v_obs: None,
+                h_act5: 0.0,
+                h_slot: 0.0,
+                h_td: 0.0,
             },
             RawCombatOutput {
                 intent: CombatIntent::Wait,
@@ -6313,6 +6804,9 @@ mod tests {
                 latency_ms: 1.0,
                 note: None,
                 v_obs: None,
+                h_act5: 0.0,
+                h_slot: 0.0,
+                h_td: 0.0,
             },
         ]);
         let sess = CombatSession::with_backend(Box::new(backend), cfg).unwrap();
@@ -6410,6 +6904,9 @@ mod tests {
             latency_ms: 1.0,
             note: None,
             v_obs: None,
+            h_act5: 0.0,
+            h_slot: 0.0,
+            h_td: 0.0,
         }]);
         let sess = CombatSession::with_backend(Box::new(backend), cfg).unwrap();
         sess.load_stage_preset(preset_json).unwrap();
@@ -6431,5 +6928,401 @@ mod tests {
         assert_eq!(st.planner.deploy_missed, 0, "must NOT record fake deploy_miss");
         assert_eq!(st.planner.slot_consec_misses[0], 0, "must NOT increment consec_misses");
         assert_eq!(st.planner.slot_miss_until_ms[0], 0, "must NOT apply 2.5s slot backoff");
+    }
+
+    #[test]
+    fn phase_a_guardrail2_one_shot_high_alert_v_obs_drop_and_auto_clear() {
+        use std::sync::{
+            atomic::{AtomicU32, Ordering},
+            Arc, Mutex as StdMutex,
+        };
+
+        struct VobsDropSpyBackend {
+            v_obs_seq: Arc<StdMutex<Vec<Option<(f32, f32)>>>>,
+            infer_calls: Arc<AtomicU32>,
+            peek_calls: Arc<AtomicU32>,
+        }
+
+        impl CombatBackend for VobsDropSpyBackend {
+            fn name(&self) -> &str {
+                "ort-v13(d2048,vobs)"
+            }
+            fn model_ready(&self) -> bool {
+                true
+            }
+            fn model_version(&self) -> CombatModelVersion {
+                CombatModelVersion::V13
+            }
+            fn policy_step_interval_ms(&self) -> u64 {
+                1000
+            }
+            fn reset_memory(&mut self) {}
+            fn infer(&mut self, _obs: &CombatFrameObs<'_>) -> Result<RawCombatOutput, CombatError> {
+                let idx = self.infer_calls.fetch_add(1, Ordering::SeqCst) as usize;
+                let v_obs = self
+                    .v_obs_seq
+                    .lock()
+                    .unwrap()
+                    .get(idx)
+                    .copied()
+                    .flatten();
+                Ok(RawCombatOutput {
+                    intent: CombatIntent::Wait,
+                    confidence: 0.9,
+                    target_tile: None,
+                    latency_ms: 1.0,
+                    note: None,
+                    v_obs,
+                    h_act5: 0.1,
+                    h_slot: 0.1,
+                    h_td: 0.1,
+                })
+            }
+            fn step_peek(&mut self, _obs: &CombatFrameObs<'_>) -> Result<RawCombatOutput, CombatError> {
+                self.peek_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(RawCombatOutput {
+                    intent: CombatIntent::Wait,
+                    confidence: 0.9,
+                    target_tile: None,
+                    latency_ms: 1.0,
+                    note: None,
+                    v_obs: None,
+                    h_act5: 0.0,
+                    h_slot: 0.0,
+                    h_td: 0.0,
+                })
+            }
+        }
+
+        let preset_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../android/app/src/main/assets/combat/stages/1-7.json");
+        let preset_json = std::fs::read_to_string(preset_path).unwrap();
+
+        let mut cfg = default_combat_config();
+        cfg.mode = CombatMode::ActiveControl;
+        cfg.multi_trial_memory = true;
+
+        let infer_calls = Arc::new(AtomicU32::new(0));
+        let peek_calls = Arc::new(AtomicU32::new(0));
+        // Step 0: v_obs=2.0 -> no alert
+        // Step 1: v_obs=0.8 (drop = -1.2 <= -1.0) -> latches high_alert_next_half = true!
+        // Step 2: v_obs=0.7 (drop = -0.1 > -1.0) -> high_alert_next_half = false
+        let v_obs_seq = Arc::new(StdMutex::new(vec![
+            Some((2.0, 0.1)),
+            Some((0.8, 0.1)),
+            Some((0.7, 0.1)),
+        ]));
+        let sess = CombatSession::with_backend(
+            Box::new(VobsDropSpyBackend {
+                v_obs_seq,
+                infer_calls: Arc::clone(&infer_calls),
+                peek_calls: Arc::clone(&peek_calls),
+            }),
+            cfg,
+        )
+        .unwrap();
+        sess.load_stage_preset(preset_json).unwrap();
+
+        // 平静画面（无近门红血条敌人，无残血友方），仅靠 high_alert_next_half 触发半步前瞻
+        let w = 640u32;
+        let h = 360u32;
+        let calm = vec![52u8; (w * h * 4) as usize];
+
+        // t=1000ms: Step 0 (v_obs=2.0) -> high_alert=false
+        sess.on_frame_slice(&calm, w, h, 0, 1000, false).unwrap();
+        assert!(!sess.state.lock().unwrap().high_alert_next_half);
+        // t=1500ms: 平静画面 + high_alert=false -> 不触发 step_peek
+        sess.on_frame_slice(&calm, w, h, 0, 1500, false).unwrap();
+        assert_eq!(peek_calls.load(Ordering::SeqCst), 0);
+
+        // t=2000ms: Step 1 (v_obs=0.8, 骤降 -1.2 <= -1.0) -> 置位一次性 high_alert_next_half = true
+        sess.on_frame_slice(&calm, w, h, 0, 2000, false).unwrap();
+        assert!(sess.state.lock().unwrap().high_alert_next_half);
+
+        // t=2500ms: 半步危机前瞻消费 high_alert -> 即使画面平静也触发 1 次 step_peek，且消费瞬间立即自动清零！
+        sess.on_frame_slice(&calm, w, h, 0, 2500, false).unwrap();
+        assert_eq!(
+            peek_calls.load(Ordering::SeqCst),
+            1,
+            "v_obs drop >= 1.0 MUST trigger one-shot +0.5s crisis peek"
+        );
+        assert!(
+            !sess.state.lock().unwrap().high_alert_next_half,
+            "Guardrail #2: high_alert_next_half MUST auto-clear immediately after peek consumes it"
+        );
+
+        // t=3000ms (v_obs=0.7，降幅仅 0.1) + t=3500ms -> 不应再误触发
+        sess.on_frame_slice(&calm, w, h, 0, 3000, false).unwrap();
+        sess.on_frame_slice(&calm, w, h, 0, 3500, false).unwrap();
+        assert_eq!(peek_calls.load(Ordering::SeqCst), 1);
+
+        // 验证 resync 与 begin_next_trial 亦清零 high_alert_next_half
+        sess.state.lock().unwrap().high_alert_next_half = true;
+        sess.resync(false);
+        assert!(!sess.state.lock().unwrap().high_alert_next_half);
+        sess.state.lock().unwrap().high_alert_next_half = true;
+        sess.begin_next_trial();
+        assert!(!sess.state.lock().unwrap().high_alert_next_half);
+    }
+
+    #[test]
+    fn phase_a_arm_next_causal_ban_and_trial_summary_json_end_to_end() {
+        let preset_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../android/app/src/main/assets/combat/stages/1-7.json");
+        let preset_json = std::fs::read_to_string(preset_path).unwrap();
+
+        let mut cfg = default_combat_config();
+        cfg.mode = CombatMode::ActiveControl;
+        cfg.multi_trial_memory = true;
+
+        let sess = CombatSession::with_backend(Box::new(DemoHeuristicBackend::new()), cfg).unwrap();
+        sess.load_stage_preset(preset_json).unwrap();
+
+        // 注入战略决策轨迹（含窗外 1 条 + 窗内 3 条不同熵值的非 Wait 决策）与首漏时刻 t=45.0s
+        {
+            let mut slot = sess.backend_slot.lock().unwrap();
+            slot.estimator.set_ocr_hud_at(Some(10), Some(40), Some(2), 1000);
+            slot.estimator.set_ocr_hud_at(Some(10), Some(40), Some(2), 1250);
+        }
+        {
+            let mut st = sess.state.lock().unwrap();
+            st.decision_trace.push_back(DecisionTraceEntry {
+                elapsed_s: 5.0, // 超出 [20.0, 45.0] 25s 回溯窗
+                kills_ratio: 0.05,
+                intent: CombatIntent::Deploy {
+                    slot: 3,
+                    row: 2,
+                    col: 2,
+                    dir: CombatDirection::Right,
+                },
+                h_act5: 1.5,
+                h_slot: 1.5,
+                h_td: 1.5,
+            });
+            st.decision_trace.push_back(DecisionTraceEntry {
+                elapsed_s: 28.0,
+                kills_ratio: 0.25,
+                intent: CombatIntent::Deploy {
+                    slot: 0,
+                    row: 3,
+                    col: 5,
+                    dir: CombatDirection::Right,
+                },
+                h_act5: 0.9,
+                h_slot: 0.8,
+                h_td: 1.2, // 最高总熵 = 2.9 -> 应最先被选中禁格，其次禁槽
+            });
+            st.decision_trace.push_back(DecisionTraceEntry {
+                elapsed_s: 40.0,
+                kills_ratio: 0.30,
+                intent: CombatIntent::SkillOn { slot: 0 },
+                h_act5: 0.4,
+                h_slot: 0.2,
+                h_td: 0.0, // 总熵 = 0.6 -> 第 3 次武装时应选中 BanActionType(1)
+            });
+        }
+        {
+            let mut st = sess.state.lock().unwrap();
+            st.last_trial_first_leak_t_s = Some(45.0);
+        }
+        // 在 Try-1 上设置 first_leak_t_s = 45.0 并经 begin_next_trial 切入 Try-2，验证跨试次后仍可武装禁手
+        {
+            let mut slot = sess.backend_slot.lock().unwrap();
+            slot.estimator.reset_for_trial(false);
+        }
+        sess.begin_next_trial();
+        // 设定 last_trial_first_leak_t_s = 45.0（因刚才手动 reset_for_trial 归零了 first_leak_t_s）
+        sess.state.lock().unwrap().last_trial_first_leak_t_s = Some(45.0);
+
+        // 第 1 次武装：最高熵的 Deploy(slot=0, r=3, c=5) -> BanDeployTile
+        assert!(sess.arm_next_causal_ban());
+        {
+            let slot = sess.backend_slot.lock().unwrap();
+            let ban = slot.estimator.causal_ban().expect("ban #1 must be installed");
+            assert_eq!(
+                ban.kind,
+                CausalBanKind::BanDeployTile {
+                    slot: 0,
+                    tiles: vec![3 * V7_GRID_W_PAD as u16 + 5],
+                }
+            );
+            assert!((ban.target_t_s - 28.0).abs() < 1e-4);
+        }
+        // 第 2 次武装：该格已试过，自动升级为 BanDeploySlot { slot: 0 }
+        assert!(sess.arm_next_causal_ban());
+        {
+            let slot = sess.backend_slot.lock().unwrap();
+            let ban = slot.estimator.causal_ban().expect("ban #2 must be installed");
+            assert_eq!(ban.kind, CausalBanKind::BanDeploySlot { slot: 0 });
+        }
+        // 第 3 次武装：选中窗内另一决策 SkillOn -> BanActionType { act_type_idx: 1 }
+        assert!(sess.arm_next_causal_ban());
+        {
+            let slot = sess.backend_slot.lock().unwrap();
+            let ban = slot.estimator.causal_ban().expect("ban #3 must be installed");
+            assert_eq!(ban.kind, CausalBanKind::BanActionType { act_type_idx: 1 });
+        }
+        // 第 4 次武装：窗内全部候选已耗尽（窗外 t=5.0s 不纳入）-> 返回 false
+        assert!(!sess.arm_next_causal_ban());
+
+        // 验证 get_trial_summary_json 返回合法可反序列化的 TrialSummary JSON：
+        // 未观测到青蓝血条时必须 Fail-Closed（min_deployed_hp_seen==0.0, is_clean_three_star==false）
+        let json_str = sess.get_trial_summary_json(Some(3));
+        let parsed: crate::combat::estimator::TrialSummary =
+            serde_json::from_str(&json_str).expect("trial summary JSON must parse cleanly");
+        assert_eq!(parsed.settlement_stars, Some(3));
+        assert_eq!(parsed.min_deployed_hp_seen, 0.0);
+        assert!(
+            !parsed.is_clean_three_star,
+            "unobserved HP must fail closed in get_trial_summary_json"
+        );
+        assert!(!parsed.slot_perfs.is_empty());
+    }
+
+    #[test]
+    fn phase_a_audit_squad_swap_after_failure_leaves_zero_bleed_and_resets_backend_memory() {
+        let preset_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../android/app/src/main/assets/combat/stages/1-7.json");
+        let preset_json = std::fs::read_to_string(preset_path).unwrap();
+
+        let reset_calls = Arc::new(AtomicUsize::new(0));
+        let backend = FixedBackend::with_results(
+            vec![Ok(RawCombatOutput {
+                intent: CombatIntent::Wait,
+                confidence: 0.9,
+                target_tile: None,
+                latency_ms: 1.0,
+                note: None,
+                v_obs: None,
+                h_act5: 0.0,
+                h_slot: 0.0,
+                h_td: 0.0,
+            })],
+            Arc::clone(&reset_calls),
+        );
+
+        let mut cfg = default_combat_config();
+        cfg.mode = CombatMode::ActiveControl;
+        cfg.multi_trial_memory = true;
+
+        let sess = CombatSession::with_backend(Box::new(backend), cfg).unwrap();
+        sess.load_stage_preset(preset_json).unwrap();
+
+        // 注入 Squad A 并模拟 Try-1 战败（finish_trial 刷入合成漏怪到 cur_leak_corridor）
+        let mut squad_a = SquadSlotPreset::standard_8op_defaults();
+        squad_a[0].op_id = "char_151_myrtle".into();
+        sess.set_squad_presets(serde_json::to_string(&squad_a).unwrap())
+            .unwrap();
+        assert!(!sess.finish_trial(false, true));
+        let resets_before_swap = reset_calls.load(Ordering::SeqCst);
+
+        // 换装 Squad B（此时 Squad A 刚刚 finish_trial，cur_leak_corridor 非零）
+        let mut squad_b = squad_a;
+        squad_b[0].op_id = "char_102_texas".into();
+        squad_b[0].cost = 13.0;
+        sess.set_squad_presets(serde_json::to_string(&squad_b).unwrap())
+            .unwrap();
+        assert_eq!(
+            reset_calls.load(Ordering::SeqCst),
+            resets_before_swap + 1,
+            "HIGH #1: squad swap MUST reset backend recurrent memory h_mem"
+        );
+
+        // 紧接着调用 begin_next_trial()：Squad A 残留的 cur_* 已被完全清零，绝不可晋升污染 Squad B 的 prev_* / anchor_snapshot！
+        sess.begin_next_trial();
+        let slot = sess.backend_slot.lock().unwrap();
+        assert!(
+            slot.estimator.anchor_snapshot().is_none(),
+            "Squad A cur_* must NOT promote into Squad B anchor_snapshot"
+        );
+        assert!(
+            slot.estimator.latest_snapshot().is_none(),
+            "Squad A cur_* must NOT promote into Squad B latest_snapshot"
+        );
+    }
+
+    #[test]
+    fn phase_a_audit_unsupervised_htd_excluded_for_non_deploy_and_dry_run_trace_ignored() {
+        let preset_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../android/app/src/main/assets/combat/stages/1-7.json");
+        let preset_json = std::fs::read_to_string(preset_path).unwrap();
+
+        let mut cfg = default_combat_config();
+        cfg.mode = CombatMode::DryRunPreview;
+        cfg.multi_trial_memory = true;
+        let backend = FixedBackend::new(vec![RawCombatOutput {
+            intent: CombatIntent::Deploy {
+                slot: 0,
+                row: 3,
+                col: 5,
+                dir: CombatDirection::Right,
+            },
+            confidence: 0.95,
+            target_tile: Some((3, 5)),
+            latency_ms: 1.0,
+            note: None,
+            v_obs: None,
+            h_act5: 0.5,
+            h_slot: 0.5,
+            h_td: 1.0,
+        }]);
+        let sess = CombatSession::with_backend(Box::new(backend), cfg).unwrap();
+        sess.load_stage_preset(preset_json).unwrap();
+
+        // LOW #7: DryRunPreview 模式下绝不记录 decision_trace
+        let frame = vec![50u8; 640 * 360 * 4];
+        sess.on_frame_slice(&frame, 640, 360, 0, 1000, false).unwrap();
+        assert!(
+            sess.state.lock().unwrap().decision_trace.is_empty(),
+            "DryRunPreview must NEVER record entries into decision_trace"
+        );
+
+        // MEDIUM #4: SkillOn 带有极大未监督 h_td=6.0（但 h_act5+h_slot=0.7）不得压过 Deploy（h_act5+h_slot+h_td=1.5）
+        {
+            let mut st = sess.state.lock().unwrap();
+            st.decision_trace.push_back(DecisionTraceEntry {
+                elapsed_s: 25.0,
+                kills_ratio: 0.30,
+                intent: CombatIntent::Deploy {
+                    slot: 1,
+                    row: 2,
+                    col: 4,
+                    dir: CombatDirection::Left,
+                },
+                h_act5: 0.5,
+                h_slot: 0.4,
+                h_td: 0.6, // supervised total = 1.5
+            });
+            st.decision_trace.push_back(DecisionTraceEntry {
+                elapsed_s: 30.0,
+                kills_ratio: 0.35,
+                intent: CombatIntent::SkillOn { slot: 1 },
+                h_act5: 0.4,
+                h_slot: 0.3,
+                h_td: 6.0, // unsupervised h_td MUST be ignored -> effective total = 0.7 < 1.5
+            });
+            st.last_trial_first_leak_t_s = Some(35.0);
+        }
+        // 将本试次切入 last_trial_trace 后，再次以空 decision_trace 调用 begin_next_trial()，
+        // 验证 LOW #6：空 trace 绝不覆写已保存的 last_trial_first_leak_t_s！
+        sess.begin_next_trial();
+        sess.state.lock().unwrap().last_trial_first_leak_t_s = Some(35.0);
+        sess.begin_next_trial();
+        assert_eq!(
+            sess.state.lock().unwrap().last_trial_first_leak_t_s,
+            Some(35.0),
+            "LOW #6: begin_next_trial with empty decision_trace must NOT overwrite last_trial_first_leak_t_s"
+        );
+
+        let plan = sess
+            .plan_next_causal_ban()
+            .expect("Deploy must be selected first over SkillOn with bogus h_td");
+        assert_eq!(
+            plan.kind,
+            CausalBanKind::BanDeployTile {
+                slot: 1,
+                tiles: vec![2 * V7_GRID_W_PAD as u16 + 4],
+            }
+        );
     }
 }
