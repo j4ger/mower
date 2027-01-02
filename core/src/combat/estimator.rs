@@ -270,6 +270,9 @@ pub struct BattleStateEstimator {
     ally_aggro_tile: [f32; V7_TILES_PAD],
     vis_threat_tile: [f32; V7_TILES_PAD],
     prev_fail_heatmap: [f32; V7_TILES_PAD],
+    /// 已部署槽位 3 帧中值血量滤波环与绑定的格点坐标（抑制单帧技能特效毛刺，零堆分配）。
+    slot_hp_ring: [HpMedianRing; MAX_SQUAD_SLOTS],
+    slot_hp_ring_tile: [Option<TileCoord>; MAX_SQUAD_SLOTS],
     prev_slot_hp: [Option<f32>; MAX_SQUAD_SLOTS],
     slot_last_ranged_hit_s: [Option<f32>; MAX_SQUAD_SLOTS],
     /// 最近受远程攻击格点记录 `Some((last_hit_s, accum_weight))`（3.0s 窗口内衰减归零，输出 `weight / 3.0`）。
@@ -414,6 +417,8 @@ impl BattleStateEstimator {
             ally_aggro_tile: [0.0; V7_TILES_PAD],
             vis_threat_tile: [0.0; V7_TILES_PAD],
             prev_fail_heatmap: [0.0; V7_TILES_PAD],
+            slot_hp_ring: [HpMedianRing::default(); MAX_SQUAD_SLOTS],
+            slot_hp_ring_tile: [None; MAX_SQUAD_SLOTS],
             prev_slot_hp: [None; MAX_SQUAD_SLOTS],
             slot_last_ranged_hit_s: [None; MAX_SQUAD_SLOTS],
             recent_ranged_hit_tiles: [None; V7_TILES_PAD],
@@ -1357,6 +1362,8 @@ impl BattleStateEstimator {
         self.pending_dp_jump = None;
         if s < MAX_SQUAD_SLOTS {
             self.slot_retreat_or_death_s[s] = None;
+            self.slot_hp_ring[s].reset();
+            self.slot_hp_ring_tile[s] = None;
             self.prev_slot_hp[s] = None;
             self.slot_last_ranged_hit_s[s] = None;
             self.slot_crown_streak[s] = 0;
@@ -1386,6 +1393,8 @@ impl BattleStateEstimator {
         self.pending_dp_jump = None;
         if s < MAX_SQUAD_SLOTS {
             self.slot_retreat_or_death_s[s] = Some(self.elapsed_s);
+            self.slot_hp_ring[s].reset();
+            self.slot_hp_ring_tile[s] = None;
             self.prev_slot_hp[s] = None;
             self.slot_last_ranged_hit_s[s] = None;
             self.slot_crown_streak[s] = 0;
@@ -1424,6 +1433,8 @@ impl BattleStateEstimator {
             if let Some(u) = self.deployed_slots_obs[s] {
                 if u.row == row && u.col == col {
                     self.slot_retreat_or_death_s[s] = Some(self.elapsed_s);
+                    self.slot_hp_ring[s].reset();
+                    self.slot_hp_ring_tile[s] = None;
                     self.prev_slot_hp[s] = None;
                     self.slot_last_ranged_hit_s[s] = None;
                 }
@@ -1473,6 +1484,8 @@ impl BattleStateEstimator {
         let s = logical_slot as usize;
         if s < MAX_SQUAD_SLOTS {
             self.slot_retreat_or_death_s[s] = Some(self.elapsed_s);
+            self.slot_hp_ring[s].reset();
+            self.slot_hp_ring_tile[s] = None;
             self.prev_slot_hp[s] = None;
             self.slot_last_ranged_hit_s[s] = None;
             self.slot_crown_streak[s] = 0;
@@ -1539,6 +1552,8 @@ impl BattleStateEstimator {
         self.prev_spawn_enemy_active.fill(false);
         self.last_active_enemies = 0;
         self.last_skill_ready_tiles = 0;
+        self.slot_hp_ring.fill(HpMedianRing::default());
+        self.slot_hp_ring_tile.fill(None);
         self.prev_slot_hp.fill(None);
         self.slot_last_ranged_hit_s.fill(None);
         self.recent_ranged_hit_tiles.fill(None);
@@ -2395,6 +2410,23 @@ impl BattleStateEstimator {
                     }
                 }
             }
+            // 子弹时间/相机回正期间不向 3 帧中值环推入压暗噪声帧，若槽位已有有效中值则直接沿用，防止拖拽闪屏拉低血量读数
+            for k in 0..model_slots {
+                let Some(unit) = self.deployed_slots_obs[k] else {
+                    continue;
+                };
+                if self.slot_hp_ring_tile[k] == Some((unit.row, unit.col)) {
+                    if let Some(smoothed) = self.slot_hp_ring[k].current_median() {
+                        let p_idx = (unit.row as usize) * V7_GRID_W_PAD + (unit.col as usize);
+                        self.ally_hp[p_idx] = smoothed;
+                        self.ally_injured[p_idx] = if tile_unhealable[p_idx] {
+                            0.0
+                        } else {
+                            0.35 + (1.0 - smoothed)
+                        };
+                    }
+                }
+            }
             self.last_active_enemies = 0;
             self.last_skill_ready_tiles = 0;
         } else {
@@ -2751,16 +2783,34 @@ impl BattleStateEstimator {
                 }
             }
 
-            // 4.5) 4 FPS 视觉远程受击启发式追踪（每帧执行，确保 1 Hz 策略步之间不遗漏远程掉血事件）
+            // 4.5) 4 FPS 槽位 3 帧中值血量滤波 + 视觉远程受击启发式追踪（零堆分配）
+            // 为什么在写回 grid[12] / squad[d_off+4] 与检测掉血前做 3 帧中值：
+            // 技能特效闪光常在单帧内截断或遮挡血条导致虚假低血量尖刺，3 帧中值能零响应滤除单帧毛刺，
+            // 同时对连续 2 帧真实掉血在 <=0.5s（4 FPS）内全量响应，不遗漏远程受击事件。
             for k in 0..model_slots {
                 let Some(unit) = self.deployed_slots_obs[k] else {
+                    self.slot_hp_ring[k].reset();
+                    self.slot_hp_ring_tile[k] = None;
                     self.prev_slot_hp[k] = None;
                     continue;
                 };
                 let ur = unit.row as usize;
                 let uc = unit.col as usize;
                 let p_idx = ur * V7_GRID_W_PAD + uc;
-                let cur_hp = self.ally_hp[p_idx];
+                let coord = (unit.row, unit.col);
+                if self.slot_hp_ring_tile[k] != Some(coord) {
+                    self.slot_hp_ring[k].reset();
+                    self.slot_hp_ring_tile[k] = Some(coord);
+                    self.prev_slot_hp[k] = None;
+                }
+                let raw_hp = self.ally_hp[p_idx].clamp(0.0, 1.0);
+                let cur_hp = self.slot_hp_ring[k].push_and_median(raw_hp);
+                self.ally_hp[p_idx] = cur_hp;
+                self.ally_injured[p_idx] = if tile_unhealable[p_idx] {
+                    0.0
+                } else {
+                    0.35 + (1.0 - cur_hp)
+                };
 
                 let mut local_foes = self.ground_enemy[p_idx];
                 if uc > 0 {
@@ -4645,6 +4695,57 @@ impl BattleStateEstimator {
     }
 }
 
+/// 单槽位 3 帧滑动中值滤波器（固定 `[f32; 3]` 栈缓冲，零堆分配）。
+///
+/// 为什么用 3 帧中值而不是 EMA：
+/// 单帧战斗特效遮挡或闪光会将血条读数瞬时拉低，EMA 会立即产生 `>= RANGED_HIT_HP_DROP_MIN` 的虚假掉血；
+/// 3 帧中值对单帧尖刺完全免疫，而对真实持续掉血在 2 帧（4 FPS 下 <=0.5s）内完整跟进。
+#[derive(Clone, Copy, Debug, Default)]
+struct HpMedianRing {
+    buf: [f32; 3],
+    len: u8,
+    next: u8,
+}
+
+impl HpMedianRing {
+    #[inline]
+    fn reset(&mut self) {
+        self.buf = [0.0; 3];
+        self.len = 0;
+        self.next = 0;
+    }
+
+    #[inline]
+    fn current_median(&self) -> Option<f32> {
+        match self.len {
+            0 => None,
+            1 => Some(self.buf[0]),
+            2 => Some(0.5 * (self.buf[0] + self.buf[1])),
+            _ => Some(median3(self.buf[0], self.buf[1], self.buf[2])),
+        }
+    }
+
+    #[inline]
+    fn push_and_median(&mut self, hp: f32) -> f32 {
+        let idx = self.next as usize;
+        self.buf[idx] = hp;
+        self.next = ((idx + 1) % 3) as u8;
+        if self.len < 3 {
+            self.len += 1;
+        }
+        match self.len {
+            1 => self.buf[0],
+            2 => 0.5 * (self.buf[0] + self.buf[1]),
+            _ => median3(self.buf[0], self.buf[1], self.buf[2]),
+        }
+    }
+}
+
+#[inline]
+fn median3(a: f32, b: f32, c: f32) -> f32 {
+    a.max(b).min(c).max(a.min(b))
+}
+
 struct TileSample {
     mean_rgb: [f32; 3],
     cyan_hits: u8,
@@ -4654,15 +4755,42 @@ struct TileSample {
     coarse_red_hits: u8,
     upper_red_hits: u8,
     lower_red_hits: u8,
-    /// 峰值青蓝血条行上 20 列水平扫描测得的精确友方血量比例 `[0.05, 1.0]`。
+    /// 经过暗空槽/上下高对比边缘校验的友方有效血量比例（青蓝血条 + 右侧紧邻白银护盾段，`[0.05, 1.0]`）。
     cyan_hp_ratio: Option<f32>,
     /// 峰值红血条行上 20 列水平扫描测得的精确敌方血量比例 `[0.05, 1.0]`。
     red_hp_ratio: Option<f32>,
 }
 
+/// 明日方舟友方青蓝血条像素判定。
+///
+/// 为什么将红通道上限放宽至 `0.52` 并增加 `g - r >= 0.13 && b - g <= 0.28`：
+/// 真机与 Waydroid 无损 1080p 渲染的友方血条实测为 RGB(110, 190, 228) = (0.431, 0.745, 0.894)，
+/// 旧阈值 `r <= 0.42` 会误杀全部无损真机血条像素；同时 `b - g <= 0.28` 与 `g - r >= 0.13`
+/// 可有效区分深蓝目标门边框、海水及偏灰蓝色地砖。
 #[inline]
 fn is_cyan_hp_px(r: f32, g: f32, b: f32) -> bool {
-    b >= 0.62 && g >= 0.45 && r <= 0.42 && (b - r) >= 0.25
+    b >= 0.60
+        && g >= 0.46
+        && r <= 0.52
+        && (b - r) >= 0.23
+        && (g - r) >= 0.13
+        && (b - g) <= 0.28
+}
+
+/// 友方血条右侧紧邻的白色/银色护盾段判定，避免带护盾干员被误判为残血。
+#[inline]
+fn is_shield_hp_px(r: f32, g: f32, b: f32) -> bool {
+    let mn = r.min(g).min(b);
+    let mx = r.max(g).max(b);
+    mn >= 0.78 && (mx - mn) <= 0.14
+}
+
+/// 残血血条右侧暗炭灰空槽（`#181818–#383838`）判定，用于排除蓝色地板/水面/底栏误检。
+#[inline]
+fn is_dark_track_px(r: f32, g: f32, b: f32) -> bool {
+    let mn = r.min(g).min(b);
+    let mx = r.max(g).max(b);
+    mx <= 0.38 && (mx - mn) <= 0.14 && (b - r) <= 0.12
 }
 
 #[inline]
@@ -4670,12 +4798,13 @@ fn is_red_hp_px(r: f32, g: f32, b: f32) -> bool {
     r >= 0.70 && g <= 0.34 && b <= 0.34 && (r - g.max(b)) >= 0.34
 }
 
-/// 5×5 背景均值 + `y_step = 1` 逐行血条定位与 20 列水平填充率扫描 + 头顶金色技能就绪菱形扫描（零堆分配）。
+/// 5×5 背景均值 + `y_step = 1` 逐行血条几何校验（暗空槽 + 上下高对比边缘 + 右侧白银护盾段）+ 金色技能皇冠扫描（零堆分配）。
 ///
-/// 为什么不能按粗步长累加垂直像素数估血量：
-/// 半分辨率 540p 下血条仅 2~4px 粗，`y_step=2` 跨行抖动会导致 `cyan_hits` 瞬变 ±4（约 ±0.36 血量抖动），
-/// 进而误触发 `RANGED_HIT_HP_DROP_MIN` 并污染 `ranged_threat_tile`；
-/// 改为 `y_step=1` 锁定峰值行再沿该行做 20 列均匀水平采样后，血量精度稳定在 ±0.05 且不受 1px 纵移影响。
+/// 为什么不能直接凭单点青蓝像素计数判定友方血条：
+/// 1) 冰雪/水域/海洋关卡（如 6-5/6-16/4-10/SV-7）的地砖与蓝门边框富含青蓝色，单点计数会产生 14%~77% 误报；
+/// 2) 真实明日方舟血条必定是细水平条带（占格高 <=12%）、从左侧起始连续延伸、上下存在清晰色差/亮度边界
+///    （上方暗描边、下方技力条或暗槽），且非满血时右侧紧邻暗炭灰空槽（或白色护盾段后再接暗槽）；
+/// 3) 采样水平带中心行 `py = (up + dn) / 2` 可避开顶部 1px 抗锯齿混合带并消除 540p/1080p 纵向抖动。
 #[inline]
 fn sample_tile_dense(
     rgba: &[u8],
@@ -4694,7 +4823,6 @@ fn sample_tile_dense(
     let span_y = y1 - y0;
 
     let mut sum = [0.0f32; 3];
-    let mut cyan_hits = 0u8;
     let mut yellow_hits = 0u8;
     let mut crown_gold_hits = 0u8;
     let mut red_hits = 0u8;
@@ -4719,9 +4847,7 @@ fn sample_tile_dense(
             sum[1] += g;
             sum[2] += b;
 
-            if is_cyan_hp_px(r, g, b) {
-                cyan_hits = cyan_hits.saturating_add(1);
-            }
+            // 5×5 粗采样不累计 cyan_hits：干员蓝色披风、蓝门边框与冰面地砖会在此触发大量虚假友方血条误报
             if r >= 0.68 && g >= 0.60 && b <= 0.38 && (r - b) >= 0.30 {
                 yellow_hits = yellow_hits.saturating_add(1);
             }
@@ -4743,9 +4869,10 @@ fn sample_tile_dense(
         }
     }
 
-    // 底部血条/技力条逐行扫描（严格 y_step = 1 × 8 探测列），精确定位峰值青蓝/红血条行
+    // 底部血条/技力条逐行扫描（严格 y_step = 1 × 8 探测列），收集青蓝条带与峰值红血条行
     let bar_y0 = (y0 + (span_y * 62) / 100).min(sh.saturating_sub(1));
-    let bar_y1 = (y1 + (span_y / 12)).min(sh).max(bar_y0 + 1);
+    // 高台干员血条在透视下可贴近 y1 下缘 5%~8%，放宽至 y1 + span_y/10 确保无损 1080p 不漏检
+    let bar_y1 = (y1 + (span_y / 10)).min(sh).max(bar_y0 + 1);
     let bar_x0 = (x0 + (span_x * 15) / 100).min(x1 - 1);
     let bar_x1 = (x0 + (span_x * 85) / 100).clamp(bar_x0 + 1, x1);
     let bar_span_x = bar_x1 - bar_x0;
@@ -4756,9 +4883,12 @@ fn sample_tile_dense(
         *slot = (bar_x0 + (i * bar_span_x + bar_span_x / 2) / PROBE_COLS).min(bar_x1 - 1);
     }
 
-    let mut best_cyan_row: Option<(usize, u8)> = None;
+    const MAX_BAR_ROWS: usize = 160;
+    let mut row_cyan_counts = [0u8; MAX_BAR_ROWS];
+    let n_bar_rows = (bar_y1 - bar_y0).min(MAX_BAR_ROWS);
+    let mut any_bar_cyan = false;
     let mut best_red_row: Option<(usize, u8)> = None;
-    for py in bar_y0..bar_y1 {
+    for (rel_y, py) in (bar_y0..bar_y1).enumerate() {
         let row_off = py * stride;
         let mut row_cyan = 0u8;
         let mut row_red = 0u8;
@@ -4768,7 +4898,6 @@ fn sample_tile_dense(
             let g = rgba[idx + 1] as f32 * (1.0 / 255.0);
             let b = rgba[idx + 2] as f32 * (1.0 / 255.0);
             if is_cyan_hp_px(r, g, b) {
-                cyan_hits = cyan_hits.saturating_add(1);
                 row_cyan = row_cyan.saturating_add(1);
             }
             if r >= 0.72 && g >= 0.62 && b <= 0.32 && (r - b) >= 0.35 {
@@ -4780,37 +4909,251 @@ fn sample_tile_dense(
                 row_red = row_red.saturating_add(1);
             }
         }
-        if row_cyan > 0 && best_cyan_row.map_or(true, |(_, best_c)| row_cyan > best_c) {
-            best_cyan_row = Some((py, row_cyan));
+        if rel_y < n_bar_rows {
+            row_cyan_counts[rel_y] = row_cyan;
+            if row_cyan > 0 {
+                any_bar_cyan = true;
+            }
         }
         if row_red > 0 && best_red_row.map_or(true, |(_, best_r)| row_red > best_r) {
             best_red_row = Some((py, row_red));
         }
     }
 
-    // 沿峰值血条行做 20 列均匀水平采样，计算真实横向填充比例
+    // 沿候选青蓝水平带中心行做 20 列扫描，叠加：
+    // 1) 细条带厚度上限（拒绝均匀蓝色地板/水面）；
+    // 2) 左锚定连续青蓝段 + 右侧紧邻白色护盾段；
+    // 3) 非满血时右侧暗炭灰空槽校验；
+    // 4) 条带上下高对比色差/亮度跳变校验。
     const HP_SCAN_COLS: usize = 20;
-    let cyan_hp_ratio = best_cyan_row.map(|(py, _)| {
-        let row_off = py * stride;
-        let mut hits = 0usize;
-        for i in 0..HP_SCAN_COLS {
-            let px = (bar_x0 + (i * bar_span_x + bar_span_x / 2) / HP_SCAN_COLS).min(bar_x1 - 1);
-            let idx = row_off + px * 4;
-            let r = rgba[idx] as f32 * (1.0 / 255.0);
-            let g = rgba[idx + 1] as f32 * (1.0 / 255.0);
-            let b = rgba[idx + 2] as f32 * (1.0 / 255.0);
-            if is_cyan_hp_px(r, g, b) {
-                hits += 1;
+    let mut scan_xs = [0usize; HP_SCAN_COLS];
+    for (i, slot) in scan_xs.iter_mut().enumerate() {
+        *slot = (bar_x0 + (i * bar_span_x + bar_span_x / 2) / HP_SCAN_COLS).min(bar_x1 - 1);
+    }
+
+    let mut cyan_hp_ratio: Option<f32> = None;
+    let mut cyan_hits: u8 = 0;
+    if any_bar_cyan {
+        // 真实血条占格高 2%~8%（360p 极低分辨率下含取整至多 5px），均匀蓝色地砖/水面则覆盖整个底部扫描带（~48%）
+        let max_band_h = ((span_y * 14) / 100).max(5);
+        let max_probe_above = (span_y / 25).clamp(2, 4);
+        let max_probe_below = (span_y / 18).clamp(3, 6);
+        let mut best_score = -1.0f32;
+
+        let mut i = 0usize;
+        while i < n_bar_rows {
+            if row_cyan_counts[i] == 0 {
+                i += 1;
+                continue;
+            }
+            let b_start = i;
+            let mut peak_y = i;
+            let mut peak_c = row_cyan_counts[i];
+            while i < n_bar_rows && row_cyan_counts[i] > 0 {
+                if row_cyan_counts[i] > peak_c {
+                    peak_c = row_cyan_counts[i];
+                    peak_y = i;
+                }
+                i += 1;
+            }
+            let b_end = i - 1;
+
+            // 围绕峰值行收紧连续高命中核心带，避免单点拖尾虚增厚度
+            let thresh_c = (((peak_c as usize) * 3 + 4) / 5).max(1) as u8;
+            let mut up = peak_y;
+            while up > b_start && row_cyan_counts[up - 1] >= thresh_c {
+                up -= 1;
+            }
+            let mut dn = peak_y;
+            while dn < b_end && row_cyan_counts[dn + 1] >= thresh_c {
+                dn += 1;
+            }
+            let band_h = dn - up + 1;
+            if band_h > max_band_h {
+                continue;
+            }
+
+            // 取条带中心行采样，避开上下 1px 抗锯齿混合边
+            let py = bar_y0 + (up + dn) / 2;
+            let row_off = py * stride;
+            let mut c_m = [false; HP_SCAN_COLS];
+            let mut w_m = [false; HP_SCAN_COLS];
+            let mut d_m = [false; HP_SCAN_COLS];
+            let mut bar_br = [0.0f32; HP_SCAN_COLS];
+            let mut bar_gb = [0.0f32; HP_SCAN_COLS];
+
+            for k in 0..HP_SCAN_COLS {
+                let idx = row_off + scan_xs[k] * 4;
+                let r = rgba[idx] as f32 * (1.0 / 255.0);
+                let g = rgba[idx + 1] as f32 * (1.0 / 255.0);
+                let b = rgba[idx + 2] as f32 * (1.0 / 255.0);
+                c_m[k] = is_cyan_hp_px(r, g, b);
+                w_m[k] = is_shield_hp_px(r, g, b);
+                d_m[k] = is_dark_track_px(r, g, b);
+                bar_br[k] = b - r;
+                bar_gb[k] = 0.5 * (g + b);
+            }
+
+            // 要求左锚定连续青蓝段（兼容透视误差允许从 0..5 列起跳）
+            let mut start_opt = None;
+            for (k, &is_c) in c_m.iter().enumerate().take(5) {
+                if is_c {
+                    start_opt = Some(k);
+                    break;
+                }
+            }
+            let Some(start) = start_opt else {
+                continue;
+            };
+
+            let mut k = start;
+            let mut cyan_cols = 0usize;
+            while k < HP_SCAN_COLS {
+                if c_m[k] {
+                    cyan_cols += 1;
+                    k += 1;
+                } else if k + 1 < HP_SCAN_COLS && c_m[k + 1] {
+                    // 容忍 1 列抗锯齿/特效细纹中断
+                    cyan_cols += 1;
+                    k += 1;
+                } else {
+                    break;
+                }
+            }
+            let cyan_end = k;
+            if cyan_cols < 2 {
+                continue;
+            }
+
+            // 右侧紧邻白色/银色护盾段：必须同时受上下非纯白边界约束，防止把亮白高台地板误计为护盾
+            let y_top_sh = (bar_y0 + up).saturating_sub(max_probe_above.min(2));
+            let y_bot_sh = (bar_y0 + dn + max_probe_below.min(2)).min(sh.saturating_sub(1));
+            let mut shield_cols = 0usize;
+            while k < HP_SCAN_COLS && w_m[k] {
+                let px = scan_xs[k];
+                let t_idx = y_top_sh * stride + px * 4;
+                let b_idx = y_bot_sh * stride + px * 4;
+                let top_white = is_shield_hp_px(
+                    rgba[t_idx] as f32 * (1.0 / 255.0),
+                    rgba[t_idx + 1] as f32 * (1.0 / 255.0),
+                    rgba[t_idx + 2] as f32 * (1.0 / 255.0),
+                );
+                let bot_white = is_shield_hp_px(
+                    rgba[b_idx] as f32 * (1.0 / 255.0),
+                    rgba[b_idx + 1] as f32 * (1.0 / 255.0),
+                    rgba[b_idx + 2] as f32 * (1.0 / 255.0),
+                );
+                if top_white && bot_white {
+                    break;
+                }
+                shield_cols += 1;
+                k += 1;
+            }
+            let fill_end = k;
+            let fill_cols = cyan_cols + shield_cols;
+
+            // 非满血短条（fill_cols <= 13）必须在右侧紧邻处存在暗炭灰空槽，否则拒判为杂色/蓝砖误报
+            let rem_cols = HP_SCAN_COLS.saturating_sub(fill_end);
+            let mut dark_right = 0usize;
+            let mut adj_dark = 0usize;
+            for (offset, &is_d) in d_m[fill_end..HP_SCAN_COLS].iter().enumerate() {
+                if is_d {
+                    dark_right += 1;
+                    if offset < 4 {
+                        adj_dark += 1;
+                    }
+                }
+            }
+            if fill_cols <= 13 {
+                let min_dark_right = ((rem_cols * 35) / 100).max(2);
+                if adj_dark < 2 && dark_right < min_dark_right {
+                    continue;
+                }
+            }
+
+            // 上下边界高对比校验：在条带上方 1..=max_probe_above 与下方 1..=max_probe_below 行上
+            // 必须出现明显的青蓝衰减（色差 b-r 跳变或青蓝亮度 (g+b)/2 跳变，或暗描边），拒绝均匀蓝地砖与渐变水面
+            let span_cols = (cyan_end - start) as f32;
+            let mut best_top_frac = 0.0f32;
+            let mut best_top_contrast = 0.0f32;
+            for dy in 1..=max_probe_above {
+                let Some(yt) = (bar_y0 + up).checked_sub(dy) else {
+                    break;
+                };
+                let t_off = yt * stride;
+                let mut ok_cnt = 0usize;
+                let mut sum_step = 0.0f32;
+                for col in start..cyan_end {
+                    let idx = t_off + scan_xs[col] * 4;
+                    let r = rgba[idx] as f32 * (1.0 / 255.0);
+                    let g = rgba[idx + 1] as f32 * (1.0 / 255.0);
+                    let b = rgba[idx + 2] as f32 * (1.0 / 255.0);
+                    let step = (bar_br[col] - (b - r)).max(bar_gb[col] - 0.5 * (g + b));
+                    sum_step += step;
+                    if step >= 0.14 || r.max(g).max(b) <= 0.40 {
+                        ok_cnt += 1;
+                    }
+                }
+                let frac = ok_cnt as f32 / span_cols;
+                let mean_c = sum_step / span_cols;
+                if frac > best_top_frac || (frac == best_top_frac && mean_c > best_top_contrast) {
+                    best_top_frac = frac;
+                    best_top_contrast = mean_c;
+                }
+            }
+
+            let mut best_bot_frac = 0.0f32;
+            let mut best_bot_contrast = 0.0f32;
+            for dy in 1..=max_probe_below {
+                let yb = bar_y0 + dn + dy;
+                if yb >= sh {
+                    break;
+                }
+                let b_off = yb * stride;
+                let mut ok_cnt = 0usize;
+                let mut sum_step = 0.0f32;
+                for col in start..cyan_end {
+                    let idx = b_off + scan_xs[col] * 4;
+                    let r = rgba[idx] as f32 * (1.0 / 255.0);
+                    let g = rgba[idx + 1] as f32 * (1.0 / 255.0);
+                    let b = rgba[idx + 2] as f32 * (1.0 / 255.0);
+                    let step = (bar_br[col] - (b - r)).max(bar_gb[col] - 0.5 * (g + b));
+                    sum_step += step;
+                    if step >= 0.16 || r.max(g).max(b) <= 0.40 {
+                        ok_cnt += 1;
+                    }
+                }
+                let frac = ok_cnt as f32 / span_cols;
+                let mean_c = sum_step / span_cols;
+                if frac > best_bot_frac || (frac == best_bot_frac && mean_c > best_bot_contrast) {
+                    best_bot_frac = frac;
+                    best_bot_contrast = mean_c;
+                }
+            }
+
+            if best_top_frac < 0.70 || best_bot_frac < 0.75 {
+                continue;
+            }
+            if best_top_contrast < 0.15 || best_bot_contrast < 0.18 {
+                continue;
+            }
+
+            let ratio = (fill_cols as f32 / HP_SCAN_COLS as f32).clamp(0.05, 1.0);
+            let score = fill_cols as f32
+                + if adj_dark >= 2 { 3.0 } else { 0.0 }
+                + (best_top_contrast + best_bot_contrast) * 4.0;
+            if score > best_score {
+                best_score = score;
+                cyan_hp_ratio = Some(ratio);
+                cyan_hits = fill_cols.min(255) as u8;
             }
         }
-        (hits as f32 / HP_SCAN_COLS as f32).clamp(0.05, 1.0)
-    });
+    }
 
     let red_hp_ratio = best_red_row.or(coarse_best_red_row).map(|(py, _)| {
         let row_off = py * stride;
         let mut hits = 0usize;
-        for i in 0..HP_SCAN_COLS {
-            let px = (bar_x0 + (i * bar_span_x + bar_span_x / 2) / HP_SCAN_COLS).min(bar_x1 - 1);
+        for &px in &scan_xs {
             let idx = row_off + px * 4;
             let r = rgba[idx] as f32 * (1.0 / 255.0);
             let g = rgba[idx + 1] as f32 * (1.0 / 255.0);
@@ -6121,23 +6464,17 @@ mod tests {
             dock_slot_box(&layout, &dock, 1).unwrap(),
             [240, 225, 200, 255],
         );
-        // 满血青蓝血条给 slot 2 @ (4, 6) 与 slot 4 @ (3, 4)
-        paint_rect(
-            &mut frame,
-            w,
-            h,
-            stride,
-            proj.tile_box(4, 6).unwrap(),
-            [30, 210, 240, 255],
-        );
-        paint_rect(
-            &mut frame,
-            w,
-            h,
-            stride,
-            proj.tile_box(3, 4).unwrap(),
-            [30, 210, 240, 255],
-        );
+        // 满血青蓝血条给 slot 2 @ (4, 6) 与 slot 4 @ (3, 4)（严格绘在格内血条带，避免整格纯蓝溢出污染邻格基线）
+        for &(rr, cc) in &[(4u8, 6u8), (3u8, 4u8)] {
+            let r_tile = proj.tile_box(rr, cc).unwrap();
+            let full_bar = NormRect {
+                x0: r_tile.x0 + (r_tile.x1 - r_tile.x0) * 0.15,
+                y0: r_tile.y0 + (r_tile.y1 - r_tile.y0) * 0.72,
+                x1: r_tile.x0 + (r_tile.x1 - r_tile.x0) * 0.85,
+                y1: r_tile.y0 + (r_tile.y1 - r_tile.y0) * 0.80,
+            };
+            paint_rect(&mut frame, w, h, stride, full_bar, [110, 190, 228, 255]);
+        }
         // 红色敌方血条给 (3, 7)（大面积红条会在 V7 触发 is_elite=1，但 V11 visionCoarse 必须屏蔽为 0！）
         paint_rect(
             &mut frame,
@@ -7931,5 +8268,273 @@ mod tests {
                 "fresh reset must zero grid[{ch}]"
             );
         }
+    }
+
+    #[test]
+    fn hardened_cyan_hp_scanner_accuracy_shield_and_blue_floor_rejection() {
+        // 模拟真机 2400×1080 全分辨率地块（宽 180px × 高 130px），使用真机实测原生血条色 RGB(110, 190, 228)
+        let w = 2400u32;
+        let h = 1080u32;
+        let stride = (w as usize) * 4;
+        let tile = NormRect {
+            x0: 600.0 / w as f32,
+            y0: 400.0 / h as f32,
+            x1: 780.0 / w as f32,
+            y1: 530.0 / h as f32,
+        };
+        let tx0 = 600usize;
+        let ty0 = 400usize;
+        let sx = 180usize;
+        let sy = 130usize;
+        let bx0 = tx0 + (sx * 15) / 100;
+        let bx1 = tx0 + (sx * 85) / 100;
+        let bw = bx1 - bx0;
+        let bar_y = ty0 + (sy * 86) / 100; // 7px 高真实血条行
+        let bar_h = 7usize;
+
+        let native_cyan = [110u8, 190, 228, 255];
+        let dark_track = [34u8, 34, 38, 255]; // #222226 暗炭灰空槽
+        let sp_lime = [142u8, 160, 60, 255]; // 血条下方技力条
+        let white_shield = [238u8, 240, 244, 255];
+
+        let make_bar_frame = |bg: [u8; 4], cyan_frac: f32, shield_frac: f32| -> Vec<u8> {
+            let mut buf = vec![0u8; stride * (h as usize)];
+            for px in buf.chunks_exact_mut(4) {
+                px.copy_from_slice(&bg);
+            }
+            // 先绘暗炭灰空槽外框（含上下 1px 暗边）与下方 5px 技力条，真实还原明日方舟血条结构
+            for py in (bar_y - 1)..=(bar_y + bar_h) {
+                let row = py * stride;
+                for px in bx0..bx1 {
+                    buf[row + px * 4..row + px * 4 + 4].copy_from_slice(&dark_track);
+                }
+            }
+            for py in (bar_y + bar_h + 1)..(bar_y + bar_h + 6) {
+                let row = py * stride;
+                for px in bx0..bx1 {
+                    buf[row + px * 4..row + px * 4 + 4].copy_from_slice(&sp_lime);
+                }
+            }
+            let cyan_x1 = bx0 + ((bw as f32) * cyan_frac).round() as usize;
+            let shield_x1 = (cyan_x1 + ((bw as f32) * shield_frac).round() as usize).min(bx1);
+            for py in bar_y..(bar_y + bar_h) {
+                let row = py * stride;
+                for px in bx0..cyan_x1.min(bx1) {
+                    buf[row + px * 4..row + px * 4 + 4].copy_from_slice(&native_cyan);
+                }
+                for px in cyan_x1..shield_x1 {
+                    buf[row + px * 4..row + px * 4 + 4].copy_from_slice(&white_shield);
+                }
+            }
+            buf
+        };
+
+        // 1) 100% / 60% / 25% 血条（含亮灰地板背景）精度必须稳定在 ±0.08 内
+        for &(target_hp, tol) in &[(1.00f32, 0.08f32), (0.60, 0.08), (0.25, 0.08)] {
+            let f = make_bar_frame([175, 172, 168, 255], target_hp, 0.0);
+            let s = sample_tile_dense(&f, w, h, stride, tile);
+            let got = s
+                .cyan_hp_ratio
+                .unwrap_or_else(|| panic!("expected valid cyan bar for hp={target_hp}"));
+            assert!(
+                (got - target_hp).abs() <= tol,
+                "target={target_hp}, got={got}, diff={}",
+                (got - target_hp).abs()
+            );
+            assert!(s.cyan_hits >= 2, "validated bar must report cyan_hits>=2");
+        }
+
+        // 2) 青蓝 55% + 右侧白银护盾 45% -> 有效血量 ~1.00，绝不误判为残血
+        let f_shield = make_bar_frame([248, 245, 240, 255], 0.55, 0.45);
+        let s_shield = sample_tile_dense(&f_shield, w, h, stride, tile);
+        let hp_shield = s_shield.cyan_hp_ratio.expect("shielded bar must be detected");
+        assert!(
+            hp_shield >= 0.92,
+            "55% cyan + 45% white shield must not read as injured, got {hp_shield}"
+        );
+
+        // 3) 均匀蓝色水面/冰面地砖（无暗空槽与上下高对比边）-> 必须完全拒判（零虚假青蓝锁定）
+        for blue_bg in [[110u8, 190, 228, 255], [96, 160, 210, 255], [40, 150, 225, 255]] {
+            let mut f_blue = vec![0u8; stride * (h as usize)];
+            for px in f_blue.chunks_exact_mut(4) {
+                px.copy_from_slice(&blue_bg);
+            }
+            let s_blue = sample_tile_dense(&f_blue, w, h, stride, tile);
+            assert_eq!(
+                s_blue.cyan_hp_ratio, None,
+                "uniform blue floor {blue_bg:?} must NOT lock as cyan HP bar"
+            );
+            assert_eq!(
+                s_blue.cyan_hits, 0,
+                "uniform blue floor {blue_bg:?} must report cyan_hits=0"
+            );
+        }
+    }
+
+    #[test]
+    fn three_frame_median_suppresses_vfx_spike_and_tracks_sustained_drop_within_half_sec() {
+        let mut est = BattleStateEstimator::new();
+        est.set_model_version(CombatModelVersion::V12);
+        est.load_stage_preset(&synthetic_1_7_json()).unwrap();
+
+        let w = 1200u32;
+        let h = 540u32;
+        let stride = (w as usize) * 4;
+        let layout = ScreenLayout::new(w, h).unwrap();
+        let dock = DockSpec::default();
+        let base = vec![44u8; stride * (h as usize)];
+        let no_cd = [false; V12_SQUAD_SLOTS];
+
+        // 预热 2 帧建立投影表
+        for _ in 0..2 {
+            let _ = est.update_from_frame_with_vision(
+                &base, w, h, stride, &layout, &dock, 0.25, Some(20.0), &[], None, &no_cd, false,
+                None,
+            );
+        }
+        let proj = est.tile_projection().unwrap();
+        let ally_rect = proj.tile_box(3, 5).unwrap();
+        let blue_floor_rect = proj.tile_box(2, 5).unwrap();
+        let ally_idx = 3 * V7_GRID_W_PAD + 5;
+        let blue_idx = 2 * V7_GRID_W_PAD + 5;
+
+        let mut tracked = [None; V12_SQUAD_SLOTS];
+        tracked[0] = Some(TrackedDeploy {
+            row: 3,
+            col: 5,
+            dir: CombatDirection::Right,
+            deploy_seq: 1,
+        });
+
+        let paint_ally_bar = |buf: &mut [u8], cyan_frac: f32, shield_frac: f32| {
+            let tx0 = (ally_rect.x0 * w as f32).floor() as usize;
+            let tx1 = (ally_rect.x1 * w as f32).ceil() as usize;
+            let ty0 = (ally_rect.y0 * h as f32).floor() as usize;
+            let ty1 = (ally_rect.y1 * h as f32).ceil() as usize;
+            let sx = tx1 - tx0;
+            let sy = ty1 - ty0;
+            let bx0 = tx0 + (sx * 15) / 100;
+            let bx1 = tx0 + (sx * 85) / 100;
+            let bw = bx1 - bx0;
+            let by0 = ty0 + (sy * 78) / 100;
+            // 先清暗炭灰空槽，再涂原生青蓝血条 + 可选右侧白银护盾
+            for py in by0.saturating_sub(1)..(by0 + 5).min(h as usize) {
+                let row = py * stride;
+                for px in bx0..bx1.min(w as usize) {
+                    buf[row + px * 4..row + px * 4 + 4].copy_from_slice(&[30, 30, 34, 255]);
+                }
+            }
+            let c_x1 = bx0 + ((bw as f32) * cyan_frac).round() as usize;
+            let s_x1 = (c_x1 + ((bw as f32) * shield_frac).round() as usize).min(bx1);
+            for py in by0..(by0 + 3).min(h as usize) {
+                let row = py * stride;
+                for px in bx0..c_x1.min(w as usize) {
+                    buf[row + px * 4..row + px * 4 + 4].copy_from_slice(&[110, 190, 228, 255]);
+                }
+                for px in c_x1..s_x1.min(w as usize) {
+                    buf[row + px * 4..row + px * 4 + 4].copy_from_slice(&[240, 242, 245, 255]);
+                }
+            }
+        };
+
+        let make_frame = |cyan_frac: f32, shield_frac: f32| -> Vec<u8> {
+            let mut f = base.clone();
+            // 在未部署空地 (2, 5) 铺满均匀蓝色水面：严禁被误认作友方或污染 grid[12]
+            paint_rect(&mut f, w, h, stride, blue_floor_rect, [105, 185, 224, 255]);
+            paint_ally_bar(&mut f, cyan_frac, shield_frac);
+            f
+        };
+
+        // 1) 连续 3 帧满血（60% 青蓝 + 40% 白盾 = 100%）建立稳态中值窗口
+        let f_full_shield = make_frame(0.60, 0.40);
+        for _ in 0..3 {
+            let CombatObsView::V12(b) = est.update_from_frame_with_vision(
+                &f_full_shield, w, h, stride, &layout, &dock, 0.25, Some(20.0), &tracked, None,
+                &no_cd, true, None,
+            ) else {
+                panic!("expected V12");
+            };
+            assert!(
+                b.grid[12 * V7_TILES_PAD + ally_idx] >= 0.92,
+                "shielded ally grid[12] must stay >=0.92, got {}",
+                b.grid[12 * V7_TILES_PAD + ally_idx]
+            );
+            assert!(
+                b.squad[V12_OP_STATIC_DIM + 4] >= 0.92,
+                "shielded ally squad[d_off+4] must stay >=0.92, got {}",
+                b.squad[V12_OP_STATIC_DIM + 4]
+            );
+            assert_eq!(
+                b.grid[7 * V7_TILES_PAD + blue_idx], 0.0,
+                "uniform blue water tile must NOT set ally_present"
+            );
+            assert_eq!(
+                b.grid[12 * V7_TILES_PAD + blue_idx], 0.0,
+                "uniform blue water tile must NOT leak into grid[12]"
+            );
+        }
+
+        // 2) 单帧技能特效闪光尖刺（瞬时跌至 0.20）随后恢复 1.00：3 帧中值必须完全抑平且零远程受击误报！
+        let f_spike = make_frame(0.20, 0.0);
+        {
+            let CombatObsView::V12(b_spk) = est.update_from_frame_with_vision(
+                &f_spike, w, h, stride, &layout, &dock, 0.25, Some(20.0), &tracked, None, &no_cd,
+                true, None,
+            ) else {
+                panic!("expected V12");
+            };
+            assert!(
+                b_spk.grid[12 * V7_TILES_PAD + ally_idx] >= 0.92,
+                "single-frame VFX spike must be suppressed by 3-frame median, got {}",
+                b_spk.grid[12 * V7_TILES_PAD + ally_idx]
+            );
+            assert_eq!(
+                b_spk.grid[36 * V7_TILES_PAD + ally_idx], 0.0,
+                "suppressed single-frame VFX spike must NOT trigger ranged_threat_tile"
+            );
+        }
+        // 恢复满血 1 帧，窗口回到 [1.0, 0.2, 1.0] -> 中值仍为 1.0
+        {
+            let CombatObsView::V12(b_rec) = est.update_from_frame_with_vision(
+                &f_full_shield, w, h, stride, &layout, &dock, 0.25, Some(20.0), &tracked, None,
+                &no_cd, true, None,
+            ) else {
+                panic!("expected V12");
+            };
+            assert!(b_rec.grid[12 * V7_TILES_PAD + ally_idx] >= 0.92);
+            assert_eq!(b_rec.grid[36 * V7_TILES_PAD + ally_idx], 0.0);
+        }
+
+        // 3) 真实持续掉血至 0.45（连续 2 帧 = 0.5s @ 4fps）：必须在第 2 帧内立即跟进并触发远程受击标记！
+        let f_drop = make_frame(0.45, 0.0);
+        // 先再推 1 帧满血确保窗口满 [1.0, 1.0, 1.0]
+        let _ = est.update_from_frame_with_vision(
+            &f_full_shield, w, h, stride, &layout, &dock, 0.25, Some(20.0), &tracked, None, &no_cd,
+            false, None,
+        );
+        // 掉血第 1 帧 (dt=0.25s)：中值仍持平，第 2 帧 (总耗时 0.50s) 必须落至 ~0.45 并触发 ranged_threat_tile
+        let _ = est.update_from_frame_with_vision(
+            &f_drop, w, h, stride, &layout, &dock, 0.25, Some(20.0), &tracked, None, &no_cd, false,
+            None,
+        );
+        let CombatObsView::V12(b_drop2) = est.update_from_frame_with_vision(
+            &f_drop, w, h, stride, &layout, &dock, 0.25, Some(20.0), &tracked, None, &no_cd, true,
+            None,
+        ) else {
+            panic!("expected V12");
+        };
+        let hp_after = b_drop2.grid[12 * V7_TILES_PAD + ally_idx];
+        assert!(
+            (hp_after - 0.45).abs() <= 0.08,
+            "sustained HP drop to 0.45 must pass median within 2 frames (0.5s), got {hp_after}"
+        );
+        assert!(
+            (b_drop2.squad[V12_OP_STATIC_DIM + 4] - hp_after).abs() < 1e-5,
+            "squad[d_off+4] must stay synchronized with grid[12]"
+        );
+        assert!(
+            b_drop2.grid[36 * V7_TILES_PAD + ally_idx] > 0.0,
+            "sustained drop >= RANGED_HIT_HP_DROP_MIN must populate grid[36] ranged_threat_tile"
+        );
     }
 }

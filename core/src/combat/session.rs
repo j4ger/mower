@@ -3517,11 +3517,17 @@ mod tests {
         let y0 = (rect.y0 * h as f32).floor() as usize;
         let x1 = ((rect.x1 * w as f32).ceil() as usize).min(w as usize);
         let y1 = ((rect.y1 * h as f32).ceil() as usize).min(h as usize);
-        for y in y0..y1 {
+        // 绘制真实水平青蓝友方血条（居中 70% 宽 × 3px 高），避免整格纯蓝被误当成蓝色地板拒判
+        let sx = x1.saturating_sub(x0);
+        let sy = y1.saturating_sub(y0);
+        let bx0 = x0 + (sx * 15) / 100;
+        let bx1 = (x0 + (sx * 85) / 100).min(w as usize);
+        let by0 = y0 + (sy * 78) / 100;
+        for y in by0..(by0 + 3).min(h as usize) {
             let row = y * stride;
-            for x in x0..x1 {
+            for x in bx0..bx1 {
                 let off = row + x * 4;
-                occupied[off..off + 4].copy_from_slice(&[30, 210, 240, 255]);
+                occupied[off..off + 4].copy_from_slice(&[110, 190, 228, 255]);
             }
         }
 
@@ -3713,11 +3719,16 @@ mod tests {
         let y0 = (rect.y0 * h as f32).floor() as usize;
         let x1 = ((rect.x1 * w as f32).ceil() as usize).min(w as usize);
         let y1 = ((rect.y1 * h as f32).ceil() as usize).min(h as usize);
-        for y in y0..y1 {
+        let sx = x1.saturating_sub(x0);
+        let sy = y1.saturating_sub(y0);
+        let bx0 = x0 + (sx * 15) / 100;
+        let bx1 = (x0 + (sx * 85) / 100).min(w as usize);
+        let by0 = y0 + (sy * 78) / 100;
+        for y in by0..(by0 + 3).min(h as usize) {
             let row = y * stride;
-            for x in x0..x1 {
+            for x in bx0..bx1 {
                 let off = row + x * 4;
-                occupied[off..off + 4].copy_from_slice(&[30, 210, 240, 255]);
+                occupied[off..off + 4].copy_from_slice(&[110, 190, 228, 255]);
             }
         }
 
@@ -3962,11 +3973,16 @@ mod tests {
         let y0 = (rect.y0 * h as f32).floor() as usize;
         let x1 = ((rect.x1 * w as f32).ceil() as usize).min(w as usize);
         let y1 = ((rect.y1 * h as f32).ceil() as usize).min(h as usize);
-        for y in y0..y1 {
+        let sx = x1.saturating_sub(x0);
+        let sy = y1.saturating_sub(y0);
+        let bx0 = x0 + (sx * 15) / 100;
+        let bx1 = (x0 + (sx * 85) / 100).min(w as usize);
+        let by0 = y0 + (sy * 78) / 100;
+        for y in by0..(by0 + 3).min(h as usize) {
             let row = y * stride;
-            for x in x0..x1 {
+            for x in bx0..bx1 {
                 let off = row + x * 4;
-                occupied[off..off + 4].copy_from_slice(&[30, 210, 240, 255]);
+                occupied[off..off + 4].copy_from_slice(&[110, 190, 228, 255]);
             }
         }
 
@@ -4616,10 +4632,15 @@ mod tests {
         let y0 = (rect.y0 * h as f32).floor() as usize;
         let x1 = ((rect.x1 * w as f32).ceil() as usize).min(w as usize);
         let y1 = ((rect.y1 * h as f32).ceil() as usize).min(h as usize);
-        for y in y0..y1 {
+        let sx = x1.saturating_sub(x0);
+        let sy = y1.saturating_sub(y0);
+        let bx0 = x0 + (sx * 15) / 100;
+        let bx1 = (x0 + (sx * 85) / 100).min(w as usize);
+        let by0 = y0 + (sy * 78) / 100;
+        for y in by0..(by0 + 3).min(h as usize) {
             let row = y * stride;
-            for x in x0..x1 {
-                occupied[row + x * 4..row + x * 4 + 4].copy_from_slice(&[30, 210, 240, 255]);
+            for x in bx0..bx1 {
+                occupied[row + x * 4..row + x * 4 + 4].copy_from_slice(&[110, 190, 228, 255]);
             }
         }
 
