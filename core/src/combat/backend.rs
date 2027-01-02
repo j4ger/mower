@@ -270,6 +270,19 @@ pub trait CombatBackend: Send {
     fn policy_step_interval_ms(&self) -> u64 {
         0
     }
+
+    /// 冻结递归记忆的前瞻推理（用于半步危机探测）：
+    /// 读取当前 `h_mem` 运行前向推理，候选 `h_out` 仅暂存而不覆写 `h_mem`，
+    /// 由调用方随后经 `commit_peek()` 提交或 `discard_peek()` 零漂移丢弃。
+    fn step_peek(&mut self, obs: &CombatFrameObs<'_>) -> Result<RawCombatOutput, CombatError> {
+        self.infer(obs)
+    }
+
+    /// 提交最近一次 `step_peek` 缓存的候选递归记忆 `h_out` 为新的 `h_mem`。
+    fn commit_peek(&mut self) {}
+
+    /// 丢弃最近一次 `step_peek` 缓存的候选递归记忆，保持原 `h_mem` 逐位不变。
+    fn discard_peek(&mut self) {}
 }
 
 /// 零模型、零 Bitmap 启发式演示后端。
@@ -1791,6 +1804,8 @@ pub struct OrtCombatBackend {
     mem_dim: usize,
     has_v_obs: bool,
     h_mem: Vec<f32>,
+    /// 半步危机前瞻 `step_peek` 暂存的候选 `h_out`；未显式 `commit_peek` 前绝不覆写 `h_mem`。
+    pending_h_out: Option<Vec<f32>>,
     backend_name: String,
 }
 
@@ -1878,6 +1893,7 @@ impl OrtCombatBackend {
             mem_dim: contract.mem_dim,
             has_v_obs: contract.has_v_obs,
             h_mem: vec![0.0f32; mem_len],
+            pending_h_out: None,
             backend_name,
         })
     }
@@ -1902,7 +1918,13 @@ impl OrtCombatBackend {
         self.has_v_obs
     }
 
-    fn infer_v7(&mut self, obs: &CombatFrameObs<'_>, t0: Instant) -> Result<RawCombatOutput, CombatError> {
+    fn infer_v7(
+        &mut self,
+        obs: &CombatFrameObs<'_>,
+        t0: Instant,
+        peek: bool,
+    ) -> Result<RawCombatOutput, CombatError> {
+        self.pending_h_out = None;
         // 尚未挂载视觉到 V7 编码器时，安全待命且绝不 panic 或污染 h_mem
         let Some(batch) = obs.v7_batch else {
             return Ok(RawCombatOutput {
@@ -2077,12 +2099,22 @@ impl OrtCombatBackend {
             }
         }
 
-        // 仅在全部输出通过形状与有限性校验后才写回递归记忆，保证失败帧不污染状态
-        self.h_mem.copy_from_slice(mem_slice);
+        // 仅在全部输出通过形状与有限性校验后才写回或暂存递归记忆，保证失败帧与丢弃前瞻不污染状态
+        if peek {
+            self.pending_h_out = Some(mem_slice.to_vec());
+        } else {
+            self.h_mem.copy_from_slice(mem_slice);
+        }
         Ok(out)
     }
 
-    fn infer_v11(&mut self, obs: &CombatFrameObs<'_>, t0: Instant) -> Result<RawCombatOutput, CombatError> {
+    fn infer_v11(
+        &mut self,
+        obs: &CombatFrameObs<'_>,
+        t0: Instant,
+        peek: bool,
+    ) -> Result<RawCombatOutput, CombatError> {
+        self.pending_h_out = None;
         // 尚未挂载关卡预设或视觉编码尚未产出合法帧时，安全待命且绝不污染 h_mem
         let Some(batch) = obs.v11_batch else {
             return Ok(RawCombatOutput {
@@ -2302,8 +2334,12 @@ impl OrtCombatBackend {
             }
         }
 
-        // 仅在全部输出通过校验后写回递归记忆，保证异常帧不污染 GRU 状态
-        self.h_mem.copy_from_slice(mem_slice);
+        // 仅在全部输出通过校验后写回或暂存递归记忆，保证异常帧与未提交前瞻不污染 GRU 状态
+        if peek {
+            self.pending_h_out = Some(mem_slice.to_vec());
+        } else {
+            self.h_mem.copy_from_slice(mem_slice);
+        }
         Ok(out)
     }
 
@@ -2313,7 +2349,9 @@ impl OrtCombatBackend {
         obs: &CombatFrameObs<'_>,
         t0: Instant,
         is_v13: bool,
+        peek: bool,
     ) -> Result<RawCombatOutput, CombatError> {
+        self.pending_h_out = None;
         let (tag, grid_ch, waiting_note, batch_opt) = if is_v13 {
             ("V13", V13_GRID_CHANNELS, "waiting_v13_obs", obs.v13_batch)
         } else {
@@ -2549,7 +2587,11 @@ impl OrtCombatBackend {
             }
         }
 
-        self.h_mem.copy_from_slice(mem_slice);
+        if peek {
+            self.pending_h_out = Some(mem_slice.to_vec());
+        } else {
+            self.h_mem.copy_from_slice(mem_slice);
+        }
         Ok(out)
     }
 }
@@ -2578,6 +2620,7 @@ impl CombatBackend for OrtCombatBackend {
 
     fn reset_memory(&mut self) {
         self.h_mem.fill(0.0);
+        self.pending_h_out = None;
     }
 
     fn infer(&mut self, obs: &CombatFrameObs<'_>) -> Result<RawCombatOutput, CombatError> {
@@ -2585,11 +2628,35 @@ impl CombatBackend for OrtCombatBackend {
         obs.grid.validate()?;
         obs.dock.validate()?;
         match self.version {
-            CombatModelVersion::V7 => self.infer_v7(obs, t0),
-            CombatModelVersion::V11 => self.infer_v11(obs, t0),
-            CombatModelVersion::V12 => self.infer_v12_or_v13(obs, t0, false),
-            CombatModelVersion::V13 => self.infer_v12_or_v13(obs, t0, true),
+            CombatModelVersion::V7 => self.infer_v7(obs, t0, false),
+            CombatModelVersion::V11 => self.infer_v11(obs, t0, false),
+            CombatModelVersion::V12 => self.infer_v12_or_v13(obs, t0, false, false),
+            CombatModelVersion::V13 => self.infer_v12_or_v13(obs, t0, true, false),
         }
+    }
+
+    fn step_peek(&mut self, obs: &CombatFrameObs<'_>) -> Result<RawCombatOutput, CombatError> {
+        let t0 = Instant::now();
+        obs.grid.validate()?;
+        obs.dock.validate()?;
+        match self.version {
+            CombatModelVersion::V7 => self.infer_v7(obs, t0, true),
+            CombatModelVersion::V11 => self.infer_v11(obs, t0, true),
+            CombatModelVersion::V12 => self.infer_v12_or_v13(obs, t0, false, true),
+            CombatModelVersion::V13 => self.infer_v12_or_v13(obs, t0, true, true),
+        }
+    }
+
+    fn commit_peek(&mut self) {
+        if let Some(next_h) = self.pending_h_out.take() {
+            if next_h.len() == self.h_mem.len() {
+                self.h_mem = next_h;
+            }
+        }
+    }
+
+    fn discard_peek(&mut self) {
+        self.pending_h_out = None;
     }
 }
 

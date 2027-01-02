@@ -102,14 +102,20 @@ class CaptureService : Service() {
     private var combatRadialProbeStartMonoMs = 0L
     /** 作战 AI 异步 OCR 节流状态（严格按 screen_epoch 防过期，零阻塞 4 FPS 捕获循环）。 */
     private var lastCombatStageScanEpoch = -1L
-    private var lastCombatSquadScanEpoch = -1L
+    private var squadScanEpoch = -1L
+    private var squadScanAttempts = 0
+    private var lastSquadScanSubmitMs = 0L
+    private var expectedOccupiedCards = 0
+    private val accumulatedSquadCards = LinkedHashMap<Int, CombatGameDataCatalog.ScannedSquadCard>()
     private var combatSquadStableFrames = 0
     private var lastCombatDpOcrMonoMs = 0L
     private var lastCombatDockCostsMonoMs = 0L
     private var combatDockCostsDone = false
     private var combatDockCostsAttempts = 0
-    private var pendingSquadProbesEpoch = -1L
-    private var pendingSquadProbes: Map<Int, SquadCardVisualProbe> = emptyMap()
+    /** 按提交帧时间戳 `capturedAtMs` 索引编队卡片视觉探针（最多保留 4 批），避免重试覆盖在途 OCR 探针元数据。 */
+    private val pendingSquadProbesByTs = LinkedHashMap<Long, Map<Int, SquadCardVisualProbe>>()
+    private var lastSquadDhashProbeMs = 0L
+    private var lastSquadDhashSnapshot: Map<Int, Long> = emptyMap()
     private var surfaceAttached = false
     private var screenReceiverRegistered = false
     private var targetGamePackage: String? = null
@@ -869,6 +875,15 @@ class CaptureService : Service() {
         combatDefinitiveExitStreak = 0
         combatPausedInBattle = false
         combatRadialProbeStartMonoMs = 0L
+        squadScanEpoch = -1L
+        squadScanAttempts = 0
+        lastSquadScanSubmitMs = 0L
+        expectedOccupiedCards = 0
+        accumulatedSquadCards.clear()
+        pendingSquadProbesByTs.clear()
+        lastSquadDhashProbeMs = 0L
+        lastSquadDhashSnapshot = emptyMap()
+        combatSquadStableFrames = 0
         a11yWasDown = MowerAccessibilityService.instance == null
         screenOff = !isScreenUnlockedAndInteractive()
         targetBackgrounded = false
@@ -1236,6 +1251,7 @@ class CaptureService : Service() {
                 combatConsecBlackFrames = if (isBlackFrame) combatConsecBlackFrames + 1 else 0
                 val isBlackScreenExit = combatConsecBlackFrames >= 2
                 val isDefinitiveNonBattle = detectedScreen != null && detectedScreen in COMBAT_DEFINITIVE_EXIT_SCREENS
+                val isSettlementOrPopup = detectedScreen != null && detectedScreen in COMBAT_SETTLEMENT_OR_POPUP_SCREENS
                 val activeRect = detectActiveViewport(rgba, fw, fh)
                 val hudPresentNow = if (!isBlackFrame) probeBattleHudLite(rgba, fw, fh, activeRect) else false
                 val driverAwaitingRadial = combatDriver?.isAwaitingRadialProbe() == true
@@ -1280,13 +1296,21 @@ class CaptureService : Service() {
                     isDefinitiveNonBattle -> {
                         if (wasInBattle) {
                             combatDefinitiveExitStreak += 1
-                            if (combatDefinitiveExitStreak >= 2) {
+                            // 结算页/确认弹窗（AGENTS.md #3）严禁放行在途手势且固定 2 帧退场；
+                            // 仅对非结算/非弹窗误判（如 home/loading/squad）在战斗 HUD 仍在屏幕上时抬高至 5 帧（1.25s）。
+                            val exitThreshold = if (hudPresentNow && !isSettlementOrPopup) 5 else 2
+                            if (combatDefinitiveExitStreak >= exitThreshold) {
                                 combatBattleGraceFrames = 0
                                 combatDefinitiveExitStreak = 0
                                 combatPausedInBattle = false
                                 definitiveExit = true
+                            } else if (hudPresentNow && gestureBusy && !isSettlementOrPopup) {
+                                // HUD 仍在且手势在途时的非结算/非弹窗早期误判毛刺：不取消在途手势、不调 onBattlePause()；
+                                // 保持 inBattle = true、battlePaused = false，由下方 allowGestures = false 禁止发射任何新手势。
+                                inBattle = true
+                                battlePaused = false
                             } else {
-                                // 第 1 帧非高危离战：立即进入暂停冻结并取消在途手势（零盲点），保态等待第 2 帧确认
+                                // 结算页/弹窗无条件第 1 帧暂停冻结并取消在途手势（零盲点），其余非高危离战防抖保态等待确认
                                 inBattle = true
                                 battlePaused = true
                             }
@@ -1325,8 +1349,8 @@ class CaptureService : Service() {
                     }
                     wasInBattle && combatPausedInBattle -> {
                         combatDefinitiveExitStreak = 0
-                        if (detectedScreen == null && hudPresentNow) {
-                            // 演习/特殊顶标导致解除暂停后 UiEncoder 输出 null，但实时战斗 HUD 已重新出现 -> 无缝恢复
+                        if (hudPresentNow && !externalDanger && !isDefinitiveNonBattle && detectedScreen == null) {
+                            // 解除暂停恢复（battle_running 已由上游分支处理；演习/特殊顶标导致解除暂停后输出 null 但实时战斗 HUD 就绪时无缝恢复）
                             combatPausedInBattle = false
                             combatBattleGraceFrames = 4
                             inBattle = true
@@ -1358,7 +1382,7 @@ class CaptureService : Service() {
                         combatRadialProbeStartMonoMs = 0L
                     }
                 }
-                val allowGestures = !externalDanger && inBattle && !battlePaused && (
+                val allowGestures = !externalDanger && !isDefinitiveNonBattle && inBattle && !battlePaused && (
                     detectedScreen == "battle_running" ||
                         (detectedScreen == null && hudPresentNow) ||
                         radialProbePass
@@ -1376,6 +1400,7 @@ class CaptureService : Service() {
                     allowGestures = allowGestures,
                     battlePaused = battlePaused,
                     definitiveExit = definitiveExit,
+                    exitScreen = if (definitiveExit) detectedScreen else null,
                 )
 
                 // 低频后台提交异步 OCR（严格非阻塞，暂停期间不提交战斗 HUD OCR 且不重置 t=0 底栏状态）
@@ -1985,48 +2010,75 @@ class CaptureService : Service() {
                     }
                 }
                 "combat_squad" -> {
-                    val probes = if (pendingSquadProbesEpoch == batch.screenEpoch.toLong()) {
-                        pendingSquadProbes
-                    } else {
-                        emptyMap()
+                    val batchEpoch = batch.screenEpoch.toLong()
+                    if (batchEpoch != squadScanEpoch) {
+                        squadScanEpoch = batchEpoch
+                        squadScanAttempts = 0
+                        lastSquadScanSubmitMs = 0L
+                        expectedOccupiedCards = 0
+                        accumulatedSquadCards.clear()
+                        pendingSquadProbesByTs.clear()
+                        lastSquadDhashProbeMs = 0L
+                        lastSquadDhashSnapshot = emptyMap()
                     }
-                    val scanned = mutableListOf<CombatGameDataCatalog.ScannedSquadCard>()
+                    val batchTs = batch.capturedAtMs.toLong()
+                    val probes = pendingSquadProbesByTs[batchTs]
+                        ?: pendingSquadProbesByTs.values.lastOrNull()
+                        ?: emptyMap()
+                    var matchedThisBatch = 0
+                    var mergedImproved = false
                     for (line in batch.lines) {
                         val cardIdx = line.tag.removePrefix("c").toIntOrNull() ?: continue
                         if (line.score < 0.55f || line.text.isBlank()) continue
-                        val op = CombatGameDataCatalog.matchOperator(this, line.text) ?: continue
                         val probe = probes[cardIdx]
-                        scanned.add(
-                            CombatGameDataCatalog.ScannedSquadCard(
-                                cardIndex = cardIdx,
-                                op = op,
-                                eliteTier = probe?.eliteTier?.toInt() ?: 0,
-                                portraitDhash = probe?.portraitDhash?.toLong(),
-                                portraitRgb = probe?.let {
-                                    Triple(
-                                        it.portraitR.toInt(),
-                                        it.portraitG.toInt(),
-                                        it.portraitB.toInt(),
-                                    )
-                                },
-                                ocrScore = line.score,
-                            ),
+                        val classRgb = probe?.let {
+                            Triple(
+                                it.classR.toInt(),
+                                it.classG.toInt(),
+                                it.classB.toInt(),
+                            )
+                        }
+                        val op = CombatGameDataCatalog.matchOperator(this, line.text, classRgb) ?: continue
+                        val card = CombatGameDataCatalog.ScannedSquadCard(
+                            cardIndex = cardIdx,
+                            op = op,
+                            eliteTier = probe?.eliteTier?.toInt() ?: 0,
+                            portraitDhash = probe?.portraitDhash?.toLong(),
+                            portraitRgb = probe?.let {
+                                Triple(
+                                    it.portraitR.toInt(),
+                                    it.portraitG.toInt(),
+                                    it.portraitB.toInt(),
+                                )
+                            },
+                            classRgb = classRgb,
+                            ocrScore = line.score,
                         )
+                        matchedThisBatch++
+                        val prev = accumulatedSquadCards[cardIdx]
+                        if (prev == null || card.ocrScore > prev.ocrScore) {
+                            accumulatedSquadCards[cardIdx] = card
+                            mergedImproved = true
+                        }
                     }
-                    if (scanned.isNotEmpty()) {
+                    if (mergedImproved && accumulatedSquadCards.isNotEmpty()) {
                         val stageCode = combatDriver?.currentLoadedStageCode()
                             ?.takeIf { it.isNotEmpty() }
                             ?: RuntimeBus.state.value.targetStage
                         val maxSlots = combatDriver?.maxSquadSlots() ?: 8
-                        val sel = CombatGameDataCatalog.buildSmartSquadPresetsJson(this, scanned, stageCode, maxSlots)
+                        val mergedList = accumulatedSquadCards.values.toList()
+                        val sel = CombatGameDataCatalog.buildSmartSquadPresetsJson(this, mergedList, stageCode, maxSlots)
                         if (sel != null) {
                             combatDriver?.setSquadPresets(sel.presetsJson, sel.selectedNames)
                         }
                         val rawPreview = batch.lines.joinToString(",") { "${it.tag}='${it.text}'" }
-                        Log.i(TAG, "Combat squad OCR matched ${scanned.size}/${batch.lines.size}: $rawPreview")
-                    } else {
+                        Log.i(
+                            TAG,
+                            "Combat squad OCR merged ${accumulatedSquadCards.size}/${expectedOccupiedCards.coerceAtLeast(batch.lines.size)} (batch=$matchedThisBatch/${batch.lines.size}, try=$squadScanAttempts/$COMBAT_SQUAD_SCAN_MAX_ATTEMPTS): $rawPreview",
+                        )
+                    } else if (matchedThisBatch == 0) {
                         val preview = batch.lines.joinToString(",") { "${it.tag}='${it.text}'(${"%.2f".format(it.score)})" }
-                        Log.i(TAG, "Combat squad OCR returned 0 matched ops (lines=${batch.lines.size}): $preview")
+                        Log.i(TAG, "Combat squad OCR returned 0 matched ops (lines=${batch.lines.size}, try=$squadScanAttempts/$COMBAT_SQUAD_SCAN_MAX_ATTEMPTS): $preview")
                     }
                 }
                 "combat_hud" -> {
@@ -2142,25 +2194,75 @@ class CaptureService : Service() {
             return
         }
 
-        // 2) 编队页：稳定 2 帧后每 epoch 1 次提交 12+1 张占用卡的 BatchRecRois + 同步采集头像 dHash/精英徽标
+        // 2) 编队页：稳定 2 帧后按每 epoch 最多 3 次（间隔 >=1000ms）提交占用卡 BatchRecRois，
+        //    并持续以 ~1s 节拍探查立绘 dHash 变化以检测原地切换编队标签 1/2/3/4 并自动触发重扫。
         if (!inBattle && detectedScreen == "squad") {
+            if (epoch != squadScanEpoch) {
+                squadScanEpoch = epoch
+                squadScanAttempts = 0
+                lastSquadScanSubmitMs = 0L
+                expectedOccupiedCards = 0
+                accumulatedSquadCards.clear()
+                pendingSquadProbesByTs.clear()
+                lastSquadDhashProbeMs = 0L
+                lastSquadDhashSnapshot = emptyMap()
+            }
             combatSquadStableFrames = (combatSquadStableFrames + 1).coerceAtMost(10)
-            if (combatSquadStableFrames >= 2 && epoch != lastCombatSquadScanEpoch) {
-                val (cardBoxes, nameRois) = buildSquadCardAndNameRois(width, height)
+            val probeDue = squadScanAttempts == 0 ||
+                (nowMonoMs - lastSquadDhashProbeMs) >= COMBAT_SQUAD_SCAN_RETRY_MS
+            if (combatSquadStableFrames >= 2 && probeDue) {
+                val (cardBoxes, nameRois) = buildSquadCardAndNameRois(width, height, activeRect)
                 val probes = runCatching {
                     probeSquadCards(rgba, width.toUInt(), height.toUInt(), cardBoxes)
                 }.getOrDefault(emptyList())
                 val probeMap = probes.associateBy { it.index.toInt() }
-                // 仅把检测为已占用（或全部，若探针未命中）卡片送入 OCR，节省无效识别耗时
-                val activeNameRois = nameRois.filterIndexed { idx, _ ->
-                    probeMap[idx]?.occupied != false
+                val curDhashSnapshot = probes
+                    .filter { it.occupied && it.portraitDhash != 0uL }
+                    .associate { it.index.toInt() to it.portraitDhash.toLong() }
+                if (lastSquadDhashSnapshot.isNotEmpty() && curDhashSnapshot.isNotEmpty()) {
+                    val changedCards = curDhashSnapshot.entries.count { (idx, hash) ->
+                        val prevHash = lastSquadDhashSnapshot[idx]
+                        prevHash == null || java.lang.Long.bitCount(prevHash xor hash) > 20
+                    }
+                    if (curDhashSnapshot.size != lastSquadDhashSnapshot.size || changedCards >= 2) {
+                        Log.i(
+                            TAG,
+                            "Combat squad tab/roster change detected (prev=${lastSquadDhashSnapshot.size}, cur=${curDhashSnapshot.size}, changed=$changedCards) -> rescanning",
+                        )
+                        accumulatedSquadCards.clear()
+                        squadScanAttempts = 0
+                        lastSquadScanSubmitMs = 0L
+                        expectedOccupiedCards = 0
+                        pendingSquadProbesByTs.clear()
+                    }
                 }
-                if (activeNameRois.isNotEmpty() &&
-                    dw.submitOcrBatch(rgba, width, height, "combat_squad", activeNameRois, nowMonoMs)
-                ) {
-                    lastCombatSquadScanEpoch = epoch
-                    pendingSquadProbesEpoch = epoch
-                    pendingSquadProbes = probeMap
+                if (curDhashSnapshot.isNotEmpty()) {
+                    lastSquadDhashSnapshot = curDhashSnapshot
+                }
+                lastSquadDhashProbeMs = nowMonoMs
+
+                val occupiedCount = probes.count { it.occupied }
+                if (occupiedCount > expectedOccupiedCards) {
+                    expectedOccupiedCards = occupiedCount
+                }
+                val allOccupiedMatched = expectedOccupiedCards > 0 && accumulatedSquadCards.size >= expectedOccupiedCards
+                val intervalOk = squadScanAttempts == 0 || (nowMonoMs - lastSquadScanSubmitMs) >= COMBAT_SQUAD_SCAN_RETRY_MS
+                if (!allOccupiedMatched && squadScanAttempts < COMBAT_SQUAD_SCAN_MAX_ATTEMPTS && intervalOk) {
+                    // 仅把检测为已占用（或全部，若探针未命中）卡片送入 OCR，节省无效识别耗时
+                    val activeNameRois = nameRois.filterIndexed { idx, _ ->
+                        probeMap[idx]?.occupied != false
+                    }
+                    if (activeNameRois.isNotEmpty() &&
+                        dw.submitOcrBatch(rgba, width, height, "combat_squad", activeNameRois, nowMonoMs)
+                    ) {
+                        squadScanAttempts += 1
+                        lastSquadScanSubmitMs = nowMonoMs
+                        pendingSquadProbesByTs[nowMonoMs] = probeMap
+                        while (pendingSquadProbesByTs.size > 4) {
+                            val oldestKey = pendingSquadProbesByTs.keys.firstOrNull() ?: break
+                            pendingSquadProbesByTs.remove(oldestKey)
+                        }
+                    }
                 }
             }
             return
@@ -2352,17 +2454,32 @@ class CaptureService : Service() {
         return hasSpeed && hasPause && hasDp
     }
 
-    /** Unity 16:9 居中画布坐标 -> 当前全帧归一化 X 坐标（自适应 16:9 / 19.5:9 / 20:9 / 21:9）。 */
-    private fun canvas169ToNormX(cx: Float, width: Int, height: Int): Float {
+    /** 构造编队页 2×6 干员卡 + 第 13 张助战卡的完整卡盒与底部白字名字条 ROI（锚定于非黑边有效视口 activeRect）。 */
+    private fun buildSquadCardAndNameRois(
+        width: Int,
+        height: Int,
+        act: ActiveRect,
+    ): Pair<List<NamedOcrRoi>, List<NamedOcrRoi>> {
         val w = width.toFloat().coerceAtLeast(1f)
         val h = height.toFloat().coerceAtLeast(1f)
-        val canvasW = h * (16f / 9f)
-        val xOff = (w - canvasW) * 0.5f
-        return ((xOff + cx * canvasW) / w).coerceIn(0f, 1f)
-    }
+        val actLeft = act.x0.toFloat()
+        val actTop = act.y0.toFloat()
+        val actW = act.w.toFloat().coerceAtLeast(1f)
+        val actH = act.h.toFloat().coerceAtLeast(1f)
+        // Unity 16:9 居中参考画布锚定在 activeRect 内部，自适应挖孔/信箱黑边及 16:9 ~ 21:9 屏幕
+        val s = kotlin.math.min(actH, actW * (9f / 16f))
+        val canvasW = s * (16f / 9f)
+        val canvasH = s
+        val canvasX0 = actLeft + (actW - canvasW) * 0.5f
+        val canvasY0 = actTop + (actH - canvasH) * 0.5f
+        val minX = (actLeft / w).coerceIn(0f, 1f)
+        val maxX = ((actLeft + actW) / w).coerceIn(minX, 1f)
+        val minY = (actTop / h).coerceIn(0f, 1f)
+        val maxY = ((actTop + actH) / h).coerceIn(minY, 1f)
 
-    /** 构造编队页 2×6 干员卡 + 第 13 张助战卡的完整卡盒与底部白字名字条 ROI。 */
-    private fun buildSquadCardAndNameRois(width: Int, height: Int): Pair<List<NamedOcrRoi>, List<NamedOcrRoi>> {
+        fun mapX(cx: Float): Float = ((canvasX0 + cx * canvasW) / w).coerceIn(minX, maxX)
+        fun mapY(cy: Float): Float = ((canvasY0 + cy * canvasH) / h).coerceIn(minY, maxY)
+
         val cardBoxes = ArrayList<NamedOcrRoi>(13)
         val nameRois = ArrayList<NamedOcrRoi>(13)
         val cardW = 0.104f
@@ -2378,14 +2495,18 @@ class CaptureService : Service() {
             val ny0 = if (row == 0) 0.453f else 0.854f
             val ny1 = if (row == 0) 0.483f else 0.883f
 
-            val nx0 = canvas169ToNormX(cx0, width, height)
-            val nx1 = canvas169ToNormX(cx1, width, height)
-            val nameX0 = canvas169ToNormX(cx0 + cardW * 0.20f, width, height)
-            val nameX1 = canvas169ToNormX(cx1 - cardW * 0.015f, width, height)
+            val nx0 = mapX(cx0)
+            val nx1 = mapX(cx1).coerceAtLeast((nx0 + 0.002f).coerceAtMost(maxX))
+            val cy0Norm = mapY(cy0)
+            val cy1Norm = mapY(cy1).coerceAtLeast((cy0Norm + 0.002f).coerceAtMost(maxY))
+            val nameX0 = mapX(cx0 + cardW * 0.20f)
+            val nameX1 = mapX(cx1 - cardW * 0.015f).coerceAtLeast((nameX0 + 0.002f).coerceAtMost(maxX))
+            val ny0Norm = mapY(ny0)
+            val ny1Norm = mapY(ny1).coerceAtLeast((ny0Norm + 0.002f).coerceAtMost(maxY))
 
             val tag = "c$idx"
-            cardBoxes.add(NamedOcrRoi(tag = tag, x0 = nx0, y0 = cy0, x1 = nx1, y1 = cy1))
-            nameRois.add(NamedOcrRoi(tag = tag, x0 = nameX0, y0 = ny0, x1 = nameX1, y1 = ny1))
+            cardBoxes.add(NamedOcrRoi(tag = tag, x0 = nx0, y0 = cy0Norm, x1 = nx1, y1 = cy1Norm))
+            nameRois.add(NamedOcrRoi(tag = tag, x0 = nameX0, y0 = ny0Norm, x1 = nameX1, y1 = ny1Norm))
         }
 
         var idx = 0
@@ -2548,11 +2669,21 @@ class CaptureService : Service() {
         private const val AUTO_RESUME_MS = 10 * 60 * 1000L
         private const val COMBAT_DP_OCR_INTERVAL_MS = 1_000L
         private const val COMBAT_RADIAL_PROBE_MAX_MS = 1_200L
+        private const val COMBAT_SQUAD_SCAN_MAX_ATTEMPTS = 3
+        private const val COMBAT_SQUAD_SCAN_RETRY_MS = 1_000L
         private const val COMBAT_BLACK_FRAME_LUMA = 0.06f
         private val COMBAT_DP_REGEX = Regex("""^\d{1,2}$""")
         private val COMBAT_KILLS_REGEX = Regex("""(\d{1,3})\s*/\s*(\d{1,3})""")
         private val COMBAT_LIFE_REGEX = Regex("""(\d{1,2})""")
-        /** 明确终结/放弃/重开非战斗页集合：命中任意一个立刻 1 帧退场并触发下一局 resync(true)（不含 battle_pause）。 */
+        /** 结算页与未知/确认弹窗集合（AGENTS.md #3 零盲点）：首帧无条件暂停并取消在途手势，绝不因 HUD 残留延长至 5 帧。 */
+        private val COMBAT_SETTLEMENT_OR_POPUP_SCREENS = setOf(
+            "battle_result_win",
+            "battle_result_fail",
+            "battle_failed",
+            "dialog_confirm",
+            "level_up",
+        )
+        /** 明确终结/放弃/重开非战斗页集合（不含 battle_pause）。 */
         private val COMBAT_DEFINITIVE_EXIT_SCREENS = setOf(
             "battle_result_win",
             "battle_result_fail",

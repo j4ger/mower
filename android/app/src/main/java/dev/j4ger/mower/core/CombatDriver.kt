@@ -71,6 +71,18 @@ class CombatDriver(
     private var hasEnteredBattleOnce: Boolean = false
 
     @Volatile
+    private var needTrialResync: Boolean = false
+
+    @Volatile
+    private var trialExitResultRecorded: Boolean = false
+
+    @Volatile
+    private var stageChangedSinceLastBattle: Boolean = false
+
+    @Volatile
+    private var lastBattleStageCode: String = ""
+
+    @Volatile
     private var loadedStageCode: String = ""
 
     @Volatile
@@ -210,6 +222,10 @@ class CombatDriver(
             wasInBattle = false
             wasBattlePaused = false
             hasEnteredBattleOnce = false
+            needTrialResync = false
+            trialExitResultRecorded = false
+            stageChangedSinceLastBattle = false
+            lastBattleStageCode = ""
             awaitingRadialProbe = false
 
             val probe = CombatModelStore.probe(context)
@@ -443,6 +459,10 @@ class CombatDriver(
         if (json == null) {
             // 未知关卡必须清空已加载代号，防止 TAKEOVER 复用旧图相机矩阵错位操作
             loadedStageCode = ""
+            hasEnteredBattleOnce = false
+            needTrialResync = false
+            trialExitResultRecorded = false
+            stageChangedSinceLastBattle = true
             RuntimeBus.log("未找到关卡 $normalized 预设，已锁定为只读观察防错图")
             return null
         }
@@ -477,6 +497,9 @@ class CombatDriver(
                 wasInBattle = false
                 wasBattlePaused = false
                 hasEnteredBattleOnce = false
+                needTrialResync = false
+                trialExitResultRecorded = false
+                stageChangedSinceLastBattle = false
             }
             session?.resync(resetMemory)
         }
@@ -502,10 +525,15 @@ class CombatDriver(
         allowGestures: Boolean = inBattle,
         battlePaused: Boolean = false,
         definitiveExit: Boolean = false,
+        exitScreen: String? = null,
     ) {
         if (externalDanger) {
             lastBattleHudPresent = false
             wasBattlePaused = false
+            wasInBattle = false
+            hasEnteredBattleOnce = false
+            needTrialResync = false
+            trialExitResultRecorded = false
             awaitingRadialProbe = false
             onFatalFailSafe("检测到高危/付费页面，1 帧熔断")
             return
@@ -546,9 +574,57 @@ class CombatDriver(
             awaitingRadialProbe = false
             val leftBattleEdge = wasInBattle
             wasInBattle = false
-            // 明确退场/结算/放弃/重启/连续黑屏：强制清零首入标记，确保下一局 battle_running 干净调用 resync(true)
-            if (definitiveExit) {
-                hasEnteredBattleOnce = false
+            val effectiveExitScreen = exitScreen ?: detectedScreen
+            val battleWon = effectiveExitScreen == "battle_result_win"
+            val battleFailed = effectiveExitScreen == "battle_result_fail" ||
+                effectiveExitScreen == "battle_failed"
+            val stageChanged = stageChangedSinceLastBattle ||
+                (lastBattleStageCode.isNotEmpty() && loadedStageCode.isNotEmpty() && loadedStageCode != lastBattleStageCode)
+
+            if (leftBattleEdge && definitiveExit) {
+                val confirmed3s = rwLock.readLock().withLock {
+                    if (closed) true else runCatching {
+                        session?.finishTrial(battleWon = battleWon, battleFailed = battleFailed)
+                    }.getOrNull() == true
+                }
+                if (battleWon || battleFailed) {
+                    trialExitResultRecorded = true
+                }
+                if (!stateSnapshot.combatRetryMemory || confirmed3s || stageChanged) {
+                    hasEnteredBattleOnce = false
+                    needTrialResync = false
+                } else {
+                    // 保留 Try-1 -> Try-2 空间失败快照与 glob[13..15]，下次入战走 resync(false) 晋升 prev_*
+                    hasEnteredBattleOnce = true
+                    needTrialResync = true
+                }
+                Log.i(
+                    TAG,
+                    "CombatDriver trial exit: screen=${effectiveExitScreen ?: "none"} won=$battleWon fail=$battleFailed 3s=$confirmed3s keepRetry=$needTrialResync stageChanged=$stageChanged",
+                )
+            } else if (!leftBattleEdge && hasEnteredBattleOnce) {
+                // 处理「黑屏过渡后才出现结算页」的实机时序：仅首次看到结算页时补做一次 finishTrial 判定
+                if (!trialExitResultRecorded && (battleWon || battleFailed)) {
+                    val confirmed3s = rwLock.readLock().withLock {
+                        if (closed) true else runCatching {
+                            session?.finishTrial(battleWon = battleWon, battleFailed = battleFailed)
+                        }.getOrNull() == true
+                    }
+                    trialExitResultRecorded = true
+                    if (!stateSnapshot.combatRetryMemory || confirmed3s || stageChanged) {
+                        hasEnteredBattleOnce = false
+                        needTrialResync = false
+                    } else {
+                        needTrialResync = true
+                    }
+                    Log.i(
+                        TAG,
+                        "CombatDriver deferred result screen=${effectiveExitScreen ?: "none"} won=$battleWon fail=$battleFailed 3s=$confirmed3s keepRetry=$needTrialResync",
+                    )
+                } else if (!stateSnapshot.combatRetryMemory || stageChanged) {
+                    hasEnteredBattleOnce = false
+                    needTrialResync = false
+                }
             }
             if (leftBattleEdge) {
                 onCancelGesturesOnly("left_battle")
@@ -583,19 +659,31 @@ class CombatDriver(
         var fatalReason: String? = null
         var snapshotBackend = "演示模式"
         var snapshotSessionExec = CombatExecMode.DRY_RUN
+        var enteredWithoutSquad = false
 
         rwLock.readLock().withLock {
             if (closed) return
             val s = session ?: return
-            // 进入 battle_running 边沿：首次入战强制清零基线与 h_mem，后续重入保留 h_mem 推进 trial_idx
+            // 进入 battle_running 边沿：
+            // - needTrialResync == true（Try-N 败/非三星重开）：显式调用 beginNextTrial() 晋升 cur_* -> prev_* 并递增 trial_idx；
+            // - 首次入战/换关/三星通关/关闭多试次记忆：调用 resync(true) 全量清零；
+            // - 其余保留态重入（如面板/短中断）：调用试次内 resync(false) 保留 prev_* 与 trial_idx。
             if (inBattle && !wasInBattle) {
                 wasInBattle = true
-                if (hasEnteredBattleOnce) {
+                trialExitResultRecorded = false
+                if (hasEnteredBattleOnce && needTrialResync) {
+                    needTrialResync = false
+                    s.beginNextTrial()
+                } else if (hasEnteredBattleOnce && stateSnapshot.combatRetryMemory) {
                     s.resync(false)
                 } else {
                     hasEnteredBattleOnce = true
+                    needTrialResync = false
                     s.resync(true)
                 }
+                lastBattleStageCode = loadedStageCode
+                stageChangedSinceLastBattle = false
+                enteredWithoutSquad = lastSquadSummary.isEmpty()
             }
             s.setGestureBusy(gestureBusy, nowMs.coerceAtLeast(0L).toULong())
             snapshotBackend = backendTag
@@ -649,8 +737,17 @@ class CombatDriver(
             return
         }
 
+        if (enteredWithoutSquad) {
+            RuntimeBus.log("未扫描编队页，本局使用默认 8 槽先验")
+        }
+
         val latestState = RuntimeBus.state.value
-        val hud = projectDecisionToHud(d, snapshotBackend, latestState.combatExecMode)
+        val hud = projectDecisionToHud(
+            decision = d,
+            fallbackBackendTag = snapshotBackend,
+            execMode = latestState.combatExecMode,
+            noScannedSquad = lastSquadSummary.isEmpty(),
+        )
         RuntimeBus.updateCombatHud { hud }
 
         if (d.cancelPending) {
@@ -674,8 +771,8 @@ class CombatDriver(
             if (allowTakeover) {
                 onGestureSteps(d.steps, false)
             } else {
-                if (d.telemetry.awaitingRadialProbe) {
-                    // Step 1 被 Kotlin 接管门控丢弃时立即通知 Rust 取消待探测轮盘，避免空等 900ms
+                if (snapshotSessionExec == CombatExecMode.TAKEOVER || d.telemetry.awaitingRadialProbe) {
+                    // TAKEOVER 下手势被 Kotlin 接管门控丢弃时立即通知 Rust 无损回滚未落地的 pending_deploy / pending_radial 与运动保护
                     onGestureCancelled()
                 }
                 if (latestState.combatLogDryRunGestures) {
@@ -701,6 +798,11 @@ class CombatDriver(
         activeOrtKey = null
         activeVisionKey = null
         loadedStageCode = ""
+        hasEnteredBattleOnce = false
+        needTrialResync = false
+        trialExitResultRecorded = false
+        stageChangedSinceLastBattle = false
+        lastBattleStageCode = ""
         awaitingRadialProbe = false
     }
 
@@ -721,7 +823,15 @@ class CombatDriver(
         presetJson: String,
     ): String? = runCatching {
         val summary = targetSession.loadStagePreset(presetJson)
+        val stageChanged = loadedStageCode.isNotEmpty() && loadedStageCode != normalizedStage
         loadedStageCode = normalizedStage
+        // loadStagePreset 已重置 Rust 侧估计器与 trial_idx，同步复位 Kotlin 首入与重同步标志
+        hasEnteredBattleOnce = false
+        needTrialResync = false
+        trialExitResultRecorded = false
+        if (stageChanged) {
+            stageChangedSinceLastBattle = true
+        }
         Log.i(TAG, "作战关卡预设已加载: $summary")
         RuntimeBus.log("作战关卡预设已加载: $summary")
         summary
@@ -769,11 +879,14 @@ class CombatDriver(
             fallbackBackendTag: String,
             execMode: CombatExecMode,
             calibrationPreview: Boolean = false,
+            noScannedSquad: Boolean = false,
         ): CombatHudState {
             val ghost = decision.ghost
             val tel = decision.telemetry
             val displayBackend = formatBackendLabel(tel.backendName, fallbackBackendTag)
             val isDry = ghost?.dryRun ?: (execMode != CombatExecMode.TAKEOVER)
+            val baseBadge = ghost?.badgeText?.takeIf { it.isNotBlank() } ?: tel.lastIntentLabel.ifBlank { "待机" }
+            val badgeText = if (noScannedSquad) "$baseBadge · 未扫编队·默认8槽" else baseBadge
             return CombatHudState(
                 active = true,
                 dryRun = isDry,
@@ -781,7 +894,7 @@ class CombatDriver(
                 fps = tel.fps,
                 latencyMs = tel.latencyMs,
                 trialIdx = tel.trialIdx.toInt() + 1,
-                badgeText = ghost?.badgeText?.takeIf { it.isNotBlank() } ?: tel.lastIntentLabel.ifBlank { "待机" },
+                badgeText = badgeText,
                 confidence = ghost?.confidence ?: tel.confidence,
                 tileBox = ghost?.tileBox?.toUi(),
                 dockBox = ghost?.dockBox?.toUi(),

@@ -105,6 +105,7 @@ object CombatGameDataCatalog {
         val eliteTier: Int,
         val portraitDhash: Long?,
         val portraitRgb: Triple<Int, Int, Int>? = null,
+        val classRgb: Triple<Int, Int, Int>? = null,
         val ocrScore: Float,
     )
 
@@ -248,15 +249,19 @@ object CombatGameDataCatalog {
      * 模糊匹配编队卡片 OCR 文本到全量干员表：
      * - 精确匹配优先；
      * - 长度 >= 3 时允许 Levenshtein 编辑距离 <= 1；
-     * - 同名异格（如阿米娅术师/近卫/医疗）默认回落术师，后续可扩展职业图标色消歧。
+     * - 同名异格（如阿米娅术师/近卫/医疗）支持可选 `classRgb` 显色消歧，单色白图标则确定性回落术师优先。
      */
-    fun matchOperator(context: Context, rawOcrText: String): OpEntry? {
+    fun matchOperator(
+        context: Context,
+        rawOcrText: String,
+        classRgb: Triple<Int, Int, Int>? = null,
+    ): OpEntry? {
         val loaded = ensureOps(context) ?: return null
         val clean = cleanOperatorName(rawOcrText)
         if (clean.length < 2) return null
 
         loaded.byExactClean[clean]?.let { candidates ->
-            return pickPreferredHomonym(candidates)
+            return pickPreferredHomonym(candidates, classRgb)
         }
 
         // 常见 OCR 水印前缀噪（如卡片背景 "RHODES ISLAND" 扫出的 ESISLA斑点 / S安赛尔 / 5月见夜）：
@@ -264,7 +269,7 @@ object CombatGameDataCatalog {
         val cjkOnly = clean.replace(Regex("""[A-Z0-9]"""), "")
         if (cjkOnly.length >= 2 && cjkOnly != clean) {
             loaded.byExactClean[cjkOnly]?.let { candidates ->
-                return pickPreferredHomonym(candidates)
+                return pickPreferredHomonym(candidates, classRgb)
             }
         }
 
@@ -273,7 +278,7 @@ object CombatGameDataCatalog {
             val probeText = if (cjkOnly.length >= 2) cjkOnly else clean
             for (op in loaded.ops) {
                 if (op.cleanName.length >= 2 && probeText.contains(op.cleanName) && probeText.length - op.cleanName.length <= 2) {
-                    return op
+                    return loaded.byExactClean[op.cleanName]?.let { pickPreferredHomonym(it, classRgb) } ?: op
                 }
             }
         }
@@ -291,7 +296,9 @@ object CombatGameDataCatalog {
                     if (d == 1 && op.cleanName.length == clean.length) break
                 }
             }
-            if (bestOp != null) return bestOp
+            if (bestOp != null) {
+                return loaded.byExactClean[bestOp.cleanName]?.let { pickPreferredHomonym(it, classRgb) } ?: bestOp
+            }
         }
         return null
     }
@@ -529,8 +536,30 @@ object CombatGameDataCatalog {
         }
     }
 
-    private fun pickPreferredHomonym(candidates: List<OpEntry>): OpEntry {
+    private fun pickPreferredHomonym(
+        candidates: List<OpEntry>,
+        classRgb: Triple<Int, Int, Int>? = null,
+    ): OpEntry {
         if (candidates.size == 1) return candidates[0]
+        // 明日方舟编队卡左上职业图标通常为深底纯白单色；仅当探针采到高饱和显色特征时才按职业色消歧，
+        // 单色或未传参时保持确定性 CASTER -> 首项回落，绝不因背景噪色误判异格。
+        if (classRgb != null) {
+            val (r, g, b) = classRgb
+            val maxC = maxOf(r, g, b)
+            val minC = minOf(r, g, b)
+            // 保守高饱和阈值（>=70），避免立绘肤色/发丝渗色把术师阿米娅误翻为近卫或医疗
+            if (maxC - minC >= 70) {
+                val preferredProf = when {
+                    r >= g + 60 && r >= b + 60 -> "WARRIOR"
+                    g >= r + 60 && g >= b + 40 -> "MEDIC"
+                    b >= r + 60 && b >= g + 40 -> "CASTER"
+                    else -> null
+                }
+                if (preferredProf != null) {
+                    candidates.firstOrNull { it.prof == preferredProf }?.let { return it }
+                }
+            }
+        }
         return candidates.firstOrNull { it.prof == "CASTER" } ?: candidates[0]
     }
 

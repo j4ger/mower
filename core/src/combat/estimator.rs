@@ -229,6 +229,16 @@ pub struct BattleStateEstimator {
     /// 关卡最大目标生命点（源自 `StagePreset.life_points`，默认 3）与防抖确认后的当前剩余生命。
     max_life: u32,
     confirmed_life: u32,
+    /// 本试次已确认漏怪总数（含 `on_battle_exit` 刷出的未及二次防抖致命漏怪）。
+    confirmed_leaks: u32,
+    /// 本试次离战是否已刷出合成漏怪（防止黑屏离战 + 延迟结算页二次 `on_battle_exit` 重复计漏）。
+    exit_synthetic_leak_flushed: bool,
+    /// 本试次离战结算胜负标记（由 `on_battle_exit` 写入，跨试次晋升至 `prev_win`）。
+    last_trial_won: bool,
+    /// 上一试次摘要特征（Try-1 -> Try-2 写入 V12/V13 `glob[13..15]`，对齐 `sim_worker_v13.mjs:1527-1538`）。
+    prev_win: f32,
+    prev_leaks_norm: f32,
+    prev_kills_ratio: f32,
     /// 2 帧单调非增漏怪防抖暂存 `Some((observed_life, streak))`，防止单帧 OCR 误读错发 `EV_LEAK`。
     pending_life_drop: Option<(u32, u8)>,
     /// 顶部战况栏 OCR 读到的已击杀敌人数与总敌人数（`ocr_total_enemies > 0` 时驱动真实 `glob[3]` 与 `glob[8]`）。
@@ -385,6 +395,12 @@ impl BattleStateEstimator {
             pending_dp_jump: None,
             max_life: 3,
             confirmed_life: 3,
+            confirmed_leaks: 0,
+            exit_synthetic_leak_flushed: false,
+            last_trial_won: false,
+            prev_win: 0.0,
+            prev_leaks_norm: 0.0,
+            prev_kills_ratio: 0.0,
             pending_life_drop: None,
             ocr_kills: 0,
             ocr_total_enemies: 0,
@@ -757,6 +773,7 @@ impl BattleStateEstimator {
                     if next_streak >= 2 {
                         let drop_amt = self.confirmed_life.saturating_sub(ocr_life);
                         self.confirmed_life = ocr_life;
+                        self.confirmed_leaks = self.confirmed_leaks.saturating_add(drop_amt);
                         self.pending_life_drop = None;
                         self.push_leak_event(drop_amt);
                     } else {
@@ -769,6 +786,28 @@ impl BattleStateEstimator {
                 }
             }
         }
+    }
+
+    /// 战斗离战结算钩子：
+    /// - 若战败且存在未防抖掉血/剩余生命>0/尚未记录任何漏怪，或存在未通过 2 帧防抖的临终扣血，
+    ///   且本局尚未刷过合成漏怪，则向 `cur_leak_corridor` 与 `visual_events` 刷入 1 次合成漏怪；
+    /// - 幂等保护 `exit_synthetic_leak_flushed` 杜绝黑屏退场 + 延迟结算页二次调用重复计漏；
+    /// - 记录 `last_trial_won`，并返回是否可确认为无漏怪三星通关（`confirmed_three_star`）。
+    pub fn on_battle_exit(&mut self, battle_won: bool, battle_failed: bool) -> bool {
+        let had_pending_drop = self.pending_life_drop.is_some();
+        let need_synthetic_leak = !self.exit_synthetic_leak_flushed
+            && ((battle_failed
+                && (had_pending_drop || self.confirmed_life > 0 || self.confirmed_leaks == 0))
+                || (had_pending_drop && (!battle_won || self.confirmed_leaks == 0)));
+        if need_synthetic_leak {
+            self.exit_synthetic_leak_flushed = true;
+            self.confirmed_leaks = self.confirmed_leaks.saturating_add(1);
+            self.confirmed_life = self.confirmed_life.saturating_sub(1);
+            self.push_leak_event(1);
+        }
+        self.pending_life_drop = None;
+        self.last_trial_won = battle_won && !battle_failed;
+        self.last_trial_won && self.confirmed_leaks == 0 && !had_pending_drop
     }
 
     /// 将确认漏怪归因到距离最近检出敌人最近的蓝门 `tile_end`（无最近敌人时回退首个蓝门）并写入事件银行与 V13 漏怪走廊快照。
@@ -1494,9 +1533,26 @@ impl BattleStateEstimator {
         self.record_op_died(row, col);
     }
 
-    /// 重置时序视觉基线与动态观测；`clear_events == false` 时保留上一试次事件银行并构建 V11 Try-2 失败热力图。
+    /// 重置时序视觉基线与动态观测；`clear_events == false` 时默认按跨试次切换晋升 `cur_* -> prev_*` 并递增 `trial_idx`。
     pub fn reset_for_trial(&mut self, clear_events: bool) {
+        self.reset_for_trial_mode(clear_events, !clear_events);
+    }
+
+    /// 区分「全量清空（`clear_events=true`）」「跨试次切换（`clear_events=false, promote_trial=true`）」
+    /// 与「试次内重同步（`clear_events=false, promote_trial=false`）」的统一重置入口：
+    /// - 试次内重同步（锁屏/切后台/面板展开恢复）仅清空视觉基线、在途差分与动态探测，
+    ///   严禁覆盖上一试次的 `prev_*`/`glob[13..15]` 或重复递增 `trial_idx`！
+    pub fn reset_for_trial_mode(&mut self, clear_events: bool, promote_trial: bool) {
         let ended_at = self.elapsed_s;
+        let ended_leaks = self.confirmed_leaks;
+        let ended_max_life = self.max_life.max(1);
+        let ended_kills_ratio = if self.ocr_total_enemies > 0 {
+            (self.ocr_kills as f32 / self.ocr_total_enemies as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let ended_won = self.last_trial_won;
+        let ended_had_frames = self.baseline_frames > 0;
         self.empty_tile_baseline.fill([0.0; 3]);
         self.baseline_valid.fill(false);
         self.baseline_frames = 0;
@@ -1513,24 +1569,11 @@ impl BattleStateEstimator {
             self.apply_roadblock_mask([0; 3]);
         }
         self.has_prev_frame = false;
-        self.dp_est = self.preset.as_ref().map(|p| p.initial_dp).unwrap_or(10.0);
-        self.pending_vanguard_dp = 0.0;
-        self.slot_deploy_count.fill(0);
         self.last_dp_ocr_captured_ms = None;
         self.last_dp_mutation_ms = self.last_frame_ts_ms;
         self.pending_dp_jump = None;
-        let max_life = self
-            .preset
-            .as_ref()
-            .map(|p| (p.life_points as u32).max(1))
-            .unwrap_or(3);
-        self.max_life = max_life;
-        self.confirmed_life = max_life;
         self.pending_life_drop = None;
-        self.ocr_kills = 0;
-        self.ocr_total_enemies = 0;
         self.last_enemy_tile = None;
-        self.elapsed_s = 0.0;
         self.deployed_slots_obs.fill(None);
         self.dock_ref_hashes.fill(None);
         self.dock_initial_phys.fill(None);
@@ -1558,11 +1601,34 @@ impl BattleStateEstimator {
         self.slot_last_ranged_hit_s.fill(None);
         self.recent_ranged_hit_tiles.fill(None);
         self.slot_retreat_or_death_s.fill(None);
+
+        if clear_events || promote_trial {
+            self.dp_est = self.preset.as_ref().map(|p| p.initial_dp).unwrap_or(10.0);
+            self.pending_vanguard_dp = 0.0;
+            self.slot_deploy_count.fill(0);
+            let max_life = self
+                .preset
+                .as_ref()
+                .map(|p| (p.life_points as u32).max(1))
+                .unwrap_or(3);
+            self.max_life = max_life;
+            self.confirmed_life = max_life;
+            self.confirmed_leaks = 0;
+            self.exit_synthetic_leak_flushed = false;
+            self.last_trial_won = false;
+            self.ocr_kills = 0;
+            self.ocr_total_enemies = 0;
+            self.elapsed_s = 0.0;
+        }
+
         if clear_events {
             self.visual_events.clear();
             self.trial_idx = 0;
             self.prev_fail_heatmap.fill(0.0);
             self.prev_trial_end_s = 0.0;
+            self.prev_win = 0.0;
+            self.prev_leaks_norm = 0.0;
+            self.prev_kills_ratio = 0.0;
             self.prev_leak_corridor.fill(0.0);
             self.prev_ally_death_map.fill(0.0);
             self.prev_high_pressure_map.fill(0.0);
@@ -1571,17 +1637,21 @@ impl BattleStateEstimator {
             self.cur_ally_death_map.fill(0.0);
             self.cur_high_pressure_map.fill(0.0);
             self.cur_deploy_outcome_map.fill(0.0);
-        } else {
+        } else if promote_trial {
             // 跨试次保留 Try-1 事件并构建 V11 高斯失败热力图（exp(-d²/2), d²<=6）及 V13 4 通道空间失败快照（grid[44..47]）
-            // 防止锁屏/切回前台连续触发 set_foreground(true) + resync(false) 时，第二次空 reset 把刚晋升的 prev_* 覆盖清零
             self.trial_idx = self.trial_idx.saturating_add(1);
             let has_cur_spatial = ended_at > 0.0
+                || ended_leaks > 0
+                || ended_had_frames
                 || self.cur_leak_corridor.iter().any(|&v| v != 0.0)
                 || self.cur_ally_death_map.iter().any(|&v| v != 0.0)
                 || self.cur_high_pressure_map.iter().any(|&v| v != 0.0)
                 || self.cur_deploy_outcome_map.iter().any(|&v| v != 0.0);
             if has_cur_spatial {
                 self.prev_trial_end_s = ended_at;
+                self.prev_win = if ended_won { 1.0 } else { 0.0 };
+                self.prev_leaks_norm = (ended_leaks as f32 / ended_max_life as f32).clamp(0.0, 1.0);
+                self.prev_kills_ratio = ended_kills_ratio;
                 self.prev_leak_corridor.copy_from_slice(&self.cur_leak_corridor);
                 self.prev_ally_death_map.copy_from_slice(&self.cur_ally_death_map);
                 self.prev_high_pressure_map.copy_from_slice(&self.cur_high_pressure_map);
@@ -1880,6 +1950,44 @@ impl BattleStateEstimator {
         pending_deploy_slot: Option<u8>,
         deploy_cooldown_mask: &[bool],
         build_tensors: bool,
+        vision: Option<&CombatVisionFrame>,
+    ) -> CombatObsView<'_> {
+        self.update_from_frame_with_vision_and_crisis(
+            rgba,
+            width,
+            height,
+            stride_bytes,
+            layout,
+            dock,
+            dt_s,
+            ocr_dp,
+            tracked_deployed,
+            pending_deploy_slot,
+            deploy_cooldown_mask,
+            build_tensors,
+            false,
+            vision,
+        )
+    }
+
+    /// 扩展视觉估计入口：支持 `build_if_crisis == true` 时在 4 FPS 视觉更新后立即评估 `is_crisis()`，
+    /// 仅当命中危机条件时原地组装张量批供半步冻结 `h_mem` 前瞻推理使用（零额外分配）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_from_frame_with_vision_and_crisis(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        stride_bytes: usize,
+        layout: &ScreenLayout,
+        dock: &DockSpec,
+        dt_s: f32,
+        ocr_dp: Option<f32>,
+        tracked_deployed: &[Option<TrackedDeploy>],
+        pending_deploy_slot: Option<u8>,
+        deploy_cooldown_mask: &[bool],
+        build_tensors: bool,
+        build_if_crisis: bool,
         vision: Option<&CombatVisionFrame>,
     ) -> CombatObsView<'_> {
         if width == 0 || height == 0 || stride_bytes < (width as usize) * 4 {
@@ -2855,8 +2963,8 @@ impl BattleStateEstimator {
             }
         }
 
-        // V11/V12 1 Hz 门控的中间帧：已完成全部 4 FPS 视觉采样与探针更新，直接跳过张量构建
-        if !build_tensors {
+        // V11/V12/V13 1 Hz 门控的中间帧：已完成全部 4 FPS 视觉采样与探针更新，非危机前瞻时直接跳过张量构建
+        if !build_tensors && !(build_if_crisis && self.is_crisis()) {
             return CombatObsView::None;
         }
 
@@ -4279,6 +4387,9 @@ impl BattleStateEstimator {
         self.v12_batch.glob[11] = ((h * w) as f32 / V7_TILES_PAD as f32).clamp(0.0, 1.0);
         self.v12_batch.glob[12] = (self.trial_idx as f32 / 3.0).min(1.0);
         if self.trial_idx > 0 {
+            self.v12_batch.glob[13] = self.prev_win;
+            self.v12_batch.glob[14] = self.prev_leaks_norm;
+            self.v12_batch.glob[15] = self.prev_kills_ratio;
             let mut prev_spawns = 0u32;
             let mut prev_air = 0u32;
             for ev in &self.visual_events {
@@ -4602,6 +4713,63 @@ impl BattleStateEstimator {
             self.v12_batch.pair_bias.len(),
             V7_TILES_PAD * V7_TILES_PAD * V11_PAIR_BIAS_CH
         );
+    }
+
+    /// 只读、零堆分配计算当前战局危机指标：`(min_unblocked_enemy_goal_dist, min_deployed_ally_hp_ratio)`。
+    /// 无未阻挡敌人时距离为 `f32::INFINITY`；无已部署友方时最小血量比为 `0.0`。
+    pub fn crisis_metrics(&self) -> (f32, f32) {
+        let Some(fields) = &self.static_fields else {
+            return (f32::INFINITY, 0.0);
+        };
+        let h = fields.rows as usize;
+        let w = fields.cols as usize;
+        let melee_blocker_tile = self.compute_melee_blocker_tiles();
+        let mut min_unblocked_dist = f32::INFINITY;
+        for r in 0..h {
+            for c in 0..w {
+                let p_idx = r * V7_GRID_W_PAD + c;
+                let g_cnt = self.ground_enemy[p_idx];
+                let a_cnt = self.air_enemy[p_idx];
+                if g_cnt + a_cnt <= 0.0 {
+                    continue;
+                }
+                let is_blocked = g_cnt > 0.0
+                    && a_cnt <= 0.0
+                    && self.is_ground_tile_blocked(&melee_blocker_tile, r, c, h, w);
+                if !is_blocked {
+                    let d = self.static_dist_raw[p_idx];
+                    if d.is_finite() && d < min_unblocked_dist {
+                        min_unblocked_dist = d;
+                    }
+                }
+            }
+        }
+        let model_slots = self.model_version.max_squad_slots();
+        let mut min_ally_hp = f32::INFINITY;
+        for k in 0..model_slots {
+            if let Some(unit) = self.deployed_slots_obs[k] {
+                let p_idx = (unit.row as usize) * V7_GRID_W_PAD + (unit.col as usize);
+                if p_idx < V7_TILES_PAD {
+                    let hp = self.ally_hp[p_idx];
+                    if hp > 0.0 && hp < min_ally_hp {
+                        min_ally_hp = hp;
+                    }
+                }
+            }
+        }
+        let min_ally_hp_ratio = if min_ally_hp.is_finite() {
+            min_ally_hp
+        } else {
+            0.0
+        };
+        (min_unblocked_dist, min_ally_hp_ratio)
+    }
+
+    /// 战局危机判定（只读、零堆分配）：未阻挡敌人距蓝门 `<= 3.0` 格，或已部署友方存在残血（`< 35%`）。
+    #[inline]
+    pub fn is_crisis(&self) -> bool {
+        let (min_unblocked_dist, min_ally_hp) = self.crisis_metrics();
+        min_unblocked_dist <= 3.0 || (min_ally_hp > 0.0 && min_ally_hp < 0.35)
     }
 
     /// 汇总供 V7/V11 `glob[2..=4]` 与 `glob[8]` 使用的实时目标生命、击杀进度、漏怪比例与剩余波次比例。
@@ -8535,6 +8703,111 @@ mod tests {
         assert!(
             b_drop2.grid[36 * V7_TILES_PAD + ally_idx] > 0.0,
             "sustained drop >= RANGED_HIT_HP_DROP_MIN must populate grid[36] ranged_threat_tile"
+        );
+    }
+
+    #[test]
+    fn on_battle_exit_flushes_lethal_leak_and_promotes_glob13_15_idempotently() {
+        let mut est = BattleStateEstimator::new();
+        est.set_model_version(CombatModelVersion::V13);
+        est.load_stage_preset(&synthetic_1_7_json()).unwrap();
+
+        let w = 640u32;
+        let h = 360u32;
+        let stride = (w as usize) * 4;
+        let layout = ScreenLayout::new(w, h).unwrap();
+        let dock = DockSpec::default();
+        let frame = vec![96u8; stride * (h as usize)];
+        let none_dep = [None; V12_SQUAD_SLOTS];
+        let no_cd = [false; V12_SQUAD_SLOTS];
+
+        // Try-1：推进一帧并注入顶栏 OCR 击杀进度 20/40 与 1 帧未防抖掉血（模拟结算前 <2s 致命漏怪）
+        let _ = est.update_from_frame_with_vision(
+            &frame, w, h, stride, &layout, &dock, 0.25, Some(20.0), &none_dep, None, &no_cd, true,
+            None,
+        );
+        est.last_enemy_tile = Some((3, 1));
+        est.set_ocr_hud_at(Some(20), Some(40), Some(2), 1_000);
+        assert_eq!(est.confirmed_life, 3);
+        assert_eq!(est.confirmed_leaks, 0);
+        assert!(est.pending_life_drop.is_some());
+
+        // 战败离战：必须刷入 1 次合成漏怪，返回 confirmed_three_star = false
+        let confirmed_3s = est.on_battle_exit(false, true);
+        assert!(!confirmed_3s);
+        assert_eq!(est.confirmed_leaks, 1);
+        let p_goal = 3 * V7_GRID_W_PAD + 0;
+        assert!(
+            (est.cur_leak_corridor[p_goal] - 1.0).abs() < 1e-5,
+            "lethal leak must be flushed into cur_leak_corridor at nearest tile_end"
+        );
+
+        // 晋升至 Try-2：验证 prev_leak_corridor 与 glob[13..15]
+        est.reset_for_trial(false);
+        // 重复空 resync(false)（如解锁/回前台）必须幂等，绝不覆盖刚晋升的 prev_*
+        est.reset_for_trial(false);
+        let CombatObsView::V13(b_try2) = est.update_from_frame_with_vision(
+            &frame, w, h, stride, &layout, &dock, 0.25, Some(20.0), &none_dep, None, &no_cd, true,
+            None,
+        ) else {
+            panic!("expected CombatObsView::V13");
+        };
+        assert!((b_try2.grid[44 * V7_TILES_PAD + p_goal] - 1.0).abs() < 1e-5);
+        assert_eq!(b_try2.glob[13], 0.0, "prev_win must be 0.0 after failure");
+        assert!(
+            (b_try2.glob[14] - (1.0 / 3.0)).abs() < 1e-5,
+            "prev_leaks_norm must be 1/3, got {}",
+            b_try2.glob[14]
+        );
+        assert!(
+            (b_try2.glob[15] - 0.5).abs() < 1e-5,
+            "prev_kills_ratio must be 0.5, got {}",
+            b_try2.glob[15]
+        );
+
+        // 2★ 险胜（有 1 帧未防抖漏怪 + battle_won=true）：仍须刷出合成漏怪且返回 confirmed_three_star=false
+        est.set_ocr_hud_at(Some(38), Some(40), Some(2), 2_000);
+        let two_star = est.on_battle_exit(true, false);
+        assert!(!two_star);
+        assert_eq!(est.confirmed_leaks, 1);
+
+        // 全量清空后干净 3★ 通关：返回 confirmed_three_star=true，reset_for_trial(true) 彻底归零
+        est.reset_for_trial(true);
+        assert!(est.on_battle_exit(true, false));
+        est.reset_for_trial(true);
+        let CombatObsView::V13(b_fresh) = est.update_from_frame_with_vision(
+            &frame, w, h, stride, &layout, &dock, 0.25, Some(20.0), &none_dep, None, &no_cd, true,
+            None,
+        ) else {
+            panic!("expected CombatObsView::V13");
+        };
+        assert_eq!(b_fresh.grid[44 * V7_TILES_PAD + p_goal], 0.0);
+        assert_eq!(b_fresh.glob[13], 0.0);
+        assert_eq!(b_fresh.glob[14], 0.0);
+        assert_eq!(b_fresh.glob[15], 0.0);
+
+        // 额外回归：黑屏离战 finish_trial(false, false)（含 pending_life_drop）随后延迟收到 battle_result_fail
+        // finish_trial(false, true) 必须严格只刷 1 次漏怪（confirmed_leaks == 1）；
+        // 且已通过 2 帧防抖扣完全部生命点（confirmed_life == 0）的战败绝不额外多记幽灵漏怪！
+        est.reset_for_trial(true);
+        est.set_ocr_hud_at(Some(10), Some(30), Some(2), 5_000);
+        assert!(!est.on_battle_exit(false, false));
+        assert_eq!(est.confirmed_leaks, 1);
+        assert!(!est.on_battle_exit(false, true));
+        assert_eq!(
+            est.confirmed_leaks, 1,
+            "deferred battle_result_fail after black-screen exit must NOT double-count leak"
+        );
+
+        est.reset_for_trial(true);
+        est.set_ocr_hud_at(Some(10), Some(30), Some(0), 6_000);
+        est.set_ocr_hud_at(Some(10), Some(30), Some(0), 6_250);
+        assert_eq!(est.confirmed_life, 0);
+        assert_eq!(est.confirmed_leaks, 3);
+        assert!(!est.on_battle_exit(false, true));
+        assert_eq!(
+            est.confirmed_leaks, 3,
+            "clean 2-frame debounced defeat (confirmed_life == 0) must NOT add a phantom 4th leak"
         );
     }
 }
