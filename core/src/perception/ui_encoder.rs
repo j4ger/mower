@@ -14,11 +14,13 @@ use std::time::Instant;
 use ort::environment::Environment;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::value::TensorRef;
 use serde::Deserialize;
 
 pub const TARGET_W: usize = 384;
 pub const TARGET_H: usize = 224;
+/// 预分配单帧 NCHW 输入缓冲元素数（`3 × 224 × 384 = 258,048` 个 FP32 ≈ 1.03 MB）。
+pub const TARGET_NCHW_LEN: usize = 3 * TARGET_W * TARGET_H;
 const MWPR_MAGIC: &[u8; 4] = b"MWPR";
 const MWPR_VERSION: u32 = 1;
 
@@ -360,19 +362,34 @@ impl PrototypeBank {
     }
 }
 
-/// 将原始 RGBA_8888 字节等比 Letterbox 到 384×224 RGB CHW `[0.0, 1.0]`（纯黑补边）。
+/// 将原始 RGBA_8888 字节等比 Letterbox 原地写入调用方预分配的 `out`（长度必须为 `TARGET_NCHW_LEN`）。
 ///
-/// 缩小场景采用盒式面积平均（对齐 OpenCV `INTER_AREA`），避免细 UI 边线在剧烈下采样时混叠；
-/// 放大或等比场景回退双线性采样。
-pub fn letterbox_rgba_to_nchw(rgba: &[u8], w: u32, h: u32) -> Result<Vec<f32>, UiEncoderError> {
+/// 为什么提供原地写入版本：
+/// 4 FPS 感知主循环每帧原本需堆分配 ~1.03 MB `Vec<f32>`；复用 `UiEncoder` 内部预分配缓冲可彻底消除
+/// 高频大块堆分配与页错误抖动，同时保持与 `letterbox_rgba_to_nchw` 逐比特一致的像素输出。
+pub fn letterbox_rgba_to_nchw_into(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    out: &mut [f32],
+) -> Result<(), UiEncoderError> {
     if w == 0 || h == 0 {
         return Err(UiEncoderError::InvalidFrame("帧尺寸为 0".into()));
     }
-    let expected = (w as usize) * (h as usize) * 4;
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| UiEncoderError::InvalidFrame(format!("帧尺寸溢出: {w}x{h}")))?;
     if rgba.len() != expected {
         return Err(UiEncoderError::InvalidFrame(format!(
             "RGBA 字节数不匹配: expected={expected}, got={}",
             rgba.len()
+        )));
+    }
+    if out.len() != TARGET_NCHW_LEN {
+        return Err(UiEncoderError::InvalidFrame(format!(
+            "预分配输出缓冲长度不匹配: expected={TARGET_NCHW_LEN}, got={}",
+            out.len()
         )));
     }
 
@@ -385,7 +402,8 @@ pub fn letterbox_rgba_to_nchw(rgba: &[u8], w: u32, h: u32) -> Result<Vec<f32>, U
     let y0 = (TARGET_H - nh) / 2;
 
     let plane = TARGET_W * TARGET_H;
-    let mut out = vec![0.0f32; 3 * plane];
+    // 清零复用缓冲，确保不同宽高比切换时上下/左右黑边区域严格为纯黑 0.0
+    out.fill(0.0);
     let inv255 = 1.0f32 / 255.0f32;
 
     if scale < 1.0 {
@@ -450,6 +468,16 @@ pub fn letterbox_rgba_to_nchw(rgba: &[u8], w: u32, h: u32) -> Result<Vec<f32>, U
             }
         }
     }
+    Ok(())
+}
+
+/// 将原始 RGBA_8888 字节等比 Letterbox 到 384×224 RGB CHW `[0.0, 1.0]`（纯黑补边）。
+///
+/// 缩小场景采用盒式面积平均（对齐 OpenCV `INTER_AREA`），避免细 UI 边线在剧烈下采样时混叠；
+/// 放大或等比场景回退双线性采样。
+pub fn letterbox_rgba_to_nchw(rgba: &[u8], w: u32, h: u32) -> Result<Vec<f32>, UiEncoderError> {
+    let mut out = vec![0.0f32; TARGET_NCHW_LEN];
+    letterbox_rgba_to_nchw_into(rgba, w, h, &mut out)?;
     Ok(out)
 }
 
@@ -525,10 +553,17 @@ pub(crate) fn should_accept_prediction(
     )
 }
 
+/// `UiEncoder` 内部可变运行时态：将 `Session` 与预分配 ~1 MB NCHW 输入缓冲合锁维护，
+/// 避免每帧堆分配且杜绝双锁死锁风险。
+struct UiEncoderRuntime {
+    session: Session,
+    input_buf: Vec<f32>,
+}
+
 /// UniFFI 导出的独立视觉编码器（既可单独供 Kotlin 影子/诊断模式调用，也可内嵌进 FarmEngine）。
 #[derive(uniffi::Object)]
 pub struct UiEncoder {
-    session: Mutex<Session>,
+    runtime: Mutex<UiEncoderRuntime>,
     bank: PrototypeBank,
 }
 
@@ -541,12 +576,14 @@ impl UiEncoder {
         height: u32,
     ) -> Result<UiPrediction, UiEncoderError> {
         let t0 = Instant::now();
-        let nchw = letterbox_rgba_to_nchw(rgba, width, height)?;
-        let input = Tensor::<f32>::from_array(([1usize, 3, TARGET_H, TARGET_W], nchw))
-            .map_err(|e| UiEncoderError::InferenceFailed(format!("构造输入张量失败: {e}")))?;
+        let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        let UiEncoderRuntime { session, input_buf } = &mut *rt;
+        letterbox_rgba_to_nchw_into(rgba, width, height, input_buf)?;
+        let input =
+            TensorRef::from_array_view(([1usize, 3, TARGET_H, TARGET_W], input_buf.as_slice()))
+                .map_err(|e| UiEncoderError::InferenceFailed(format!("构造输入张量视图失败: {e}")))?;
 
-        let mut sess = self.session.lock().unwrap();
-        let outputs = sess
+        let outputs = session
             .run(ort::inputs!["image" => input])
             .map_err(|e| UiEncoderError::InferenceFailed(format!("Session::run 失败: {e}")))?;
 
@@ -640,7 +677,10 @@ impl UiEncoder {
             .map_err(|e| UiEncoderError::ModelLoadFailed(format!("加载 ONNX 失败: {e}")))?;
 
         Ok(UiEncoder {
-            session: Mutex::new(session),
+            runtime: Mutex::new(UiEncoderRuntime {
+                session,
+                input_buf: vec![0.0f32; TARGET_NCHW_LEN],
+            }),
             bank,
         })
     }
@@ -798,5 +838,49 @@ mod tests {
         assert!(pred.infer_ms < 500.0, "单帧耗时异常: {}ms", pred.infer_ms);
         assert!(pred.is_modal_overlay >= 0.0 && pred.is_modal_overlay <= 1.0);
         assert!(pred.is_danger_or_pay >= 0.0 && pred.is_danger_or_pay <= 1.0);
+    }
+
+    #[test]
+    fn letterbox_into_preallocated_buffer_matches_allocating_version_bit_for_bit() {
+        let mut reused = vec![f32::NAN; TARGET_NCHW_LEN];
+
+        // 1) 缩小路径 (scale < 1.0)：640x360 -> 384x216 + 上下纯黑补边
+        let mut down_rgba = vec![0u8; 640 * 360 * 4];
+        for (i, px) in down_rgba.chunks_exact_mut(4).enumerate() {
+            px[0] = (i % 251) as u8;
+            px[1] = ((i * 7) % 251) as u8;
+            px[2] = ((i * 13) % 251) as u8;
+            px[3] = 255;
+        }
+        let expected_down = letterbox_rgba_to_nchw(&down_rgba, 640, 360).unwrap();
+        letterbox_rgba_to_nchw_into(&down_rgba, 640, 360, &mut reused).unwrap();
+        assert_eq!(reused.len(), expected_down.len());
+        for (a, b) in reused.iter().zip(expected_down.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // 2) 放大路径 (scale >= 1.0) 且切换为不同宽高比（4:3 160x120 -> 左右黑边），验证脏缓冲被彻底清零
+        reused.fill(999.0);
+        let mut up_rgba = vec![0u8; 160 * 120 * 4];
+        for (i, px) in up_rgba.chunks_exact_mut(4).enumerate() {
+            px[0] = ((i * 3) % 255) as u8;
+            px[1] = ((i * 11) % 255) as u8;
+            px[2] = ((i * 17) % 255) as u8;
+            px[3] = 255;
+        }
+        let expected_up = letterbox_rgba_to_nchw(&up_rgba, 160, 120).unwrap();
+        letterbox_rgba_to_nchw_into(&up_rgba, 160, 120, &mut reused).unwrap();
+        for (a, b) in reused.iter().zip(expected_up.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        // 左黑边列必须为精确 0.0
+        assert_eq!(reused[0], 0.0);
+
+        // 3) 缓冲长度不足时返回 InvalidFrame 而非 panic
+        let mut short = vec![0.0f32; 16];
+        assert!(matches!(
+            letterbox_rgba_to_nchw_into(&up_rgba, 160, 120, &mut short),
+            Err(UiEncoderError::InvalidFrame(_))
+        ));
     }
 }

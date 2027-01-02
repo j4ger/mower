@@ -96,6 +96,7 @@ object CombatGameDataCatalog {
         val preview: DoubleArray?,
         val avgDef: Double?,
         val avgRes: Double?,
+        val routeIntel: List<IntArray>? = null,
     )
 
     data class ScannedSquadCard(
@@ -196,6 +197,18 @@ object CombatGameDataCatalog {
             }
             stg.avgDef?.let { put("avg_def_norm", it) }
             stg.avgRes?.let { put("avg_res_norm", it) }
+            stg.routeIntel?.let { riList ->
+                if (riList.isNotEmpty()) {
+                    put(
+                        "ri",
+                        JSONArray().apply {
+                            for (rec in riList) {
+                                put(JSONArray().apply { rec.forEach { put(it) } })
+                            }
+                        },
+                    )
+                }
+            }
         }
         return root.toString()
     }
@@ -769,6 +782,19 @@ object CombatGameDataCatalog {
                 } else {
                     null
                 }
+                val riArr = s.optJSONArray("ri")
+                val routeIntel = if (riArr != null && riArr.length() > 0) {
+                    val list = ArrayList<IntArray>(riArr.length())
+                    for (j in 0 until riArr.length()) {
+                        val rec = riArr.optJSONArray(j) ?: continue
+                        if (rec.length() >= 7) {
+                            list.add(IntArray(7) { k -> rec.optInt(k, 0) })
+                        }
+                    }
+                    list.takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
                 byCode[code] = StageEntry(
                     code = code,
                     stageId = s.optString("sid", ""),
@@ -786,6 +812,7 @@ object CombatGameDataCatalog {
                     preview = prv,
                     avgDef = if (s.has("def")) s.optDouble("def") else null,
                     avgRes = if (s.has("res")) s.optDouble("res") else null,
+                    routeIntel = routeIntel,
                 )
             }
             val loaded = LoadedStages(tileLegend = legend, byCode = byCode)

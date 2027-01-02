@@ -1024,6 +1024,7 @@ mod tests {
             stage_preview: None,
             avg_def_norm: None,
             avg_res_norm: None,
+            ri: Vec::new(),
         }
     }
 

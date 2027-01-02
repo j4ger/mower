@@ -10,7 +10,7 @@ import java.io.FileOutputStream
 import java.util.Locale
 
 /**
- * 作战策略模型（v7 INT8 ONNX）存储与探测管理器。
+ * 作战策略模型（V7 / V11 / V12 / V13 INT8 ONNX）存储与探测管理器。
  *
  * 为什么采用「外部覆盖目录优先 → 内部私有目录回落」双路径探测：
  * - 开发联调期可通过 `adb push` 直接热替换到 `Android/data/.../files/models/combat_v7/combat.onnx`，免去重装或 SAF 选文件；

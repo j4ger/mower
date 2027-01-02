@@ -14,17 +14,18 @@ use crate::combat::backend::{
     quant_dir_bias_u8, CombatModelVersion, V11TensorBatch, V12TensorBatch, V7TensorBatch,
     MAX_SQUAD_SLOTS, V11_DIR_BIAS_FEAT, V11_ENTITY_FEAT, V11_GLOB_FEAT, V11_GRID_CHANNELS,
     V11_OP_STATIC_DIM, V11_PAIR_BIAS_CH, V11_SQUAD_FEAT, V12_ENTITIES, V12_GLOB_DIM,
-    V12_OP_STATIC_DIM, V12_RANGE_SIZE, V12_SQUAD_DIM, V12_SQUAD_SLOTS, V7_DIRS, V7_DIR_BIAS_FEAT,
-    V7_ENTITIES_MAX, V7_ENTITY_FEAT, V7_EVENTS_MAX, V7_EVENT_FEAT, V7_GRID_CHANNELS,
-    V7_GRID_H_PAD, V7_GRID_W_PAD, V7_MASK_TYPES, V7_SQUAD_FEAT, V7_SQUAD_SLOTS, V7_TILES_PAD,
+    V12_OP_STATIC_DIM, V12_RANGE_SIZE, V12_SQUAD_DIM, V12_SQUAD_SLOTS, V13_GRID_CHANNELS, V7_DIRS,
+    V7_DIR_BIAS_FEAT, V7_ENTITIES_MAX, V7_ENTITY_FEAT, V7_EVENTS_MAX, V7_EVENT_FEAT,
+    V7_GRID_CHANNELS, V7_GRID_H_PAD, V7_GRID_W_PAD, V7_MASK_TYPES, V7_SQUAD_FEAT, V7_SQUAD_SLOTS,
+    V7_TILES_PAD,
 };
 use crate::combat::geometry::{
     dock_slot_box_phys, sanitize_norm, DockSpec, GridSpec, ScreenLayout, TileProjectionTable,
     MAX_PHYS_DOCK_SLOTS,
 };
 use crate::combat::stage::{
-    is_tile_in_bitmask, CameraProjection, SquadSlotPreset, StagePreset, StageStaticFields,
-    StageSummary,
+    build_coarse_bfs_route_intel_6ch, is_tile_in_bitmask, CameraProjection, SquadSlotPreset,
+    StagePreset, StageStaticFields, StageSummary,
 };
 use crate::combat::types::{CombatDirection, CombatError, NormRect};
 use crate::combat::vision::CombatVisionFrame;
@@ -48,6 +49,7 @@ pub enum CombatObsView<'a> {
     V7(&'a V7TensorBatch),
     V11(&'a V11TensorBatch),
     V12(&'a V12TensorBatch),
+    V13(&'a V12TensorBatch),
 }
 
 const OP_STATIC_DIM: usize = 26;
@@ -156,6 +158,9 @@ pub struct BattleStateEstimator {
     avg_res_norm: f32,
     stage_preview: [f32; 8],
     stage_preview_v12: [f32; 16],
+    /// V13 6 通道静态路线情报缓存（映射到 `grid[38..44]`，关卡加载时一次性预计算）。
+    static_route_intel: [f32; 6 * V7_TILES_PAD],
+    has_explicit_route_intel: bool,
 
     /// 按 `(width, height, active_rect)` 缓存的逐格精确 3D 投影表（`Arc` 克隆零堆分配）。
     cached_proj: Option<Arc<TileProjectionTable>>,
@@ -272,7 +277,17 @@ pub struct BattleStateEstimator {
     slot_retreat_or_death_s: [Option<f32>; MAX_SQUAD_SLOTS],
     prev_trial_end_s: f32,
 
-    /// 预分配的固定 `10×14` V7 / V11 / V12 观测张量批，每帧原地覆写。
+    /// V13 跨试次空间失败累积器（本试次实时累计）与上一试次快照（Try-1 -> Try-2 映射到 `grid[44..48]`）。
+    cur_leak_corridor: [f32; V7_TILES_PAD],
+    cur_ally_death_map: [f32; V7_TILES_PAD],
+    cur_high_pressure_map: [f32; V7_TILES_PAD],
+    cur_deploy_outcome_map: [f32; V7_TILES_PAD],
+    prev_leak_corridor: [f32; V7_TILES_PAD],
+    prev_ally_death_map: [f32; V7_TILES_PAD],
+    prev_high_pressure_map: [f32; V7_TILES_PAD],
+    prev_deploy_outcome_map: [f32; V7_TILES_PAD],
+
+    /// 预分配的固定 `10×14` V7 / V11 / V12(V13) 观测张量批，每帧原地覆写。
     batch: V7TensorBatch,
     v11_batch: V11TensorBatch,
     v12_batch: V12TensorBatch,
@@ -322,6 +337,8 @@ impl BattleStateEstimator {
             avg_res_norm: 0.10,
             stage_preview: [0.0; 8],
             stage_preview_v12: [0.0; 16],
+            static_route_intel: [0.0; 6 * V7_TILES_PAD],
+            has_explicit_route_intel: false,
             cached_proj: None,
             cached_active_rect: (0, 0, 0, 0),
             empty_tile_baseline: [[0.0; 3]; V7_TILES_PAD],
@@ -402,6 +419,14 @@ impl BattleStateEstimator {
             recent_ranged_hit_tiles: [None; V7_TILES_PAD],
             slot_retreat_or_death_s: [None; MAX_SQUAD_SLOTS],
             prev_trial_end_s: 0.0,
+            cur_leak_corridor: [0.0; V7_TILES_PAD],
+            cur_ally_death_map: [0.0; V7_TILES_PAD],
+            cur_high_pressure_map: [0.0; V7_TILES_PAD],
+            cur_deploy_outcome_map: [0.0; V7_TILES_PAD],
+            prev_leak_corridor: [0.0; V7_TILES_PAD],
+            prev_ally_death_map: [0.0; V7_TILES_PAD],
+            prev_high_pressure_map: [0.0; V7_TILES_PAD],
+            prev_deploy_outcome_map: [0.0; V7_TILES_PAD],
             batch,
             v11_batch,
             v12_batch,
@@ -412,6 +437,14 @@ impl BattleStateEstimator {
     pub fn set_model_version(&mut self, v: CombatModelVersion) {
         let changed = self.model_version != v;
         self.model_version = v;
+        let target_grid_len = if v == CombatModelVersion::V13 {
+            V13_GRID_CHANNELS * V7_TILES_PAD
+        } else {
+            V11_GRID_CHANNELS * V7_TILES_PAD
+        };
+        if self.v12_batch.grid.len() != target_grid_len {
+            self.v12_batch.grid.resize(target_grid_len, 0.0);
+        }
         if changed {
             self.rebuild_squad_and_reach();
             if self.preset.is_some() {
@@ -733,12 +766,37 @@ impl BattleStateEstimator {
         }
     }
 
-    /// 将确认漏怪归因到距离最近检出敌人最近的蓝门 `tile_end`（无最近敌人时回退首个蓝门）并写入事件银行。
+    /// 将确认漏怪归因到距离最近检出敌人最近的蓝门 `tile_end`（无最近敌人时回退首个蓝门）并写入事件银行与 V13 漏怪走廊快照。
     fn push_leak_event(&mut self, drop_amt: u32) {
+        let (leak_r, leak_c) = self.resolve_leak_tile();
+        // 同步更新 V13 `cur_leak_corridor`（高斯 `exp(-d²/2)`，`d² <= 4`，上限 2.0，对齐 `sim_worker_v13.mjs:1214-1226`）
+        if let Some(fields) = &self.static_fields {
+            let h = fields.rows as isize;
+            let w = fields.cols as isize;
+            let lr = leak_r as isize;
+            let lc = leak_c as isize;
+            for dr in -2..=2isize {
+                let nr = lr + dr;
+                if nr < 0 || nr >= h {
+                    continue;
+                }
+                for dc in -2..=2isize {
+                    let nc = lc + dc;
+                    if nc < 0 || nc >= w {
+                        continue;
+                    }
+                    let d2 = dr * dr + dc * dc;
+                    if d2 <= 4 {
+                        let tid = (nr as usize) * V7_GRID_W_PAD + (nc as usize);
+                        let g = (-(d2 as f32) * 0.5).exp();
+                        self.cur_leak_corridor[tid] = (self.cur_leak_corridor[tid] + g).min(2.0);
+                    }
+                }
+            }
+        }
         if self.visual_events.len() >= V7_EVENTS_MAX {
             return;
         }
-        let (leak_r, leak_c) = self.resolve_leak_tile();
         let weight = (drop_amt.max(1) as f32 * 2.0).clamp(2.0, 3.0);
         self.visual_events.push(VisualEvent {
             ev_type: EV_LEAK,
@@ -832,7 +890,10 @@ impl BattleStateEstimator {
             let stage_defaults = self.preset.as_ref().map(|p| p.squad_defaults.as_slice());
             let default_active = match stage_defaults {
                 Some(sd) if !sd.is_empty() => {
-                    if self.model_version == CombatModelVersion::V12 {
+                    if matches!(
+                        self.model_version,
+                        CombatModelVersion::V12 | CombatModelVersion::V13
+                    ) {
                         sd.len().min(model_slots)
                     } else {
                         V7_SQUAD_SLOTS
@@ -1095,6 +1156,18 @@ impl BattleStateEstimator {
                 .pair_bias
                 .copy_from_slice(&dyn_bfs.pair_bias_pad);
         }
+        // 无显式 `ri` 时同步用更新后的动态路障 BFS 走廊刷新 V13 `coarseBfsRouteIntel6Ch`
+        if !self.has_explicit_route_intel {
+            if let Some(fields) = &self.static_fields {
+                self.static_route_intel = build_coarse_bfs_route_intel_6ch(
+                    h,
+                    w,
+                    &dyn_bfs.ground_path_mask,
+                    &fields.air_path_mask,
+                    &self.stage_preview_v12,
+                );
+            }
+        }
         self.rebuild_reach_only();
     }
 
@@ -1147,6 +1220,8 @@ impl BattleStateEstimator {
         self.avg_res_norm = preset.avg_res_norm_or_default();
         self.stage_preview = fields.stage_preview;
         self.stage_preview_v12 = fields.stage_preview_v12;
+        self.static_route_intel = fields.static_route_intel;
+        self.has_explicit_route_intel = fields.has_explicit_route_intel;
         self.roadblock_hist.fill(0);
         self.roadblock_clear_streak.fill(0);
         self.roadblock_mask = [0; 3];
@@ -1333,7 +1408,17 @@ impl BattleStateEstimator {
         }
     }
 
-    /// 记录友方干员阵亡事件到事件银行（供同局与跨试次 Try-2 记忆）。
+    /// 记录干员部署落点至 V13 本试次部署结果图（`cur_deploy_outcome_map[p_idx] = +1.0`，对齐 `sim_worker_v13.mjs:1094`）。
+    pub fn record_deploy_tile(&mut self, row: u8, col: u8) {
+        if let Some(fields) = &self.static_fields {
+            if row < fields.rows && col < fields.cols {
+                let p_idx = (row as usize) * V7_GRID_W_PAD + (col as usize);
+                self.cur_deploy_outcome_map[p_idx] = 1.0;
+            }
+        }
+    }
+
+    /// 记录友方干员阵亡事件到事件银行与 V13 阵亡热力/部署结果图（供同局与跨试次 Try-2 记忆）。
     pub fn record_op_died(&mut self, row: u8, col: u8) {
         for s in 0..MAX_SQUAD_SLOTS {
             if let Some(u) = self.deployed_slots_obs[s] {
@@ -1341,6 +1426,32 @@ impl BattleStateEstimator {
                     self.slot_retreat_or_death_s[s] = Some(self.elapsed_s);
                     self.prev_slot_hp[s] = None;
                     self.slot_last_ranged_hit_s[s] = None;
+                }
+            }
+        }
+        // 同步更新 V13 `cur_deploy_outcome_map`（-1.0）与 `cur_ally_death_map`（中心 +1.0、8 邻域 +0.4，上限 2.0，对齐 `sim_worker_v13.mjs:1182-1196`）
+        if let Some(fields) = &self.static_fields {
+            let h = fields.rows as isize;
+            let w = fields.cols as isize;
+            let rr = row as isize;
+            let cc = col as isize;
+            if rr >= 0 && rr < h && cc >= 0 && cc < w {
+                let d_idx = (rr as usize) * V7_GRID_W_PAD + (cc as usize);
+                self.cur_deploy_outcome_map[d_idx] = -1.0;
+                for dr in -1..=1isize {
+                    let nr = rr + dr;
+                    if nr < 0 || nr >= h {
+                        continue;
+                    }
+                    for dc in -1..=1isize {
+                        let nc = cc + dc;
+                        if nc < 0 || nc >= w {
+                            continue;
+                        }
+                        let k = if dr == 0 && dc == 0 { 1.0 } else { 0.4 };
+                        let tid = (nr as usize) * V7_GRID_W_PAD + (nc as usize);
+                        self.cur_ally_death_map[tid] = (self.cur_ally_death_map[tid] + k).min(2.0);
+                    }
                 }
             }
         }
@@ -1437,10 +1548,34 @@ impl BattleStateEstimator {
             self.trial_idx = 0;
             self.prev_fail_heatmap.fill(0.0);
             self.prev_trial_end_s = 0.0;
+            self.prev_leak_corridor.fill(0.0);
+            self.prev_ally_death_map.fill(0.0);
+            self.prev_high_pressure_map.fill(0.0);
+            self.prev_deploy_outcome_map.fill(0.0);
+            self.cur_leak_corridor.fill(0.0);
+            self.cur_ally_death_map.fill(0.0);
+            self.cur_high_pressure_map.fill(0.0);
+            self.cur_deploy_outcome_map.fill(0.0);
         } else {
-            // 跨试次保留 Try-1 事件并构建 V11 高斯失败热力图（exp(-d²/2), d²<=6），供 Try-2 grid[31] 与 dir_bias[9] 使用
+            // 跨试次保留 Try-1 事件并构建 V11 高斯失败热力图（exp(-d²/2), d²<=6）及 V13 4 通道空间失败快照（grid[44..47]）
+            // 防止锁屏/切回前台连续触发 set_foreground(true) + resync(false) 时，第二次空 reset 把刚晋升的 prev_* 覆盖清零
             self.trial_idx = self.trial_idx.saturating_add(1);
-            self.prev_trial_end_s = ended_at;
+            let has_cur_spatial = ended_at > 0.0
+                || self.cur_leak_corridor.iter().any(|&v| v != 0.0)
+                || self.cur_ally_death_map.iter().any(|&v| v != 0.0)
+                || self.cur_high_pressure_map.iter().any(|&v| v != 0.0)
+                || self.cur_deploy_outcome_map.iter().any(|&v| v != 0.0);
+            if has_cur_spatial {
+                self.prev_trial_end_s = ended_at;
+                self.prev_leak_corridor.copy_from_slice(&self.cur_leak_corridor);
+                self.prev_ally_death_map.copy_from_slice(&self.cur_ally_death_map);
+                self.prev_high_pressure_map.copy_from_slice(&self.cur_high_pressure_map);
+                self.prev_deploy_outcome_map.copy_from_slice(&self.cur_deploy_outcome_map);
+                self.cur_leak_corridor.fill(0.0);
+                self.cur_ally_death_map.fill(0.0);
+                self.cur_high_pressure_map.fill(0.0);
+                self.cur_deploy_outcome_map.fill(0.0);
+            }
             for ev in &mut self.visual_events {
                 ev.from_prev_trial = true;
             }
@@ -1568,7 +1703,7 @@ impl BattleStateEstimator {
             }
         }
 
-        // 同步 V12 静态张量（含 12 槽 60D 原语与 [12, 2, 9, 11] range_grid）
+        // 同步 V12/V13 静态张量（含 12 槽 60D 原语、`[12, 2, 9, 11]` range_grid 与 V13 ch38..47）
         self.v12_batch.grid[..7 * V7_TILES_PAD].copy_from_slice(&self.static_ch0_6);
         self.v12_batch.grid[26 * V7_TILES_PAD..27 * V7_TILES_PAD]
             .copy_from_slice(&self.static_is_highland);
@@ -1578,6 +1713,18 @@ impl BattleStateEstimator {
             .copy_from_slice(&self.static_air_path);
         self.v12_batch.grid[31 * V7_TILES_PAD..32 * V7_TILES_PAD]
             .copy_from_slice(&self.prev_fail_heatmap);
+        if self.v12_batch.grid.len() >= V13_GRID_CHANNELS * V7_TILES_PAD {
+            self.v12_batch.grid[38 * V7_TILES_PAD..44 * V7_TILES_PAD]
+                .copy_from_slice(&self.static_route_intel);
+            self.v12_batch.grid[44 * V7_TILES_PAD..45 * V7_TILES_PAD]
+                .copy_from_slice(&self.prev_leak_corridor);
+            self.v12_batch.grid[45 * V7_TILES_PAD..46 * V7_TILES_PAD]
+                .copy_from_slice(&self.prev_ally_death_map);
+            self.v12_batch.grid[46 * V7_TILES_PAD..47 * V7_TILES_PAD]
+                .copy_from_slice(&self.prev_high_pressure_map);
+            self.v12_batch.grid[47 * V7_TILES_PAD..48 * V7_TILES_PAD]
+                .copy_from_slice(&self.prev_deploy_outcome_map);
+        }
         for k in 0..V12_SQUAD_SLOTS {
             let base = k * V12_SQUAD_DIM;
             self.v12_batch.squad[base..base + V12_OP_STATIC_DIM]
@@ -1820,13 +1967,26 @@ impl BattleStateEstimator {
                 (self.dp_est + dp_rate_per_sec * dt_game_s + vanguard_gain).clamp(0.0, 99.0);
         }
 
-        // 同步外部已确认部署槽位（含真实朝向，仅接受落在关卡合法边界内的坐标）
+        // 同步外部已确认部署槽位（含真实朝向，仅接受落在关卡合法边界内的坐标），并对新部署格写入 V13 `cur_deploy_outcome_map = +1.0`
         let model_slots = self.model_version.max_squad_slots();
+        let prev_deployed_obs = self.deployed_slots_obs;
         self.deployed_slots_obs.fill(None);
         let mut deployed_count = 0usize;
         for k in 0..model_slots {
             if let Some(Some(unit)) = tracked_deployed.get(k) {
                 if unit.row < rows && unit.col < cols {
+                    let is_new_deploy = match prev_deployed_obs[k] {
+                        Some(prev_u) => {
+                            prev_u.row != unit.row
+                                || prev_u.col != unit.col
+                                || prev_u.deploy_seq != unit.deploy_seq
+                        }
+                        None => true,
+                    };
+                    if is_new_deploy {
+                        let p_idx = (unit.row as usize) * V7_GRID_W_PAD + (unit.col as usize);
+                        self.cur_deploy_outcome_map[p_idx] = 1.0;
+                    }
                     self.deployed_slots_obs[k] = Some(*unit);
                     deployed_count += 1;
                 }
@@ -1837,7 +1997,10 @@ impl BattleStateEstimator {
         let max_phys = (dock.slot_count as usize)
             .max(MAX_PHYS_DOCK_SLOTS)
             .min(MAX_PHYS_DOCK_SLOTS);
-        let dock_slots = if self.model_version == CombatModelVersion::V12 {
+        let dock_slots = if matches!(
+            self.model_version,
+            CombatModelVersion::V12 | CombatModelVersion::V13
+        ) {
             MAX_SQUAD_SLOTS
         } else {
             (dock.slot_count as usize).min(V7_SQUAD_SLOTS)
@@ -2553,6 +2716,19 @@ impl BattleStateEstimator {
                 }
             }
             self.last_cv2_boss_count = boss_tiles_cnt;
+            // 同步刷新 V13 本试次高危承压图（`cur_high_pressure_map`：按格取 `(1 - dist_norm) * 0.5 + 0.25` 最大值，上限 2.0，对齐 `sim_worker_v13.mjs:1242-1251`）
+            for r in 0..h {
+                for c in 0..w {
+                    let p_idx = r * V7_GRID_W_PAD + c;
+                    if self.ground_enemy[p_idx] + self.air_enemy[p_idx] > 0.0 {
+                        let dist_norm = self.static_ch0_6[6 * V7_TILES_PAD + p_idx].clamp(0.0, 1.0);
+                        let p_val = ((1.0 - dist_norm) * 0.5 + 0.25).min(2.0);
+                        if p_val > self.cur_high_pressure_map[p_idx] {
+                            self.cur_high_pressure_map[p_idx] = p_val;
+                        }
+                    }
+                }
+            }
             if let Some((_, coord)) = nearest_enemy_to_goal {
                 self.last_enemy_tile = Some(coord);
             }
@@ -2634,8 +2810,13 @@ impl BattleStateEstimator {
             return CombatObsView::None;
         }
 
-        if self.model_version == CombatModelVersion::V12 {
-            self.fill_v12_batch(
+        if matches!(
+            self.model_version,
+            CombatModelVersion::V12 | CombatModelVersion::V13
+        ) {
+            let is_v13 = self.model_version == CombatModelVersion::V13;
+            self.fill_v12_or_v13_batch(
+                is_v13,
                 h,
                 w,
                 cols,
@@ -2647,7 +2828,11 @@ impl BattleStateEstimator {
                 pending_deploy_slot,
                 deploy_cooldown_mask,
             );
-            return CombatObsView::V12(&self.v12_batch);
+            return if is_v13 {
+                CombatObsView::V13(&self.v12_batch)
+            } else {
+                CombatObsView::V12(&self.v12_batch)
+            };
         }
 
         if self.model_version == CombatModelVersion::V11 {
@@ -3656,10 +3841,11 @@ impl BattleStateEstimator {
         );
     }
 
-    /// 原地组装严格对齐 V12-88M (`glob[19]=1.0` visionCoarse + 12 槽 + 60D 原语 + `range_grid` + 格点去重 Top-16) 的 14 个单帧观测张量。
+    /// 原地组装严格对齐 V12（38 通道）与 V13（48 通道 + 精英/领袖合并契约 + `t=0` `dir_bias[3..4]` 路线先验）的 14 个单帧观测张量。
     #[allow(clippy::too_many_arguments)]
-    fn fill_v12_batch(
+    fn fill_v12_or_v13_batch(
         &mut self,
+        is_v13: bool,
         h: usize,
         w: usize,
         cols: u8,
@@ -3671,7 +3857,7 @@ impl BattleStateEstimator {
         pending_deploy_slot: Option<u8>,
         deploy_cooldown_mask: &[bool],
     ) {
-        // 1) 重置动态栅格并恢复静态地形通道（ch0..6, ch26..28, ch31 Try-2 fail heatmap）
+        // 1) 重置动态栅格并恢复静态地形通道（ch0..6, ch26..28, ch31 Try-2 fail heatmap；V13 另附 ch38..47）
         self.v12_batch.grid.fill(0.0);
         self.v12_batch.grid[..7 * V7_TILES_PAD].copy_from_slice(&self.static_ch0_6);
         self.v12_batch.grid[26 * V7_TILES_PAD..27 * V7_TILES_PAD]
@@ -3682,6 +3868,18 @@ impl BattleStateEstimator {
             .copy_from_slice(&self.static_air_path);
         self.v12_batch.grid[31 * V7_TILES_PAD..32 * V7_TILES_PAD]
             .copy_from_slice(&self.prev_fail_heatmap);
+        if is_v13 {
+            self.v12_batch.grid[38 * V7_TILES_PAD..44 * V7_TILES_PAD]
+                .copy_from_slice(&self.static_route_intel);
+            self.v12_batch.grid[44 * V7_TILES_PAD..45 * V7_TILES_PAD]
+                .copy_from_slice(&self.prev_leak_corridor);
+            self.v12_batch.grid[45 * V7_TILES_PAD..46 * V7_TILES_PAD]
+                .copy_from_slice(&self.prev_ally_death_map);
+            self.v12_batch.grid[46 * V7_TILES_PAD..47 * V7_TILES_PAD]
+                .copy_from_slice(&self.prev_high_pressure_map);
+            self.v12_batch.grid[47 * V7_TILES_PAD..48 * V7_TILES_PAD]
+                .copy_from_slice(&self.prev_deploy_outcome_map);
+        }
 
         self.phys_dps_cov.fill(0.0);
         self.arts_dps_cov.fill(0.0);
@@ -3797,10 +3995,22 @@ impl BattleStateEstimator {
 
                     let hp_r = self.enemy_hp[p_idx];
                     let is_fly_any = if a_cnt > 0.0 { 1.0 } else { 0.0 };
+                    // V13 合并 CV2 ch2 精英/领袖二值契约（`obs_encoder_v13.mjs:1768-1781, 1853-1857`）：
+                    // V13 下将精英/领袖信号写入 `grid[22]`、`entities[10]` 并叠加 `+1.0` 威胁系数（`entities[11]` 恒为 0.0）；
+                    // V12 保持既有 `visionCoarse` 流形（`grid[22]=0.0, entities[10..11]=0.0`），确保向后零回归。
+                    let elite_boss_bin = if is_v13
+                        && (self.last_cv2_boss_tile[p_idx] || self.enemy_elite[p_idx] > 0.5)
+                    {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let elite_threat_bonus = if elite_boss_bin > 0.5 { 1.0 } else { 0.0 };
                     let dist_norm = (self.static_dist_raw[p_idx] / hw_denom).clamp(0.0, 1.0);
-                    let vis_threat =
-                        ((1.0 - dist_norm).powi(2) * (1.0 + 0.5 * is_fly_any) * (0.5 + 0.5 * hp_r))
-                            .min(3.0);
+                    let vis_threat = ((1.0 - dist_norm).powi(2)
+                        * (1.0 + elite_threat_bonus + 0.5 * is_fly_any)
+                        * (0.5 + 0.5 * hp_r))
+                        .min(3.0);
                     self.vis_threat_tile[p_idx] = vis_threat;
 
                     self.v12_batch.grid[15 * V7_TILES_PAD + p_idx] = g_cnt.ln_1p() * 0.5;
@@ -3810,14 +4020,18 @@ impl BattleStateEstimator {
                     self.v12_batch.grid[19 * V7_TILES_PAD + p_idx] = is_blocked;
                     self.v12_batch.grid[20 * V7_TILES_PAD + p_idx] = self.avg_def_norm;
                     self.v12_batch.grid[21 * V7_TILES_PAD + p_idx] = self.avg_res_norm;
-                    self.v12_batch.grid[22 * V7_TILES_PAD + p_idx] = 0.0;
+                    self.v12_batch.grid[22 * V7_TILES_PAD + p_idx] = elite_boss_bin;
                     self.v12_batch.grid[25 * V7_TILES_PAD + p_idx] = vis_threat;
 
                     // 收集候选实体（支持同格地空并存与多敌计数，供后续两阶段格点去重 Top-16 选取）
                     if g_cnt > 0.0 {
-                        let g_thr = ((1.0 - dist_norm).powi(2) * (0.5 + 0.5 * hp_r)).min(3.0);
                         let g_copies = (g_cnt.round() as usize).clamp(1, 3);
                         for copy_idx in 0..g_copies {
+                            let cand_elite = if copy_idx == 0 { elite_boss_bin } else { 0.0 };
+                            let g_thr = ((1.0 - dist_norm).powi(2)
+                                * (1.0 + if cand_elite > 0.5 { 1.0 } else { 0.0 })
+                                * (0.5 + 0.5 * hp_r))
+                                .min(3.0);
                             self.enemy_cands.push(EnemyCandidate {
                                 vis_threat: g_thr,
                                 r: r as u8,
@@ -3827,15 +4041,23 @@ impl BattleStateEstimator {
                                 hp_r,
                                 is_fly: 0.0,
                                 is_blocked,
-                                is_elite: 0.0,
+                                is_elite: cand_elite,
                                 boss_tiebreak: copy_idx == 0 && self.last_cv2_boss_tile[p_idx],
                             });
                         }
                     }
                     if a_cnt > 0.0 {
-                        let a_thr = ((1.0 - dist_norm).powi(2) * 1.5 * (0.5 + 0.5 * hp_r)).min(3.0);
                         let a_copies = (a_cnt.round() as usize).clamp(1, 2);
-                        for _ in 0..a_copies {
+                        for copy_idx in 0..a_copies {
+                            let cand_elite = if copy_idx == 0 && g_cnt == 0.0 {
+                                elite_boss_bin
+                            } else {
+                                0.0
+                            };
+                            let a_thr = ((1.0 - dist_norm).powi(2)
+                                * (1.0 + if cand_elite > 0.5 { 1.0 } else { 0.0 } + 0.5)
+                                * (0.5 + 0.5 * hp_r))
+                                .min(3.0);
                             self.enemy_cands.push(EnemyCandidate {
                                 vis_threat: a_thr,
                                 r: r as u8,
@@ -3845,7 +4067,7 @@ impl BattleStateEstimator {
                                 hp_r,
                                 is_fly: 1.0,
                                 is_blocked: 0.0,
-                                is_elite: 0.0,
+                                is_elite: cand_elite,
                                 boss_tiebreak: false,
                             });
                         }
@@ -4082,8 +4304,8 @@ impl BattleStateEstimator {
             self.v12_batch.entities[eb + 7] = self.avg_res_norm;
             self.v12_batch.entities[eb + 8] = e.is_fly;
             self.v12_batch.entities[eb + 9] = e.is_blocked;
-            self.v12_batch.entities[eb + 10] = 0.0; // is_elite masked (on-manifold for glob[19]=1.0)
-            self.v12_batch.entities[eb + 11] = 0.0; // is_boss masked (on-manifold for glob[19]=1.0)
+            self.v12_batch.entities[eb + 10] = if is_v13 { e.is_elite } else { 0.0 };
+            self.v12_batch.entities[eb + 11] = 0.0; // is_boss 恒为 0.0（V13 合并入 entities[10]）
             self.v12_batch.entities[eb + 12] = 0.0; // spdN masked
             self.v12_batch.entities[eb + 13] = self.atk_cov[e.pad_idx].min(2.0);
             self.v12_batch.entities[eb + 14] = self.heal_cov[e.pad_idx].min(2.0);
@@ -4225,6 +4447,8 @@ impl BattleStateEstimator {
                         let mut any_foes = false;
                         let mut inj_a = 0.0f32;
                         let mut uncov_urg = 0.0f32;
+                        let mut m_def_prior = 0.0f32;
+                        let mut m_res_prior = 0.0f32;
 
                         for &tk in &r_info.pad_keys {
                             let ti = tk as usize;
@@ -4234,6 +4458,18 @@ impl BattleStateEstimator {
                             }
                             if self.ground_enemy[ti] + self.air_enemy[ti] > 0.0 {
                                 any_foes = true;
+                            }
+                            if is_v13 && active_enemies == 0 {
+                                // V13 t=0 无活敌时由路线情报 `grid[39]`（高甲占比）与 `grid[40]`（高抗占比）回填方向偏置，
+                                // 精确对齐 `obs_encoder_v13.mjs:2385-2431`，让开局法伤/物理干员面向正确装甲走廊。
+                                let dv = self.v12_batch.grid[39 * V7_TILES_PAD + ti];
+                                let rv = self.v12_batch.grid[40 * V7_TILES_PAD + ti];
+                                if dv > m_def_prior {
+                                    m_def_prior = dv;
+                                }
+                                if rv > m_res_prior {
+                                    m_res_prior = rv;
+                                }
                             }
                             inj_a += self.ally_injured[ti];
                             let urg_w = if op.can_hit_air {
@@ -4265,6 +4501,21 @@ impl BattleStateEstimator {
                             r_info.path_cov
                         };
 
+                        let dir_def = if active_enemies == 0 {
+                            if is_v13 { m_def_prior } else { 0.0 }
+                        } else if any_foes {
+                            self.avg_def_norm
+                        } else {
+                            0.0
+                        };
+                        let dir_res = if active_enemies == 0 {
+                            if is_v13 { m_res_prior } else { 0.0 }
+                        } else if any_foes {
+                            self.avg_res_norm
+                        } else {
+                            0.0
+                        };
+
                         self.v12_batch.dir_bias_u8[db + 0] = quant_dir_bias_u8(r_info.path_cov);
                         self.v12_batch.dir_bias_u8[db + 1] =
                             quant_dir_bias_u8((g_f / 3.0).min(2.5));
@@ -4273,10 +4524,8 @@ impl BattleStateEstimator {
                         } else {
                             0
                         };
-                        self.v12_batch.dir_bias_u8[db + 3] =
-                            quant_dir_bias_u8(if any_foes { self.avg_def_norm } else { 0.0 });
-                        self.v12_batch.dir_bias_u8[db + 4] =
-                            quant_dir_bias_u8(if any_foes { self.avg_res_norm } else { 0.0 });
+                        self.v12_batch.dir_bias_u8[db + 3] = quant_dir_bias_u8(dir_def);
+                        self.v12_batch.dir_bias_u8[db + 4] = quant_dir_bias_u8(dir_res);
                         self.v12_batch.dir_bias_u8[db + 5] =
                             quant_dir_bias_u8((inj_a / 3.0).min(2.5));
                         self.v12_batch.dir_bias_u8[db + 6] =
@@ -4292,7 +4541,12 @@ impl BattleStateEstimator {
             }
         }
 
-        debug_assert_eq!(self.v12_batch.grid.len(), V11_GRID_CHANNELS * V7_TILES_PAD);
+        let expected_grid_ch = if is_v13 {
+            V13_GRID_CHANNELS
+        } else {
+            V11_GRID_CHANNELS
+        };
+        debug_assert_eq!(self.v12_batch.grid.len(), expected_grid_ch * V7_TILES_PAD);
         debug_assert_eq!(self.v12_batch.glob.len(), V12_GLOB_DIM);
         debug_assert_eq!(
             self.v12_batch.pair_bias.len(),
@@ -5543,6 +5797,7 @@ mod tests {
             stage_preview: None,
             avg_def_norm: None,
             avg_res_norm: None,
+            ri: Vec::new(),
         };
         serde_json::to_string(&preset).unwrap()
     }
@@ -7421,6 +7676,7 @@ mod tests {
             CombatModelVersion::V7,
             CombatModelVersion::V11,
             CombatModelVersion::V12,
+            CombatModelVersion::V13,
         ] {
             let mut est = BattleStateEstimator::new();
             est.set_model_version(ver);
@@ -7452,7 +7708,7 @@ mod tests {
             let mask_slot = match obs {
                 CombatObsView::V7(b) => &b.mask_slot[..],
                 CombatObsView::V11(b) => &b.mask_slot[..],
-                CombatObsView::V12(b) => &b.mask_slot[..],
+                CombatObsView::V12(b) | CombatObsView::V13(b) => &b.mask_slot[..],
                 CombatObsView::None => panic!("expected batch for {ver:?}"),
             };
             assert_eq!(mask_slot[1 * slots + 0], 0.0, "{ver:?}: slot 0 SkillOn must be masked during 3s backoff");
@@ -7479,7 +7735,7 @@ mod tests {
             let mask_slot2 = match obs2 {
                 CombatObsView::V7(b) => &b.mask_slot[..],
                 CombatObsView::V11(b) => &b.mask_slot[..],
-                CombatObsView::V12(b) => &b.mask_slot[..],
+                CombatObsView::V12(b) | CombatObsView::V13(b) => &b.mask_slot[..],
                 CombatObsView::None => panic!("expected batch for {ver:?}"),
             };
             assert_eq!(mask_slot2[3 * slots + 0], 1.0, "{ver:?}: slot 0 Retreat must reopen after 3s backoff");
@@ -7510,6 +7766,170 @@ mod tests {
         } else {
             assert!(!sk.has_left_op_card && sk.target_xy.is_none());
             assert!(!rt.has_left_op_card && rt.target_xy.is_none());
+        }
+    }
+
+    #[test]
+    fn v13_48ch_layout_elite_boss_contract_dir_bias_t0_and_try1_spatial_snapshot() {
+        // 构造含显式稀疏 route_intel 的 1-7 预设：在道路 (3, 4) 写入高甲(127 -> 1.0)与高抗(64 -> 0.504)
+        let mut json_val: serde_json::Value =
+            serde_json::from_str(&synthetic_1_7_json()).unwrap();
+        let p_road = 3 * V7_GRID_W_PAD + 4;
+        json_val["ri"] = serde_json::json!([
+            [p_road, 160, 127, 64, 0, 32, 16],
+        ]);
+        let stage_json = json_val.to_string();
+
+        let w = 640u32;
+        let h = 360u32;
+        let stride = (w as usize) * 4;
+        let layout = ScreenLayout::new(w, h).unwrap();
+        let dock = DockSpec::default();
+        let mut frame = vec![70u8; stride * (h as usize)];
+        // 点亮卡槽 0（先锋，melee，基础射程 [0,0] 与 [1,0]）使 mask_slot[0, 0] 开放
+        if let Some(rect) = dock_slot_box_phys(&layout, &dock, 0) {
+            paint_rect(&mut frame, w, h, stride, rect, [255, 255, 255, 255]);
+        }
+
+        let mut est_v13 = BattleStateEstimator::new();
+        est_v13.set_model_version(CombatModelVersion::V13);
+        est_v13.load_stage_preset(&stage_json).unwrap();
+
+        let mut est_v12 = BattleStateEstimator::new();
+        est_v12.set_model_version(CombatModelVersion::V12);
+        est_v12.load_stage_preset(&stage_json).unwrap();
+
+        let none_dep = [None; MAX_SQUAD_SLOTS];
+        let no_cd = [false; MAX_SQUAD_SLOTS];
+        let empty_cv = CombatVisionFrame::default();
+
+        // 1) t=0 无活敌：校验 V13 48-ch 布局 + ch38..43 路线情报 + ch44..47 Try-1 全 0 + Bug 4 dir_bias[3..4]
+        let CombatObsView::V13(b13_t0) = est_v13.update_from_frame_with_vision(
+            &frame, w, h, stride, &layout, &dock, 0.25, Some(30.0), &none_dep, None, &no_cd, true,
+            Some(&empty_cv),
+        ) else {
+            panic!("expected CombatObsView::V13");
+        };
+        assert_eq!(b13_t0.grid.len(), V13_GRID_CHANNELS * V7_TILES_PAD);
+        assert!((b13_t0.grid[38 * V7_TILES_PAD + p_road] - 160.0 / 127.0).abs() < 1e-5);
+        assert!((b13_t0.grid[39 * V7_TILES_PAD + p_road] - 1.0).abs() < 1e-5);
+        assert!((b13_t0.grid[40 * V7_TILES_PAD + p_road] - 64.0 / 127.0).abs() < 1e-5);
+        for ch in 44..48 {
+            assert!(
+                b13_t0.grid[ch * V7_TILES_PAD..(ch + 1) * V7_TILES_PAD]
+                    .iter()
+                    .all(|&v| v == 0.0),
+                "Try-1 grid[{ch}] must be all 0.0"
+            );
+        }
+        // 槽位 0 放在 (3, 3) 朝向 RIGHT(1) 时射程覆盖 (3, 3) 与 (3, 4)，应从 grid[39]/grid[40] 读到 1.0 / (64/127)
+        let t_33 = 3 * V7_GRID_W_PAD + 3;
+        let db_33_right = (0 * V7_TILES_PAD + t_33) * V7_DIRS * V11_DIR_BIAS_FEAT
+            + 1 * V11_DIR_BIAS_FEAT;
+        assert_eq!(b13_t0.dir_bias_u8[db_33_right + 3], quant_dir_bias_u8(1.0));
+        assert_eq!(
+            b13_t0.dir_bias_u8[db_33_right + 4],
+            quant_dir_bias_u8(64.0 / 127.0)
+        );
+
+        // 对比 V12：相同 t=0 帧下 V12 grid 保持 38ch 且 dir_bias[3..4] 保持 0
+        let CombatObsView::V12(b12_t0) = est_v12.update_from_frame_with_vision(
+            &frame, w, h, stride, &layout, &dock, 0.25, Some(30.0), &none_dep, None, &no_cd, true,
+            Some(&empty_cv),
+        ) else {
+            panic!("expected CombatObsView::V12");
+        };
+        assert_eq!(b12_t0.grid.len(), V11_GRID_CHANNELS * V7_TILES_PAD);
+        assert_eq!(b12_t0.dir_bias_u8[db_33_right + 3], 0);
+        assert_eq!(b12_t0.dir_bias_u8[db_33_right + 4], 0);
+
+        // 2) Bug 3 校验：CV2 检出精英/领袖于 (3, 4) 时，V13 写 grid[22]=1.0、entities[10]=1.0、entities[11]=0.0 且威胁加倍；V12 维持全 0
+        let mut cv_boss = CombatVisionFrame::default();
+        cv_boss.ground_enemy[p_road] = 1.0;
+        cv_boss.elite_boss[p_road] = 0.85;
+
+        let mut dep_try1 = [None; MAX_SQUAD_SLOTS];
+        dep_try1[0] = Some(TrackedDeploy {
+            row: 3,
+            col: 2,
+            dir: CombatDirection::Right,
+            deploy_seq: 1,
+        });
+
+        let CombatObsView::V13(b13_boss) = est_v13.update_from_frame_with_vision(
+            &frame, w, h, stride, &layout, &dock, 0.25, Some(30.0), &dep_try1, None, &no_cd, true,
+            Some(&cv_boss),
+        ) else {
+            panic!("expected CombatObsView::V13");
+        };
+        let CombatObsView::V12(b12_boss) = est_v12.update_from_frame_with_vision(
+            &frame, w, h, stride, &layout, &dock, 0.25, Some(30.0), &dep_try1, None, &no_cd, true,
+            Some(&cv_boss),
+        ) else {
+            panic!("expected CombatObsView::V12");
+        };
+        assert_eq!(b13_boss.grid[22 * V7_TILES_PAD + p_road], 1.0);
+        assert_eq!(b13_boss.entities[0 * V11_ENTITY_FEAT + 10], 1.0);
+        assert_eq!(b13_boss.entities[0 * V11_ENTITY_FEAT + 11], 0.0);
+        assert_eq!(b12_boss.grid[22 * V7_TILES_PAD + p_road], 0.0);
+        assert_eq!(b12_boss.entities[0 * V11_ENTITY_FEAT + 10], 0.0);
+        assert_eq!(b12_boss.entities[0 * V11_ENTITY_FEAT + 11], 0.0);
+        let thr13 = b13_boss.grid[25 * V7_TILES_PAD + p_road];
+        let thr12 = b12_boss.grid[25 * V7_TILES_PAD + p_road];
+        assert!(
+            (thr13 - (thr12 * 2.0).min(3.0)).abs() < 1e-5 && thr13 > thr12,
+            "V13 elite_boss_bin must boost visThreat (+1.0 factor): v13={thr13}, v12={thr12}"
+        );
+
+        // 3) Try-1 发生部署(3,2)、阵亡(3,3)与漏怪(3,0) -> reset_for_trial(false) -> Try-2 验证 grid[44..47]
+        est_v13.record_deploy_tile(3, 5); // 存活部署格 (3,5) -> +1.0
+        est_v13.record_op_died_slot(0, 3, 2); // (3,2) 阵亡 -> deploy_outcome=-1.0, ally_death center=+1.0, 8-nbr=+0.4
+        // 连续 2 次 HUD 生命下降触发确认漏怪（蓝门 (3, 0)）
+        est_v13.set_ocr_hud_at(None, None, Some(2), 1000);
+        est_v13.set_ocr_hud_at(None, None, Some(2), 1250);
+
+        est_v13.reset_for_trial(false);
+        let CombatObsView::V13(b13_try2) = est_v13.update_from_frame_with_vision(
+            &frame, w, h, stride, &layout, &dock, 0.25, Some(30.0), &none_dep, None, &no_cd, true,
+            Some(&empty_cv),
+        ) else {
+            panic!("expected CombatObsView::V13 on Try-2");
+        };
+        let p_goal = 3 * V7_GRID_W_PAD + 0;
+        let p_goal_nbr = 3 * V7_GRID_W_PAD + 1;
+        let p_died = 3 * V7_GRID_W_PAD + 2;
+        let p_died_nbr = 2 * V7_GRID_W_PAD + 3;
+        let p_alive_dep = 3 * V7_GRID_W_PAD + 5;
+        // ch44: prev_leak_corridor (center=1.0, d^2=1 -> exp(-0.5))
+        assert!((b13_try2.grid[44 * V7_TILES_PAD + p_goal] - 1.0).abs() < 1e-5);
+        assert!(
+            (b13_try2.grid[44 * V7_TILES_PAD + p_goal_nbr] - (-0.5f32).exp()).abs() < 1e-5
+        );
+        // ch45: prev_ally_death_map (center=1.0, 8-nbr=0.4)
+        assert!((b13_try2.grid[45 * V7_TILES_PAD + p_died] - 1.0).abs() < 1e-5);
+        assert!((b13_try2.grid[45 * V7_TILES_PAD + p_died_nbr] - 0.4).abs() < 1e-5);
+        // ch46: prev_high_pressure_map at p_road (where boss stood in Try-1)
+        let expected_hp = ((1.0 - b13_try2.grid[6 * V7_TILES_PAD + p_road]) * 0.5 + 0.25).min(2.0);
+        assert!((b13_try2.grid[46 * V7_TILES_PAD + p_road] - expected_hp).abs() < 1e-5);
+        // ch47: prev_deploy_outcome_map (+1.0 survived deploy, -1.0 died deploy)
+        assert_eq!(b13_try2.grid[47 * V7_TILES_PAD + p_alive_dep], 1.0);
+        assert_eq!(b13_try2.grid[47 * V7_TILES_PAD + p_died], -1.0);
+
+        // 4) 全量 reset_for_trial(true) 后 ch44..47 必须全部归零
+        est_v13.reset_for_trial(true);
+        let CombatObsView::V13(b13_fresh) = est_v13.update_from_frame_with_vision(
+            &frame, w, h, stride, &layout, &dock, 0.25, Some(30.0), &none_dep, None, &no_cd, true,
+            Some(&empty_cv),
+        ) else {
+            panic!("expected CombatObsView::V13 after fresh reset");
+        };
+        for ch in 44..48 {
+            assert!(
+                b13_fresh.grid[ch * V7_TILES_PAD..(ch + 1) * V7_TILES_PAD]
+                    .iter()
+                    .all(|&v| v == 0.0),
+                "fresh reset must zero grid[{ch}]"
+            );
         }
     }
 }

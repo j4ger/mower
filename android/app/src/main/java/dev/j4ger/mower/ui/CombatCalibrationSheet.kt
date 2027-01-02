@@ -407,7 +407,7 @@ private fun ModelPackStatusCard(
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     ) {
                         Text(
-                            "切回 V7",
+                            "切回本地",
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,

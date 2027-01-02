@@ -21,24 +21,26 @@ use crate::combat::geometry::{dock_slot_box, tile_box, DockSpec, GridSpec, Scree
 use crate::combat::types::{CombatDirection, CombatError, CombatIntent, NormRect};
 use crate::perception::ui_encoder::shared_ort_env;
 
-/// 作战策略 ONNX 模型代际版本（构造期由输入端口名自动识别，无需修改 FFI 签名）。
+/// 作战策略 ONNX 模型代际版本（构造期由输入端口名与 `grid` 通道数自动识别，无需修改 FFI 签名）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CombatModelVersion {
     /// V7 12 输入（`dir_bias_f32`）+ 4 输出 + 固定 `[1, 16, 384]` 递归记忆。
     V7,
     /// V11-85M 14 输入（5D `u8` `dir_bias` + `squad_tiles` + `pair_bias`）+ 可选 `v_obs` + 1 Hz GRU 步进。
     V11,
-    /// V12-88M 15 输入（12 槽位 + 60 维干员原语 + `range_grid` + 36 维 `glob` + 16 实体）+ 可选 `v_obs` + 1 Hz GRU 步进。
+    /// V12-88M 15 输入（38 通道 `grid` + 12 槽位 + 60 维干员原语 + `range_grid` + 36 维 `glob` + 16 实体）+ 可选 `v_obs` + 1 Hz GRU 步进。
     V12,
+    /// V13 15 输入（48 通道 `grid` 含 6 通道路线情报与 4 通道 Try-1 空间失败快照 + DeltaNet `[1, 16, mem_dim]`）+ 可选 `v_obs` + 1 Hz 步进。
+    V13,
 }
 
 impl CombatModelVersion {
-    /// 返回当前模型版本支持的最大编队槽位数（V7/V11 为 8，V12 为 12）。
+    /// 返回当前模型版本支持的最大编队槽位数（V7/V11 为 8，V12/V13 为 12）。
     #[inline]
     pub const fn max_squad_slots(self) -> usize {
         match self {
             CombatModelVersion::V7 | CombatModelVersion::V11 => V7_SQUAD_SLOTS,
-            CombatModelVersion::V12 => V12_SQUAD_SLOTS,
+            CombatModelVersion::V12 | CombatModelVersion::V13 => V12_SQUAD_SLOTS,
         }
     }
 }
@@ -154,6 +156,13 @@ pub const V12_REQUIRED_INPUTS: [&str; 15] = [
 ];
 pub const V12_REQUIRED_OUTPUTS: [&str; 4] = ["act5_logits", "slot_logits", "td_logits", "h_out"];
 
+/// V13 专属常量：与 V12 复用完全相同的 15 个输入端口，唯一结构差异为 `grid` 扩展至 48 通道（38 + 6 路线情报 + 4 Try-1 失败快照）。
+pub const V13_GRID_CHANNELS: usize = 48;
+pub const V13_POLICY_STEP_MS: u64 = 1000;
+
+/// V13 与 V12 共用同一观测张量容器结构（仅 `grid` 通道数为 48 vs 38），消除热循环重复定义与堆分配。
+pub type V13TensorBatch = V12TensorBatch;
+
 /// 将 V11 `dir_bias` 浮点值按固定 `scale = 64` 量化为 `u8`（与导出端 `dequant = x / 64.0` 逐位对齐）。
 #[inline]
 pub fn quant_dir_bias_u8(v: f32) -> u8 {
@@ -182,6 +191,8 @@ pub struct CombatFrameObs<'a> {
     pub v11_batch: Option<&'a V11TensorBatch>,
     /// 可选结构化 V12 观测张量批；V12 模型未就绪或非策略步时为 `None`，V12 后端安全返回 `Wait`。
     pub v12_batch: Option<&'a V12TensorBatch>,
+    /// 可选结构化 V13 观测张量批（48 通道 `grid`）；V13 模型未就绪或非策略步时为 `None`，V13 后端安全返回 `Wait`。
+    pub v13_batch: Option<&'a V13TensorBatch>,
 }
 
 impl<'a> CombatFrameObs<'a> {
@@ -866,18 +877,37 @@ pub struct V12TensorBatch {
 }
 
 impl V12TensorBatch {
-    /// 构建指定 `(rows, cols)` 的全零合法 V12 观测批（通常为 `10×14` 静态画布）。
+    /// 构建指定 `(rows, cols)` 的全零合法 V12 观测批（38 通道 `grid`，通常为 `10×14` 静态画布）。
     pub fn zeros(rows: u8, cols: u8) -> Result<Self, CombatError> {
+        Self::zeros_with_grid_channels(rows, cols, V11_GRID_CHANNELS)
+    }
+
+    /// 构建指定 `(rows, cols)` 的全零合法 V13 观测批（48 通道 `grid`，通常为 `10×14` 静态画布）。
+    pub fn zeros_v13(rows: u8, cols: u8) -> Result<Self, CombatError> {
+        Self::zeros_with_grid_channels(rows, cols, V13_GRID_CHANNELS)
+    }
+
+    /// 按显式 `grid_channels`（38=V12 / 48=V13）构建全零观测批，保证 V12/V13 共用统一张量结构。
+    pub fn zeros_with_grid_channels(
+        rows: u8,
+        cols: u8,
+        grid_channels: usize,
+    ) -> Result<Self, CombatError> {
         if rows == 0 || cols == 0 {
             return Err(CombatError::InvalidConfig(format!(
-                "V12TensorBatch 行列数必须 >= 1，实际: {rows}x{cols}"
+                "V12/V13 TensorBatch 行列数必须 >= 1，实际: {rows}x{cols}"
+            )));
+        }
+        if grid_channels != V11_GRID_CHANNELS && grid_channels != V13_GRID_CHANNELS {
+            return Err(CombatError::InvalidConfig(format!(
+                "V12/V13 TensorBatch grid_channels 必须为 {V11_GRID_CHANNELS} 或 {V13_GRID_CHANNELS}，实际: {grid_channels}"
             )));
         }
         let hw = (rows as usize) * (cols as usize);
         Ok(Self {
             rows,
             cols,
-            grid: vec![0.0; V11_GRID_CHANNELS * hw],
+            grid: vec![0.0; grid_channels * hw],
             squad: vec![0.0; V12_SQUAD_SLOTS * V12_SQUAD_DIM],
             glob: vec![0.0; V12_GLOB_DIM],
             entities: vec![0.0; V12_ENTITIES * V11_ENTITY_FEAT],
@@ -894,17 +924,32 @@ impl V12TensorBatch {
         })
     }
 
-    /// 严格校验全部 14 个单帧观测张量的元素数量、格点边界与浮点有限性。
+    /// 严格校验 V12（38 通道 `grid`）全部 14 个单帧观测张量的元素数量、格点边界与浮点有限性。
     pub fn validate(&self, expected_rows: u8, expected_cols: u8) -> Result<(), CombatError> {
+        self.validate_for_channels(expected_rows, expected_cols, V11_GRID_CHANNELS)
+    }
+
+    /// 按显式 `expected_grid_channels`（38=V12 / 48=V13）严格校验全部 14 个单帧观测张量。
+    pub fn validate_for_channels(
+        &self,
+        expected_rows: u8,
+        expected_cols: u8,
+        expected_grid_channels: usize,
+    ) -> Result<(), CombatError> {
+        let tag = if expected_grid_channels == V13_GRID_CHANNELS {
+            "V13"
+        } else {
+            "V12"
+        };
         if self.rows == 0 || self.cols == 0 {
             return Err(CombatError::InferenceFailed(format!(
-                "V12TensorBatch 维度非法: {}x{}",
+                "{tag}TensorBatch 维度非法: {}x{}",
                 self.rows, self.cols
             )));
         }
         if self.rows != expected_rows || self.cols != expected_cols {
             return Err(CombatError::InferenceFailed(format!(
-                "V12TensorBatch 网格尺寸({}x{}) 与配置({}x{}) 不一致",
+                "{tag}TensorBatch 网格尺寸({}x{}) 与配置({}x{}) 不一致",
                 self.rows, self.cols, expected_rows, expected_cols
             )));
         }
@@ -913,13 +958,13 @@ impl V12TensorBatch {
         let check_f32 = |name: &str, v: &[f32], expected: usize| -> Result<(), CombatError> {
             if v.len() != expected {
                 return Err(CombatError::InferenceFailed(format!(
-                    "V12 输入 {name} 长度异常: expected={expected}, got={}",
+                    "{tag} 输入 {name} 长度异常: expected={expected}, got={}",
                     v.len()
                 )));
             }
             if v.iter().any(|x| !x.is_finite()) {
                 return Err(CombatError::InferenceFailed(format!(
-                    "V12 输入 {name} 包含 NaN/Inf"
+                    "{tag} 输入 {name} 包含 NaN/Inf"
                 )));
             }
             Ok(())
@@ -927,19 +972,19 @@ impl V12TensorBatch {
         let check_i16 = |name: &str, v: &[i16], expected: usize| -> Result<(), CombatError> {
             if v.len() != expected {
                 return Err(CombatError::InferenceFailed(format!(
-                    "V12 输入 {name} 长度异常: expected={expected}, got={}",
+                    "{tag} 输入 {name} 长度异常: expected={expected}, got={}",
                     v.len()
                 )));
             }
             if v.iter().any(|&t| t < 0 || (t as usize) >= hw) {
                 return Err(CombatError::InferenceFailed(format!(
-                    "V12 输入 {name} 包含越界格点索引（有效范围 0..{hw}）"
+                    "{tag} 输入 {name} 包含越界格点索引（有效范围 0..{hw}）"
                 )));
             }
             Ok(())
         };
 
-        check_f32("grid", &self.grid, V11_GRID_CHANNELS * hw)?;
+        check_f32("grid", &self.grid, expected_grid_channels * hw)?;
         check_f32("squad", &self.squad, V12_SQUAD_SLOTS * V12_SQUAD_DIM)?;
         check_f32("glob", &self.glob, V12_GLOB_DIM)?;
         check_f32("entities", &self.entities, V12_ENTITIES * V11_ENTITY_FEAT)?;
@@ -950,7 +995,7 @@ impl V12TensorBatch {
         let expected_rg = V12_SQUAD_SLOTS * V12_RANGE_SIZE;
         if self.range_grid_u8.len() != expected_rg {
             return Err(CombatError::InferenceFailed(format!(
-                "V12 输入 range_grid 长度异常: expected={expected_rg}, got={}",
+                "{tag} 输入 range_grid 长度异常: expected={expected_rg}, got={}",
                 self.range_grid_u8.len()
             )));
         }
@@ -961,7 +1006,7 @@ impl V12TensorBatch {
         let expected_dir_bias = V12_SQUAD_SLOTS * hw * V7_DIRS * V11_DIR_BIAS_FEAT;
         if self.dir_bias_u8.len() != expected_dir_bias {
             return Err(CombatError::InferenceFailed(format!(
-                "V12 输入 dir_bias 长度异常: expected={expected_dir_bias}, got={}",
+                "{tag} 输入 dir_bias 长度异常: expected={expected_dir_bias}, got={}",
                 self.dir_bias_u8.len()
             )));
         }
@@ -969,8 +1014,18 @@ impl V12TensorBatch {
         Ok(())
     }
 
-    /// 校验已按静态画布（`10×14`）填充的 V12 观测批是否合法覆盖当前逻辑关卡尺寸 `(stage_rows, stage_cols)`。
+    /// 校验已按静态画布（`10×14`）填充的 V12（38 通道）观测批是否合法覆盖当前逻辑关卡尺寸。
     pub fn validate_for_stage(&self, stage_rows: u8, stage_cols: u8) -> Result<(), CombatError> {
+        self.validate_for_stage_channels(stage_rows, stage_cols, V11_GRID_CHANNELS)
+    }
+
+    /// 校验已按静态画布填充的 V12/V13 观测批是否合法覆盖当前逻辑关卡尺寸与期望 `grid` 通道数。
+    pub fn validate_for_stage_channels(
+        &self,
+        stage_rows: u8,
+        stage_cols: u8,
+        expected_grid_channels: usize,
+    ) -> Result<(), CombatError> {
         if stage_rows == 0 || stage_cols == 0 {
             return Err(CombatError::InferenceFailed(format!(
                 "逻辑关卡网格维度非法: {stage_rows}x{stage_cols}"
@@ -978,11 +1033,11 @@ impl V12TensorBatch {
         }
         if self.rows < stage_rows || self.cols < stage_cols {
             return Err(CombatError::InferenceFailed(format!(
-                "V12TensorBatch 画布({}x{}) 小于当前关卡({stage_rows}x{stage_cols})",
+                "V12/V13 TensorBatch 画布({}x{}) 小于当前关卡({stage_rows}x{stage_cols})",
                 self.rows, self.cols
             )));
         }
-        self.validate(self.rows, self.cols)
+        self.validate_for_channels(self.rows, self.cols, expected_grid_channels)
     }
 }
 
@@ -1258,7 +1313,7 @@ fn validate_onnx_io_contract(
     if looks_v12 && !looks_v7 {
         if inputs.len() != V12_REQUIRED_INPUTS.len() {
             return Err(CombatError::ModelLoadFailed(format!(
-                "V12 ONNX 输入端口数量应为 {}，实际: {} ({input_names:?})",
+                "V12/V13 ONNX 输入端口数量应为 {}，实际: {} ({input_names:?})",
                 V12_REQUIRED_INPUTS.len(),
                 inputs.len()
             )));
@@ -1266,29 +1321,44 @@ fn validate_onnx_io_contract(
         for req in V12_REQUIRED_INPUTS {
             if find_in(req).is_none() {
                 return Err(CombatError::ModelLoadFailed(format!(
-                    "V12 ONNX 缺少必需输入 '{req}'（现有输入: {input_names:?}）"
+                    "V12/V13 ONNX 缺少必需输入 '{req}'（现有输入: {input_names:?}）"
                 )));
             }
         }
         for req in V12_REQUIRED_OUTPUTS {
             if find_out(req).is_none() {
                 return Err(CombatError::ModelLoadFailed(format!(
-                    "V12 ONNX 缺少必需输出 '{req}'（现有输出: {output_names:?}）"
+                    "V12/V13 ONNX 缺少必需输出 '{req}'（现有输出: {output_names:?}）"
                 )));
             }
         }
 
-        check_tensor_port(
+        // V12 与 V13 共享完全一致的 15 个输入端口名，通过 `grid.shape[1]`（38 vs 48）在构造期自动分流
+        let grid_shape = check_tensor_port(
             find_in("grid").unwrap(),
             TensorElementType::Float32,
             &[
                 Some(1),
-                Some(V11_GRID_CHANNELS as i64),
+                None,
                 Some(V7_GRID_H_PAD as i64),
                 Some(V7_GRID_W_PAD as i64),
             ],
             &[true, false, true, true],
         )?;
+        let version = match grid_shape[1] {
+            c if c == V11_GRID_CHANNELS as i64 => CombatModelVersion::V12,
+            c if c == V13_GRID_CHANNELS as i64 => CombatModelVersion::V13,
+            other => {
+                return Err(CombatError::ModelLoadFailed(format!(
+                    "V12/V13 ONNX grid 通道数应为 {V11_GRID_CHANNELS} (V12) 或 {V13_GRID_CHANNELS} (V13)，实际: {other}"
+                )));
+            }
+        };
+        let vtag = if version == CombatModelVersion::V13 {
+            "V13"
+        } else {
+            "V12"
+        };
         check_tensor_port(
             find_in("squad").unwrap(),
             TensorElementType::Float32,
@@ -1394,7 +1464,7 @@ fn validate_onnx_io_contract(
         let d_model = h_in_shape[2];
         if d_model <= 0 || d_model > MAX_ONNX_MEM_DIM {
             return Err(CombatError::ModelLoadFailed(format!(
-                "V12 ONNX h_in 的 d_model 必须在 1..={MAX_ONNX_MEM_DIM} 内，实际: {d_model}"
+                "{vtag} ONNX h_in 的 d_model 必须在 1..={MAX_ONNX_MEM_DIM} 内，实际: {d_model}"
             )));
         }
         let mem_dim = d_model as usize;
@@ -1437,7 +1507,7 @@ fn validate_onnx_io_contract(
                         }
                     ) {
                         return Err(CombatError::ModelLoadFailed(format!(
-                            "V12 ONNX 可选输出 '{}' 必须为 Float32 张量，实际: {:?}",
+                            "{vtag} ONNX 可选输出 '{}' 必须为 Float32 张量，实际: {:?}",
                             p.name, p.dtype
                         )));
                     }
@@ -1447,13 +1517,13 @@ fn validate_onnx_io_contract(
             (None, None) => false,
             _ => {
                 return Err(CombatError::ModelLoadFailed(format!(
-                    "V12 ONNX 可选输出 v_obs_mean 与 v_obs_std 必须成对存在（现有输出: {output_names:?}）"
+                    "{vtag} ONNX 可选输出 v_obs_mean 与 v_obs_std 必须成对存在（现有输出: {output_names:?}）"
                 )));
             }
         };
 
         return Ok(ValidatedOnnxContract {
-            version: CombatModelVersion::V12,
+            version,
             mem_dim,
             has_v_obs,
         });
@@ -1790,6 +1860,13 @@ impl OrtCombatBackend {
                     "ort-v12-vobs".to_string()
                 } else {
                     "ort-v12".to_string()
+                }
+            }
+            CombatModelVersion::V13 => {
+                if contract.has_v_obs {
+                    format!("ort-v13(d{},vobs)", contract.mem_dim)
+                } else {
+                    format!("ort-v13(d{})", contract.mem_dim)
                 }
             }
         };
@@ -2230,72 +2307,82 @@ impl OrtCombatBackend {
         Ok(out)
     }
 
-    fn infer_v12(&mut self, obs: &CombatFrameObs<'_>, t0: Instant) -> Result<RawCombatOutput, CombatError> {
-        let Some(batch) = obs.v12_batch else {
+    /// 统一执行 V12（38 通道 `grid`）与 V13（48 通道 `grid` + DeltaNet `h_in`）的 15 输入零拷贝推理。
+    fn infer_v12_or_v13(
+        &mut self,
+        obs: &CombatFrameObs<'_>,
+        t0: Instant,
+        is_v13: bool,
+    ) -> Result<RawCombatOutput, CombatError> {
+        let (tag, grid_ch, waiting_note, batch_opt) = if is_v13 {
+            ("V13", V13_GRID_CHANNELS, "waiting_v13_obs", obs.v13_batch)
+        } else {
+            ("V12", V11_GRID_CHANNELS, "waiting_v12_obs", obs.v12_batch)
+        };
+        let Some(batch) = batch_opt else {
             return Ok(RawCombatOutput {
                 intent: CombatIntent::Wait,
                 confidence: 0.0,
                 target_tile: None,
                 latency_ms: 0.0,
-                note: Some("waiting_v12_obs".to_string()),
+                note: Some(waiting_note.to_string()),
                 v_obs: None,
             });
         };
 
-        batch.validate_for_stage(obs.grid.rows, obs.grid.cols)?;
+        batch.validate_for_stage_channels(obs.grid.rows, obs.grid.cols, grid_ch)?;
         let expected_mem_len = V11_MEM_SLOTS * self.mem_dim;
         if self.h_mem.len() != expected_mem_len || self.h_mem.iter().any(|v| !v.is_finite()) {
-            return Err(CombatError::InferenceFailed(
-                "V12 内部 h_mem 长度或数值异常".into(),
-            ));
+            return Err(CombatError::InferenceFailed(format!(
+                "{tag} 内部 h_mem 长度或数值异常"
+            )));
         }
 
         let h = batch.rows as usize;
         let w = batch.cols as usize;
         let hw = h * w;
 
-        // 零拷贝视图构造全部 15 个 V12 输入张量（严格按导出顺序绑定）
-        let t_grid =
-            TensorRef::from_array_view(([1usize, V11_GRID_CHANNELS, h, w], batch.grid.as_slice()))
-                .map_err(|e| CombatError::InferenceFailed(format!("构造 V12 grid 视图失败: {e}")))?;
+        // 零拷贝视图构造全部 15 个 V12/V13 输入张量（严格按导出顺序绑定）
+        let t_grid = TensorRef::from_array_view(([1usize, grid_ch, h, w], batch.grid.as_slice()))
+            .map_err(|e| CombatError::InferenceFailed(format!("构造 {tag} grid 视图失败: {e}")))?;
         let t_squad = TensorRef::from_array_view((
             [1usize, V12_SQUAD_SLOTS, V12_SQUAD_DIM],
             batch.squad.as_slice(),
         ))
-        .map_err(|e| CombatError::InferenceFailed(format!("构造 V12 squad 视图失败: {e}")))?;
+        .map_err(|e| CombatError::InferenceFailed(format!("构造 {tag} squad 视图失败: {e}")))?;
         let t_glob =
             TensorRef::from_array_view(([1usize, V12_GLOB_DIM], batch.glob.as_slice()))
-                .map_err(|e| CombatError::InferenceFailed(format!("构造 V12 glob 视图失败: {e}")))?;
+                .map_err(|e| CombatError::InferenceFailed(format!("构造 {tag} glob 视图失败: {e}")))?;
         let t_entities = TensorRef::from_array_view((
             [1usize, V12_ENTITIES, V11_ENTITY_FEAT],
             batch.entities.as_slice(),
         ))
-        .map_err(|e| CombatError::InferenceFailed(format!("构造 V12 entities 视图失败: {e}")))?;
+        .map_err(|e| CombatError::InferenceFailed(format!("构造 {tag} entities 视图失败: {e}")))?;
         let t_entity_tiles = TensorRef::from_array_view((
             [1usize, V12_ENTITIES],
             batch.entity_tiles.as_slice(),
         ))
         .map_err(|e| {
-            CombatError::InferenceFailed(format!("构造 V12 entity_tiles 视图失败: {e}"))
+            CombatError::InferenceFailed(format!("构造 {tag} entity_tiles 视图失败: {e}"))
         })?;
         let t_events = TensorRef::from_array_view((
             [1usize, V7_EVENTS_MAX, V7_EVENT_FEAT],
             batch.events.as_slice(),
         ))
-        .map_err(|e| CombatError::InferenceFailed(format!("构造 V12 events 视图失败: {e}")))?;
+        .map_err(|e| CombatError::InferenceFailed(format!("构造 {tag} events 视图失败: {e}")))?;
         let t_event_tiles = TensorRef::from_array_view((
             [1usize, V7_EVENTS_MAX],
             batch.event_tiles.as_slice(),
         ))
         .map_err(|e| {
-            CombatError::InferenceFailed(format!("构造 V12 event_tiles 视图失败: {e}"))
+            CombatError::InferenceFailed(format!("构造 {tag} event_tiles 视图失败: {e}"))
         })?;
         let t_squad_tiles = TensorRef::from_array_view((
             [1usize, V12_SQUAD_SLOTS],
             batch.squad_tiles.as_slice(),
         ))
         .map_err(|e| {
-            CombatError::InferenceFailed(format!("构造 V12 squad_tiles 视图失败: {e}"))
+            CombatError::InferenceFailed(format!("构造 {tag} squad_tiles 视图失败: {e}"))
         })?;
         let t_range_grid = TensorRef::from_array_view((
             [
@@ -2308,38 +2395,38 @@ impl OrtCombatBackend {
             batch.range_grid_u8.as_slice(),
         ))
         .map_err(|e| {
-            CombatError::InferenceFailed(format!("构造 V12 range_grid 视图失败: {e}"))
+            CombatError::InferenceFailed(format!("构造 {tag} range_grid 视图失败: {e}"))
         })?;
         let t_mask_type =
             TensorRef::from_array_view(([1usize, V7_MASK_TYPES], batch.mask_type.as_slice()))
                 .map_err(|e| {
-                    CombatError::InferenceFailed(format!("构造 V12 mask_type 视图失败: {e}"))
+                    CombatError::InferenceFailed(format!("构造 {tag} mask_type 视图失败: {e}"))
                 })?;
         let t_mask_slot = TensorRef::from_array_view((
             [1usize, V7_MASK_TYPES, V12_SQUAD_SLOTS],
             batch.mask_slot.as_slice(),
         ))
-        .map_err(|e| CombatError::InferenceFailed(format!("构造 V12 mask_slot 视图失败: {e}")))?;
+        .map_err(|e| CombatError::InferenceFailed(format!("构造 {tag} mask_slot 视图失败: {e}")))?;
         let t_mask_tile = TensorRef::from_array_view((
             [1usize, V12_SQUAD_SLOTS, hw],
             batch.mask_tile.as_slice(),
         ))
-        .map_err(|e| CombatError::InferenceFailed(format!("构造 V12 mask_tile 视图失败: {e}")))?;
+        .map_err(|e| CombatError::InferenceFailed(format!("构造 {tag} mask_tile 视图失败: {e}")))?;
         let t_dir_bias = TensorRef::from_array_view((
             [1usize, V12_SQUAD_SLOTS, hw, V7_DIRS, V11_DIR_BIAS_FEAT],
             batch.dir_bias_u8.as_slice(),
         ))
-        .map_err(|e| CombatError::InferenceFailed(format!("构造 V12 dir_bias 视图失败: {e}")))?;
+        .map_err(|e| CombatError::InferenceFailed(format!("构造 {tag} dir_bias 视图失败: {e}")))?;
         let t_pair_bias = TensorRef::from_array_view((
             [1usize, hw, hw, V11_PAIR_BIAS_CH],
             batch.pair_bias.as_slice(),
         ))
-        .map_err(|e| CombatError::InferenceFailed(format!("构造 V12 pair_bias 视图失败: {e}")))?;
+        .map_err(|e| CombatError::InferenceFailed(format!("构造 {tag} pair_bias 视图失败: {e}")))?;
         let t_h_in = TensorRef::from_array_view((
             [V7_MEM_BATCH, V11_MEM_SLOTS, self.mem_dim],
             self.h_mem.as_slice(),
         ))
-        .map_err(|e| CombatError::InferenceFailed(format!("构造 V12 h_in 视图失败: {e}")))?;
+        .map_err(|e| CombatError::InferenceFailed(format!("构造 {tag} h_in 视图失败: {e}")))?;
 
         let outputs = self
             .session
@@ -2360,43 +2447,43 @@ impl OrtCombatBackend {
                 "pair_bias" => t_pair_bias,
                 "h_in" => t_h_in,
             ])
-            .map_err(|e| CombatError::InferenceFailed(format!("V12 Session::run 失败: {e}")))?;
+            .map_err(|e| CombatError::InferenceFailed(format!("{tag} Session::run 失败: {e}")))?;
 
         let (act5_shape, act5_slice) = outputs
             .get("act5_logits")
-            .ok_or_else(|| CombatError::InferenceFailed("V12 输出缺少 act5_logits".into()))?
+            .ok_or_else(|| CombatError::InferenceFailed(format!("{tag} 输出缺少 act5_logits")))?
             .try_extract_tensor::<f32>()
             .map_err(|e| CombatError::InferenceFailed(format!("读取 act5_logits 失败: {e}")))?;
         let (slot_shape, slot_slice) = outputs
             .get("slot_logits")
-            .ok_or_else(|| CombatError::InferenceFailed("V12 输出缺少 slot_logits".into()))?
+            .ok_or_else(|| CombatError::InferenceFailed(format!("{tag} 输出缺少 slot_logits")))?
             .try_extract_tensor::<f32>()
             .map_err(|e| CombatError::InferenceFailed(format!("读取 slot_logits 失败: {e}")))?;
         let (td_shape, td_slice) = outputs
             .get("td_logits")
-            .ok_or_else(|| CombatError::InferenceFailed("V12 输出缺少 td_logits".into()))?
+            .ok_or_else(|| CombatError::InferenceFailed(format!("{tag} 输出缺少 td_logits")))?
             .try_extract_tensor::<f32>()
             .map_err(|e| CombatError::InferenceFailed(format!("读取 td_logits 失败: {e}")))?;
         let (mem_shape, mem_slice) = outputs
             .get("h_out")
-            .ok_or_else(|| CombatError::InferenceFailed("V12 输出缺少 h_out".into()))?
+            .ok_or_else(|| CombatError::InferenceFailed(format!("{tag} 输出缺少 h_out")))?
             .try_extract_tensor::<f32>()
             .map_err(|e| CombatError::InferenceFailed(format!("读取 h_out 失败: {e}")))?;
 
         let expected_td_dim = (hw * V7_DIRS) as i64;
         if act5_shape.len() != 2 || act5_shape[0] != 1 || act5_shape[1] != V7_ACT5_CLASSES as i64 {
             return Err(CombatError::InferenceFailed(format!(
-                "V12 act5_logits 形状应为 [1, {V7_ACT5_CLASSES}]，实际: {act5_shape}"
+                "{tag} act5_logits 形状应为 [1, {V7_ACT5_CLASSES}]，实际: {act5_shape}"
             )));
         }
         if slot_shape.len() != 2 || slot_shape[0] != 1 || slot_shape[1] != V12_SQUAD_SLOTS as i64 {
             return Err(CombatError::InferenceFailed(format!(
-                "V12 slot_logits 形状应为 [1, {V12_SQUAD_SLOTS}]，实际: {slot_shape}"
+                "{tag} slot_logits 形状应为 [1, {V12_SQUAD_SLOTS}]，实际: {slot_shape}"
             )));
         }
         if td_shape.len() != 2 || td_shape[0] != 1 || td_shape[1] != expected_td_dim {
             return Err(CombatError::InferenceFailed(format!(
-                "V12 td_logits 形状应为 [1, {expected_td_dim}]，实际: {td_shape}"
+                "{tag} td_logits 形状应为 [1, {expected_td_dim}]，实际: {td_shape}"
             )));
         }
         if mem_shape.len() != 3
@@ -2405,7 +2492,7 @@ impl OrtCombatBackend {
             || mem_shape[2] != self.mem_dim as i64
         {
             return Err(CombatError::InferenceFailed(format!(
-                "V12 h_out 形状应为 [1, {V11_MEM_SLOTS}, {}]，实际: {mem_shape}",
+                "{tag} h_out 形状应为 [1, {V11_MEM_SLOTS}, {}]，实际: {mem_shape}",
                 self.mem_dim
             )));
         }
@@ -2413,17 +2500,17 @@ impl OrtCombatBackend {
         let v_obs = if self.has_v_obs {
             let (_, mean_slice) = outputs
                 .get(V11_OPTIONAL_VOBS_OUTPUTS[0])
-                .ok_or_else(|| CombatError::InferenceFailed("V12 输出缺少 v_obs_mean".into()))?
+                .ok_or_else(|| CombatError::InferenceFailed(format!("{tag} 输出缺少 v_obs_mean")))?
                 .try_extract_tensor::<f32>()
                 .map_err(|e| CombatError::InferenceFailed(format!("读取 v_obs_mean 失败: {e}")))?;
             let (_, std_slice) = outputs
                 .get(V11_OPTIONAL_VOBS_OUTPUTS[1])
-                .ok_or_else(|| CombatError::InferenceFailed("V12 输出缺少 v_obs_std".into()))?
+                .ok_or_else(|| CombatError::InferenceFailed(format!("{tag} 输出缺少 v_obs_std")))?
                 .try_extract_tensor::<f32>()
                 .map_err(|e| CombatError::InferenceFailed(format!("读取 v_obs_std 失败: {e}")))?;
             if mean_slice.len() != 1 || std_slice.len() != 1 {
                 return Err(CombatError::InferenceFailed(format!(
-                    "V12 v_obs 输出应为单元素，实际: mean={}, std={}",
+                    "{tag} v_obs 输出应为单元素，实际: mean={}, std={}",
                     mean_slice.len(),
                     std_slice.len()
                 )));
@@ -2431,7 +2518,7 @@ impl OrtCombatBackend {
             let (m, s) = (mean_slice[0], std_slice[0]);
             if !m.is_finite() || !s.is_finite() {
                 return Err(CombatError::InferenceFailed(format!(
-                    "V12 v_obs 输出包含 NaN/Inf: ({m}, {s})"
+                    "{tag} v_obs 输出包含 NaN/Inf: ({m}, {s})"
                 )));
             }
             Some((m, s))
@@ -2456,7 +2543,7 @@ impl OrtCombatBackend {
         if let CombatIntent::Deploy { row, col, .. } = out.intent {
             if row >= obs.grid.rows || col >= obs.grid.cols {
                 return Err(CombatError::InferenceFailed(format!(
-                    "V12 解码部署格 ({row}, {col}) 落入关卡({}x{})外围 padding 区",
+                    "{tag} 解码部署格 ({row}, {col}) 落入关卡({}x{})外围 padding 区",
                     obs.grid.rows, obs.grid.cols
                 )));
             }
@@ -2485,6 +2572,7 @@ impl CombatBackend for OrtCombatBackend {
             CombatModelVersion::V7 => 0,
             CombatModelVersion::V11 => V11_POLICY_STEP_MS,
             CombatModelVersion::V12 => V12_POLICY_STEP_MS,
+            CombatModelVersion::V13 => V13_POLICY_STEP_MS,
         }
     }
 
@@ -2499,7 +2587,8 @@ impl CombatBackend for OrtCombatBackend {
         match self.version {
             CombatModelVersion::V7 => self.infer_v7(obs, t0),
             CombatModelVersion::V11 => self.infer_v11(obs, t0),
-            CombatModelVersion::V12 => self.infer_v12(obs, t0),
+            CombatModelVersion::V12 => self.infer_v12_or_v13(obs, t0, false),
+            CombatModelVersion::V13 => self.infer_v12_or_v13(obs, t0, true),
         }
     }
 }
@@ -2553,6 +2642,7 @@ mod tests {
             v7_batch: None,
             v11_batch: None,
             v12_batch: None,
+            v13_batch: None,
         };
         let out0 = backend.infer(&obs_black).unwrap();
         assert_eq!(out0.intent, CombatIntent::Wait);
@@ -2579,6 +2669,7 @@ mod tests {
             v7_batch: None,
             v11_batch: None,
             v12_batch: None,
+            v13_batch: None,
         };
 
         let d1 = backend.infer(&make_obs(200)).unwrap();
@@ -2637,6 +2728,7 @@ mod tests {
             v7_batch: None,
             v11_batch: None,
             v12_batch: None,
+            v13_batch: None,
         };
         assert_eq!(obs_ok.validate_and_stride().unwrap(), stride);
 
@@ -2654,6 +2746,7 @@ mod tests {
             v7_batch: None,
             v11_batch: None,
             v12_batch: None,
+            v13_batch: None,
         };
         assert!(matches!(
             obs_short.validate_and_stride(),
@@ -3094,5 +3187,173 @@ mod tests {
             }
         );
         assert_eq!(out.v_obs, Some((0.85, 0.12)));
+    }
+
+    #[test]
+    fn onnx_io_contract_auto_detects_v13_48ch_deltanet_2048_and_rejects_bad_grid_ch() {
+        use ort::value::{Shape, SymbolicDimensions};
+
+        let tensor = |ty: TensorElementType, dims: &[i64]| ValueType::Tensor {
+            ty,
+            shape: Shape::new(dims.iter().copied()),
+            dimension_symbols: SymbolicDimensions::empty(dims.len()),
+        };
+
+        let make_v13_inputs = |grid_ch: i64, mem_dim: i64| {
+            vec![
+                ("grid", tensor(TensorElementType::Float32, &[1, grid_ch, 10, 14])),
+                ("squad", tensor(TensorElementType::Float32, &[1, 12, 74])),
+                ("glob", tensor(TensorElementType::Float32, &[1, 36])),
+                ("entities", tensor(TensorElementType::Float32, &[1, 16, 18])),
+                ("entity_tiles", tensor(TensorElementType::Int16, &[1, 16])),
+                ("events", tensor(TensorElementType::Float32, &[1, 64, 15])),
+                ("event_tiles", tensor(TensorElementType::Int16, &[1, 64])),
+                ("squad_tiles", tensor(TensorElementType::Int16, &[1, 12])),
+                ("range_grid", tensor(TensorElementType::Uint8, &[1, 12, 2, 9, 11])),
+                ("mask_type", tensor(TensorElementType::Float32, &[1, 4])),
+                ("mask_slot", tensor(TensorElementType::Float32, &[1, 4, 12])),
+                ("mask_tile", tensor(TensorElementType::Float32, &[1, 12, 140])),
+                ("dir_bias", tensor(TensorElementType::Uint8, &[1, 12, 140, 4, 12])),
+                ("pair_bias", tensor(TensorElementType::Float32, &[1, 140, 140, 4])),
+                ("h_in", tensor(TensorElementType::Float32, &[1, 16, mem_dim])),
+            ]
+        };
+        let make_v13_outputs = |mem_dim: i64, with_vobs: bool| {
+            let mut v = vec![
+                ("act5_logits", tensor(TensorElementType::Float32, &[1, 5])),
+                ("slot_logits", tensor(TensorElementType::Float32, &[1, 12])),
+                ("td_logits", tensor(TensorElementType::Float32, &[1, 560])),
+                ("h_out", tensor(TensorElementType::Float32, &[1, 16, mem_dim])),
+            ];
+            if with_vobs {
+                v.push(("v_obs_mean", tensor(TensorElementType::Float32, &[1])));
+                v.push(("v_obs_std", tensor(TensorElementType::Float32, &[1])));
+            }
+            v
+        };
+
+        // 1) V13 Full DeltaNet (48ch grid, mem_dim=2048, v_obs=true)
+        let ins = make_v13_inputs(48, 2048);
+        let outs = make_v13_outputs(2048, true);
+        let in_p: Vec<_> = ins.iter().map(|(n, d)| PortDesc { name: n, dtype: d }).collect();
+        let out_p: Vec<_> = outs.iter().map(|(n, d)| PortDesc { name: n, dtype: d }).collect();
+        let c = validate_onnx_io_contract(&in_p, &out_p).unwrap();
+        assert_eq!(c.version, CombatModelVersion::V13);
+        assert_eq!(c.version.max_squad_slots(), 12);
+        assert_eq!(c.mem_dim, 2048);
+        assert!(c.has_v_obs);
+
+        // 2) V13 Mini DeltaNet (48ch grid, mem_dim=576, v_obs=false)
+        let ins_m = make_v13_inputs(48, 576);
+        let outs_m = make_v13_outputs(576, false);
+        let in_p: Vec<_> = ins_m.iter().map(|(n, d)| PortDesc { name: n, dtype: d }).collect();
+        let out_p: Vec<_> = outs_m.iter().map(|(n, d)| PortDesc { name: n, dtype: d }).collect();
+        let c_m = validate_onnx_io_contract(&in_p, &out_p).unwrap();
+        assert_eq!(c_m.version, CombatModelVersion::V13);
+        assert_eq!(c_m.mem_dim, 576);
+        assert!(!c_m.has_v_obs);
+
+        // 3) 非法 grid 通道数（如 40）必须以 ModelLoadFailed 拒绝
+        let ins_bad = make_v13_inputs(40, 2048);
+        let in_p: Vec<_> = ins_bad.iter().map(|(n, d)| PortDesc { name: n, dtype: d }).collect();
+        let out_p: Vec<_> = outs.iter().map(|(n, d)| PortDesc { name: n, dtype: d }).collect();
+        assert!(matches!(
+            validate_onnx_io_contract(&in_p, &out_p),
+            Err(CombatError::ModelLoadFailed(_))
+        ));
+
+        // 4) V13 48-ch TensorBatch 校验与 V12 38-ch 互不混淆
+        let v13_b = V13TensorBatch::zeros_v13(10, 14).unwrap();
+        assert_eq!(v13_b.grid.len(), V13_GRID_CHANNELS * V7_TILES_PAD);
+        assert!(v13_b.validate_for_stage_channels(7, 11, V13_GRID_CHANNELS).is_ok());
+        assert!(matches!(
+            v13_b.validate_for_stage_channels(7, 11, V11_GRID_CHANNELS),
+            Err(CombatError::InferenceFailed(_))
+        ));
+    }
+
+    #[test]
+    #[ignore = "需设置 ORT_DYLIB_PATH 与 MOWER_V13_TEST_ONNX 指向真实 V13 ONNX 权重"]
+    fn ort_v13_live_smoke() {
+        let ort_path = std::env::var("ORT_DYLIB_PATH").expect("ORT_DYLIB_PATH must be set");
+        let model_path =
+            std::env::var("MOWER_V13_TEST_ONNX").expect("MOWER_V13_TEST_ONNX must be set");
+
+        let mut backend = OrtCombatBackend::new(&ort_path, &model_path)
+            .expect("OrtCombatBackend::new 应成功加载真实 V13 ONNX");
+        assert_eq!(backend.version(), CombatModelVersion::V13);
+        assert_eq!(backend.max_squad_slots(), 12);
+        assert_eq!(backend.policy_step_interval_ms(), V13_POLICY_STEP_MS);
+        assert!(
+            backend.name().starts_with("ort-v13(d"),
+            "unexpected backend_name: {}",
+            backend.name()
+        );
+        assert_eq!(backend.h_mem().len(), V11_MEM_SLOTS * backend.mem_dim());
+
+        // 构造一个带真实地形掩码的 48 通道 V13 观测批并连续步进 2 帧，验证真实推理延迟、非 NaN 与 DeltaNet 状态更新
+        let mut batch = V13TensorBatch::zeros_v13(10, 14).unwrap();
+        for r in 0..7usize {
+            for c in 0..11usize {
+                let p = r * 14 + c;
+                batch.grid[0 * 140 + p] = 1.0; // valid tile
+                batch.grid[1 * 140 + p] = 1.0; // buildable melee
+                batch.grid[5 * 140 + p] = 1.0; // ground path
+                batch.grid[38 * 140 + p] = 0.8; // route_intel ch0
+                batch.grid[39 * 140 + p] = 0.3; // high_def_ratio
+                batch.mask_tile[0 * 140 + p] = 1.0;
+            }
+        }
+        batch.mask_type[0] = 1.0;
+        batch.mask_slot[0] = 1.0;
+        batch.glob[0] = 0.25;
+        batch.glob[1] = 1.0;
+        batch.glob[2] = 1.0;
+        batch.glob[6] = 1.0;
+        batch.glob[11] = 77.0 / 140.0;
+        batch.glob[19] = 1.0;
+
+        let rgba = vec![128u8; 640 * 360 * 4];
+        let layout = ScreenLayout::new(640, 360).unwrap();
+        let grid = GridSpec::with_dimensions(7, 11);
+        let dock = DockSpec::default();
+        let obs = CombatFrameObs {
+            rgba: &rgba,
+            width: 640,
+            height: 360,
+            stride_bytes: 0,
+            timestamp_ms: 1000,
+            external_danger: false,
+            layout,
+            grid,
+            dock,
+            v7_batch: None,
+            v11_batch: None,
+            v12_batch: None,
+            v13_batch: Some(&batch),
+        };
+
+        let out1 = backend.infer(&obs).expect("V13 step 1 推理应成功");
+        assert!(out1.confidence.is_finite() && (0.0..=1.0).contains(&out1.confidence));
+        assert!(
+            backend.h_mem().iter().any(|&v| v.abs() > 1e-7),
+            "DeltaNet h_mem 应在推理后更新为非零"
+        );
+        let out2 = backend.infer(&obs).expect("V13 step 2 推理应成功");
+        assert!(out2.confidence.is_finite() && (0.0..=1.0).contains(&out2.confidence));
+
+        println!(
+            "ort_v13_live_smoke OK: name={} mem_dim={} v_obs={:?} step1={:.2}ms ({:?}) step2={:.2}ms ({:?})",
+            backend.name(),
+            backend.mem_dim(),
+            out2.v_obs,
+            out1.latency_ms,
+            out1.intent,
+            out2.latency_ms,
+            out2.intent
+        );
+
+        backend.reset_memory();
+        assert!(backend.h_mem().iter().all(|&v| v == 0.0));
     }
 }

@@ -908,8 +908,9 @@ def build_stages_catalog(
     tile_pos_list: list[dict[str, Any]],
     stage_table: dict[str, Any],
     extracted_stages: dict[str, Any] | None = None,
+    route_intel: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """合并 Arknights-Tile-Pos 3D 相机与可选关卡数值先验，产出紧凑 stages_catalog.json.gz。"""
+    """合并 Arknights-Tile-Pos 3D 相机、可选关卡数值先验与 V13 稀疏路线情报，产出紧凑 stages_catalog.json.gz。"""
     st_map = stage_table.get("stages") or {}
     # 预索引 extracted_stages（按 stageId 与 code）
     ex_by_sid: dict[str, dict[str, Any]] = {}
@@ -920,6 +921,7 @@ def build_stages_catalog(
     best_by_code: dict[str, tuple[int, dict[str, Any]]] = {}
     skipped_oversize = 0
     skipped_hard = 0
+    route_intel_matched = 0
 
     for item in tile_pos_list:
         sid = str(item.get("stageId") or "")
@@ -1017,7 +1019,7 @@ def build_stages_catalog(
                     cnt = spawn_counts.get(ek, 1) if spawn_counts else 1
                     attrs = e.get("attributes") or e
                     df_val = float(attrs.get("def", 200.0))
-                    rs_val = float(attrs.get("magicResistance", 0.0))
+                    rs_val = float(attrs.get("magicResistance", attrs.get("res", 0.0)))
                     total_e += cnt
                     sum_def += df_val * cnt
                     sum_res += rs_val * cnt
@@ -1075,14 +1077,31 @@ def build_stages_catalog(
             entry["def"] = avg_def
             entry["res"] = avg_res
 
+        if route_intel and sid in route_intel:
+            raw_ri = route_intel[sid]
+            if isinstance(raw_ri, list) and raw_ri:
+                cleaned_ri: list[list[int]] = []
+                for rec in raw_ri:
+                    if isinstance(rec, list) and len(rec) >= 7:
+                        p_idx = int(rec[0])
+                        r_p, c_p = divmod(p_idx, 14)
+                        if 0 <= r_p < rows and 0 <= c_p < cols:
+                            vals = [max(0, min(65535, int(rec[j]))) for j in range(1, 7)]
+                            if any(vals):
+                                cleaned_ri.append([p_idx, *vals])
+                if cleaned_ri:
+                    entry["ri"] = cleaned_ri
+
         prev_best = best_by_code.get(code)
         if prev_best is None or prio > prev_best[0]:
             best_by_code[code] = (prio, entry)
 
     stages_out = {k: best_by_code[k][1] for k in sorted(best_by_code.keys())}
+    route_intel_matched = sum(1 for v in stages_out.values() if "ri" in v)
     return {
         "schema_version": 2,
         "total_stages": len(stages_out),
+        "route_intel_stages": route_intel_matched,
         "skipped_oversize": skipped_oversize,
         "skipped_hard": skipped_hard,
         "tile_legend": {
@@ -1170,6 +1189,7 @@ def main() -> None:
     ap.add_argument("--gamedata-dir", type=Path, required=True, help="Directory with character_table.json, skill_table.json, range_table.json, stage_table.json")
     ap.add_argument("--tile-pos", type=Path, required=True, help="Path to Arknights-Tile-Pos levels.json")
     ap.add_argument("--stage-stats", type=Path, default=None, help="Optional extracted stage stats JSON for preview/def/res")
+    ap.add_argument("--route-intel-json", type=Path, default=None, help="Optional V13 sparse route_intel JSON (stageId -> [[p_idx, c0..c5], ...])")
     ap.add_argument("--verify-v11", type=Path, default=None, help="Optional ops_skills_v11.json for 45D parity audit")
     ap.add_argument("--out-dir", type=Path, required=True, help="Output directory (e.g. android/app/src/main/assets/combat/gamedata)")
     args = ap.parse_args()
@@ -1180,16 +1200,27 @@ def main() -> None:
     stage_table = json.loads((args.gamedata_dir / "stage_table.json").read_text(encoding="utf-8"))
     tile_pos_list = json.loads(args.tile_pos.read_text(encoding="utf-8"))
     ex_stages = json.loads(args.stage_stats.read_text(encoding="utf-8")) if args.stage_stats and args.stage_stats.exists() else None
+    route_intel = (
+        json.loads(args.route_intel_json.read_text(encoding="utf-8"))
+        if args.route_intel_json and args.route_intel_json.exists()
+        else None
+    )
 
     ops_cat = build_ops_catalog(char_table, skill_table, range_table, v11_ref_path=args.verify_v11)
-    stages_cat = build_stages_catalog(tile_pos_list, stage_table, extracted_stages=ex_stages)
+    stages_cat = build_stages_catalog(
+        tile_pos_list,
+        stage_table,
+        extracted_stages=ex_stages,
+        route_intel=route_intel,
+    )
 
     ops_sz = write_gz_json(args.out_dir / "ops_catalog.json.gz", ops_cat)
     stg_sz = write_gz_json(args.out_dir / "stages_catalog.json.gz", stages_cat)
     print(f"Built ops_catalog.json.gz: {ops_cat['total_ops']} ops, {len(ops_cat['ranges'])} ranges, {ops_sz/1024:.1f} KB")
     print(
         f"Built stages_catalog.json.gz: {stages_cat['total_stages']} stages "
-        f"(skipped oversize={stages_cat['skipped_oversize']}, hard/no-level={stages_cat['skipped_hard']}), {stg_sz/1024:.1f} KB"
+        f"(route_intel={stages_cat.get('route_intel_stages', 0)}, "
+        f"skipped oversize={stages_cat['skipped_oversize']}, hard/no-level={stages_cat['skipped_hard']}), {stg_sz/1024:.1f} KB"
     )
 
     if args.verify_v11:

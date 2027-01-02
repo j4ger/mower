@@ -1007,6 +1007,10 @@ pub struct StagePreset {
     /// 可选 V11 关卡平均敌人法抗先验（归一化至 `res/100`，缺省 `0.10`）。
     #[serde(default)]
     pub avg_res_norm: Option<f32>,
+    /// 可选 V13 稀疏 6 通道路线情报 `[p_idx, c0..c5]`（量化比例 `1/127`，`p_idx = r_v7 * 14 + c`）；
+    /// 缺省或为空时自动由静态 BFS 路径与关卡统计派生 `coarseBfsRouteIntel6Ch` 兜底，100% 兼容旧版关卡 JSON。
+    #[serde(default, alias = "route_intel", skip_serializing_if = "Vec::is_empty")]
+    pub ri: Vec<[u16; 7]>,
 }
 
 /// 关卡加载成功后的精简摘要（用于遥测与 UniFFI 返回值）。
@@ -1376,6 +1380,21 @@ impl StagePreset {
         let stage_preview_v12 = self.to_v12_stage_preview();
         let stage_preview: [f32; 8] = std::array::from_fn(|i| stage_preview_v12[i]);
 
+        // 7) V13 6 通道静态路线情报（`grid[38..44]`）：有显式 `ri` 时按 `1/127` 解码，否则回退 `coarseBfsRouteIntel6Ch`
+        let (decoded_ri, has_explicit_route_intel) =
+            decode_sparse_route_intel_6ch(&self.ri, rows, cols);
+        let static_route_intel = if has_explicit_route_intel {
+            decoded_ri
+        } else {
+            build_coarse_bfs_route_intel_6ch(
+                rows,
+                cols,
+                &ground_path_mask,
+                &air_path_mask,
+                &stage_preview_v12,
+            )
+        };
+
         StageStaticFields {
             rows: self.rows,
             cols: self.cols,
@@ -1389,6 +1408,8 @@ impl StagePreset {
             pair_bias_pad,
             stage_preview,
             stage_preview_v12,
+            static_route_intel,
+            has_explicit_route_intel,
         }
     }
 
@@ -1519,6 +1540,74 @@ pub struct StageStaticFields {
     pub stage_preview: [f32; 8],
     /// V12 16 维关卡情报预览（映射到 `glob[20..36]`）。
     pub stage_preview_v12: [f32; 16],
+    /// V13 6 通道静态路线情报（`[6, 10, 14]`，映射到 `grid[38..44]`，加载关卡时一次性预计算）。
+    pub static_route_intel: [f32; 6 * V7_TILES_PAD],
+    /// 是否来自显式稀疏 `ri`（`false` 表示由静态 BFS 路径与关卡预览派生 `coarseBfsRouteIntel6Ch`）。
+    pub has_explicit_route_intel: bool,
+}
+
+/// 将 V13 紧凑稀疏路线情报 `[[p_idx, c0..c5], ...]` 解码为 `[6, 10, 14]` 浮点平面（乘以 `1.0 / 127.0`）。
+///
+/// 严格对齐 `obs_encoder_v13.mjs:942-959`：`p_idx = r_v7 * 14 + c`（自下而上行序），自动过滤越界或落在关卡外围 padding 区的条目。
+pub fn decode_sparse_route_intel_6ch(
+    ri: &[[u16; 7]],
+    rows: usize,
+    cols: usize,
+) -> ([f32; 6 * V7_TILES_PAD], bool) {
+    let mut out = [0.0f32; 6 * V7_TILES_PAD];
+    let mut has_any = false;
+    const INV_127: f32 = 1.0 / 127.0;
+    for rec in ri {
+        let p_idx = rec[0] as usize;
+        if p_idx >= V7_TILES_PAD {
+            continue;
+        }
+        let r = p_idx / V7_GRID_W_PAD;
+        let c = p_idx % V7_GRID_W_PAD;
+        if r >= rows || c >= cols {
+            continue;
+        }
+        for ch in 0..6 {
+            let v = (rec[ch + 1] as f32) * INV_127;
+            if v > 0.0 {
+                has_any = true;
+            }
+            out[ch * V7_TILES_PAD + p_idx] = v;
+        }
+    }
+    (out, has_any)
+}
+
+/// 无显式 `route_intel` 时按 V13 净室契约（`obs_encoder_v13.mjs:1273-1290`）由静态 BFS 路径与 16D 关卡预览派生 6 通道路线情报。
+pub fn build_coarse_bfs_route_intel_6ch(
+    rows: usize,
+    cols: usize,
+    ground_path_mask: &[f32],
+    air_path_mask: &[f32],
+    stage_preview_v12: &[f32; 16],
+) -> [f32; 6 * V7_TILES_PAD] {
+    let mut out = [0.0f32; 6 * V7_TILES_PAD];
+    let high_def_ratio = stage_preview_v12[2].clamp(0.0, 1.0);
+    let high_res_ratio = stage_preview_v12[3].clamp(0.0, 1.0);
+    let elite_boss_ratio = stage_preview_v12[4].clamp(0.0, 1.0);
+    let ranged_enemy_ratio = stage_preview_v12[11].clamp(0.0, 1.0);
+
+    for r in 0..rows.min(V7_GRID_H_PAD) {
+        for c in 0..cols.min(V7_GRID_W_PAD) {
+            let s_idx = r * cols + c;
+            let p_idx = r * V7_GRID_W_PAD + c;
+            let g_m = ground_path_mask.get(s_idx).copied().unwrap_or(0.0);
+            let a_m = air_path_mask.get(s_idx).copied().unwrap_or(0.0);
+            let any_path = if g_m > 0.0 || a_m > 0.0 { 1.0 } else { 0.0 };
+            out[0 * V7_TILES_PAD + p_idx] = (g_m + a_m).min(2.0);
+            out[1 * V7_TILES_PAD + p_idx] = any_path * high_def_ratio;
+            out[2 * V7_TILES_PAD + p_idx] = any_path * high_res_ratio;
+            out[3 * V7_TILES_PAD + p_idx] = a_m.min(2.0);
+            out[4 * V7_TILES_PAD + p_idx] = any_path * ranged_enemy_ratio;
+            out[5 * V7_TILES_PAD + p_idx] = any_path * elite_boss_ratio;
+        }
+    }
+    out
 }
 
 /// 障碍物（路障）位图变化时懒重算的动态 BFS 与路径/咽喉/成对注意力偏置场。
@@ -2214,6 +2303,7 @@ mod tests {
             stage_preview: None,
             avg_def_norm: None,
             avg_res_norm: None,
+            ri: Vec::new(),
         }
     }
 
@@ -2616,5 +2706,51 @@ mod tests {
         assert!(guarded.walkable[3 * cols + 0], "tile_end must never be blocked");
         assert!(guarded.walkable[3 * cols + 10], "tile_start must never be blocked");
         assert_eq!(guarded.dist_to_goal[3 * cols + 3], base_d);
+    }
+
+    #[test]
+    fn v13_route_intel_decodes_inv127_and_falls_back_to_coarse_bfs() {
+        // 1) 无显式 ri 时回退 coarseBfsRouteIntel6Ch，严格对齐 obs_encoder_v13.mjs:1273-1290
+        let mut preset = sample_1_7_preset();
+        preset.stage_preview = Some(vec![
+            0.5, 0.2, 0.4, 0.3, 0.15, 0.15, 1.0, 0.55, // [0..7]
+            0.5, 0.3, 0.35, 0.25, 0.33, 0.5, 0.0, 0.67, // [8..15]: rangedEnemyRatio=0.25
+        ]);
+        let fields_fallback = preset.precompute_static_fields();
+        assert!(!fields_fallback.has_explicit_route_intel);
+        let p_road = 3 * V7_GRID_W_PAD + 3; // walkable road
+        let gm = fields_fallback.ground_path_mask[3 * 11 + 3];
+        assert!(gm > 0.0);
+        assert!((fields_fallback.static_route_intel[0 * V7_TILES_PAD + p_road] - gm.min(2.0)).abs() < 1e-6);
+        assert!((fields_fallback.static_route_intel[1 * V7_TILES_PAD + p_road] - 0.4).abs() < 1e-6);
+        assert!((fields_fallback.static_route_intel[2 * V7_TILES_PAD + p_road] - 0.3).abs() < 1e-6);
+        assert_eq!(fields_fallback.static_route_intel[3 * V7_TILES_PAD + p_road], 0.0);
+        assert!((fields_fallback.static_route_intel[4 * V7_TILES_PAD + p_road] - 0.25).abs() < 1e-6);
+        assert!((fields_fallback.static_route_intel[5 * V7_TILES_PAD + p_road] - 0.15).abs() < 1e-6);
+        // Padding 区域必须全 0
+        let p_pad = 8 * V7_GRID_W_PAD + 12;
+        for ch in 0..6 {
+            assert_eq!(fields_fallback.static_route_intel[ch * V7_TILES_PAD + p_pad], 0.0);
+        }
+
+        // 2) 含显式 ri 时按 1/127 精确解码（允许 >127 量化值，如 172 -> 172/127），并支持 route_intel 别名反序列化
+        let mut json_val = serde_json::to_value(&preset).unwrap();
+        json_val["route_intel"] = serde_json::json!([
+            [p_road, 172, 64, 32, 0, 127, 16],
+            [p_pad, 255, 255, 255, 255, 255, 255], // 越界 padding 格应被过滤忽略
+        ]);
+        let parsed = StagePreset::from_json(&json_val.to_string()).unwrap();
+        assert_eq!(parsed.ri.len(), 2);
+        let fields_ri = parsed.precompute_static_fields();
+        assert!(fields_ri.has_explicit_route_intel);
+        assert!((fields_ri.static_route_intel[0 * V7_TILES_PAD + p_road] - 172.0 / 127.0).abs() < 1e-6);
+        assert!((fields_ri.static_route_intel[1 * V7_TILES_PAD + p_road] - 64.0 / 127.0).abs() < 1e-6);
+        assert!((fields_ri.static_route_intel[2 * V7_TILES_PAD + p_road] - 32.0 / 127.0).abs() < 1e-6);
+        assert_eq!(fields_ri.static_route_intel[3 * V7_TILES_PAD + p_road], 0.0);
+        assert!((fields_ri.static_route_intel[4 * V7_TILES_PAD + p_road] - 1.0).abs() < 1e-6);
+        assert!((fields_ri.static_route_intel[5 * V7_TILES_PAD + p_road] - 16.0 / 127.0).abs() < 1e-6);
+        for ch in 0..6 {
+            assert_eq!(fields_ri.static_route_intel[ch * V7_TILES_PAD + p_pad], 0.0);
+        }
     }
 }

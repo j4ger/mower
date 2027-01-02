@@ -14,8 +14,8 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::combat::backend::{
-    CombatBackend, CombatFrameObs, DemoHeuristicBackend, OrtCombatBackend, RawCombatOutput,
-    MAX_SQUAD_SLOTS,
+    CombatBackend, CombatFrameObs, CombatModelVersion, DemoHeuristicBackend, OrtCombatBackend,
+    RawCombatOutput, MAX_SQUAD_SLOTS,
 };
 use crate::combat::estimator::{
     frame_center_luma, probe_operator_radial, BattleStateEstimator, CombatObsView, TrackedDeploy,
@@ -83,6 +83,8 @@ const WAITING_V11_OBS_NOTE: &str = "waiting_v11_obs";
 const WAITING_V11_OBS_LABEL: &str = "V11就绪·待视觉编码";
 const WAITING_V12_OBS_NOTE: &str = "waiting_v12_obs";
 const WAITING_V12_OBS_LABEL: &str = "V12就绪·待视觉编码";
+const WAITING_V13_OBS_NOTE: &str = "waiting_v13_obs";
+const WAITING_V13_OBS_LABEL: &str = "V13就绪·待视觉编码";
 
 /// 规划器单帧输出（不含外层遥测聚合）。
 #[derive(Clone, Debug, PartialEq)]
@@ -151,11 +153,11 @@ struct PendingRadial {
     saw_op_card: bool,
 }
 
-/// 规划器向视觉估计器回传的离散状态事件（用于费用扣减/返还、阵亡入库、轮盘退避与清理过期幽灵覆层）。
+/// 规划器向视觉估计器回传的离散状态事件（用于费用扣减/返还、部署落点记录、阵亡入库、轮盘退避与清理过期幽灵覆层）。
 #[derive(Default)]
 struct EstimatorFeedback {
-    /// 已确认部署 `(logical_slot, deploy_lift_ms)`。
-    confirmed_deploy: Option<(u8, u64)>,
+    /// 已确认部署 `(logical_slot, row, col, deploy_lift_ms)`。
+    confirmed_deploy: Option<(u8, u8, u8, u64)>,
     pending_deploy_missed: bool,
     retreated_slot: Option<u8>,
     skill_on_slot: Option<u8>,
@@ -371,7 +373,7 @@ impl IntentToGesturePlanner {
                         self.slot_miss_until_ms[pd.slot as usize] = 0;
                     }
                     self.deploy_confirmed = self.deploy_confirmed.saturating_add(1);
-                    feedback.confirmed_deploy = Some((pd.slot, pd.deploy_lift_ms));
+                    feedback.confirmed_deploy = Some((pd.slot, pd.row, pd.col, pd.deploy_lift_ms));
                 } else if pd.probe_frames >= DEPLOY_CONFIRM_MAX_PROBES
                     || elapsed >= DEPLOY_CONFIRM_TIMEOUT_MS
                 {
@@ -553,6 +555,7 @@ impl IntentToGesturePlanner {
                     Some(WAITING_V7_OBS_NOTE) => WAITING_V7_OBS_LABEL.to_string(),
                     Some(WAITING_V11_OBS_NOTE) => WAITING_V11_OBS_LABEL.to_string(),
                     Some(WAITING_V12_OBS_NOTE) => WAITING_V12_OBS_LABEL.to_string(),
+                    Some(WAITING_V13_OBS_NOTE) => WAITING_V13_OBS_LABEL.to_string(),
                     _ => "待命观察".to_string(),
                 };
                 PlannedFrame {
@@ -908,7 +911,7 @@ impl IntentToGesturePlanner {
                             }
                             self.deploy_confirmed = self.deploy_confirmed.saturating_add(1);
                             feedback.confirmed_deploy =
-                                Some((slot, now_ms.saturating_add(total_dur_ms)));
+                                Some((slot, row, col, now_ms.saturating_add(total_dur_ms)));
                         }
                     }
                     Some(PendingSlotUpdate::RadialOpen {
@@ -1461,6 +1464,7 @@ impl CombatSession {
             v7_batch: None,
             v11_batch: None,
             v12_batch: None,
+            v13_batch: None,
         };
         let validated_stride = probe_obs.validate_and_stride()?;
         let (ax, ay, aw, ah) = detect_active_viewport(rgba, width, height, validated_stride);
@@ -1547,11 +1551,12 @@ impl CombatSession {
                     cv2_frame.as_ref(),
                 );
                 let res = if due_for_policy {
-                    let (v7_batch, v11_batch, v12_batch) = match obs_view {
-                        CombatObsView::None => (None, None, None),
-                        CombatObsView::V7(b) => (Some(b), None, None),
-                        CombatObsView::V11(b) => (None, Some(b), None),
-                        CombatObsView::V12(b) => (None, None, Some(b)),
+                    let (v7_batch, v11_batch, v12_batch, v13_batch) = match obs_view {
+                        CombatObsView::None => (None, None, None, None),
+                        CombatObsView::V7(b) => (Some(b), None, None, None),
+                        CombatObsView::V11(b) => (None, Some(b), None, None),
+                        CombatObsView::V12(b) => (None, None, Some(b), None),
+                        CombatObsView::V13(b) => (None, None, None, Some(b)),
                     };
                     let obs = CombatFrameObs {
                         rgba,
@@ -1566,6 +1571,7 @@ impl CombatSession {
                         v7_batch,
                         v11_batch,
                         v12_batch,
+                        v13_batch,
                     };
                     Some(backend.infer(&obs))
                 } else {
@@ -1725,12 +1731,13 @@ impl CombatSession {
                 Err(other) => return Err(other),
             };
 
-            // 仅在实际完成有效策略推理（非 waiting_v7/v11/v12_obs 占位待命）时推进漂移补偿时钟（1×=1000ms / 2×=500ms）
+            // 仅在实际完成有效策略推理（非 waiting_v7/v11/v12/v13_obs 占位待命）时推进漂移补偿时钟（1×=1000ms / 2×=500ms）
             let is_waiting_obs = matches!(
                 raw.note.as_deref(),
                 Some(WAITING_V7_OBS_NOTE)
                     | Some(WAITING_V11_OBS_NOTE)
                     | Some(WAITING_V12_OBS_NOTE)
+                    | Some(WAITING_V13_OBS_NOTE)
             );
             if !is_waiting_obs {
                 let eff_interval = st.effective_policy_interval_ms();
@@ -1844,6 +1851,7 @@ impl CombatSession {
                     Some(WAITING_V7_OBS_NOTE) => WAITING_V7_OBS_LABEL.to_string(),
                     Some(WAITING_V11_OBS_NOTE) => WAITING_V11_OBS_LABEL.to_string(),
                     Some(WAITING_V12_OBS_NOTE) => WAITING_V12_OBS_LABEL.to_string(),
+                    Some(WAITING_V13_OBS_NOTE) => WAITING_V13_OBS_LABEL.to_string(),
                     _ => planned.intent.label(),
                 }
             } else {
@@ -1902,6 +1910,7 @@ impl CombatSession {
             v7_batch: None,
             v11_batch: None,
             v12_batch: None,
+            v13_batch: None,
         };
         let validated_stride = probe_obs.validate_and_stride()?;
         let (ax, ay, aw, ah) = detect_active_viewport(rgba, width, height, validated_stride);
@@ -2121,8 +2130,9 @@ impl CombatSession {
             if est_feedback.clear_motion_guards {
                 slot.estimator.set_motion_guards(false, false);
             }
-            if let Some((s, lift_ms)) = est_feedback.confirmed_deploy {
+            if let Some((s, row, col, lift_ms)) = est_feedback.confirmed_deploy {
                 slot.estimator.on_deploy_confirmed_at(s, lift_ms);
+                slot.estimator.record_deploy_tile(row, col);
             }
             if let Some(s) = est_feedback.retreated_slot {
                 slot.estimator.on_retreat_confirmed(s);
@@ -2316,7 +2326,9 @@ impl CombatSession {
             if let Some(ref mut vis) = slot.vision {
                 vis.reset_hidden();
             }
-            if need_reset_backend {
+            // V13 DeltaNet 状态矩阵 S 在训练期 done=1 时强制清零，跨试次仅靠 grid[31]+grid[44..47]+events+glob[12..18] 传递；
+            // 因此 V13 无论 multi_trial_memory 开关如何均无条件归零 h_mem，V7/V11/V12 维持原语义。
+            if need_reset_backend || slot.backend.model_version() == CombatModelVersion::V13 {
                 slot.backend.reset_memory();
             }
         }
@@ -2325,7 +2337,8 @@ impl CombatSession {
     /// 恢复重同步（锁屏、切后台、重开作战或无障碍重连后必须调用）：
     /// - 清空 FPS 基线、冷却基线、已部署追踪表与故障原因，重置步数与视觉估计器时序基线；
     /// - 当 `reset_memory == true` 或未开启 `multi_trial_memory` 时清零递归记忆与事件银行并将 `trial_idx` 归零；
-    /// - 当 `reset_memory == false && multi_trial_memory == true` 时保留 `h_mem` 与 Try-1 事件银行并递增 `trial_idx`。
+    /// - 当 `reset_memory == false && multi_trial_memory == true` 时保留 Try-1 事件银行与失败热力图并递增 `trial_idx`
+    ///   （V7/V11/V12 保留 `h_mem`，V13 按 DeltaNet 训练契约始终归零 `h_mem` 仅经 `grid[44..47]` 等跨试次通道传递）。
     pub fn resync(&self, reset_memory: bool) {
         let (need_reset_backend, new_epoch) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2338,7 +2351,7 @@ impl CombatSession {
         if let Some(ref mut vis) = slot.vision {
             vis.reset_hidden();
         }
-        if need_reset_backend {
+        if need_reset_backend || slot.backend.model_version() == CombatModelVersion::V13 {
             slot.backend.reset_memory();
         }
     }
@@ -4162,7 +4175,7 @@ mod tests {
         let mut fb = EstimatorFeedback::default();
         planner.reconcile_visual_feedback(ts + 450, Some(true), &empty, &mut fb);
         planner.reconcile_visual_feedback(ts + 700, Some(true), &empty, &mut fb);
-        assert_eq!(fb.confirmed_deploy, Some((2, ts + 400)));
+        assert_eq!(fb.confirmed_deploy, Some((2, 3, 5, ts + 400)));
         assert_eq!(planner.slot_consec_misses[2], 0);
         assert_eq!(planner.slot_miss_until_ms[2], 0);
         assert!(!planner.deploy_cooldown_mask(ts + 700)[2]);
@@ -5423,5 +5436,129 @@ mod tests {
         let rt_fc = probe_operator_radial(&no_card, w, h, stride, &layout, true);
         assert!(!rt_fc.has_left_op_card);
         assert!(rt_fc.target_xy.is_none());
+    }
+
+    #[test]
+    fn v13_resync_always_resets_deltanet_h_mem_while_preserving_try1_spatial_grid_and_v12_keeps_h_mem()
+    {
+        use std::sync::{
+            atomic::{AtomicU32, Ordering},
+            Arc, Mutex as StdMutex,
+        };
+
+        struct SpyVersionBackend {
+            version: CombatModelVersion,
+            reset_calls: Arc<AtomicU32>,
+            last_ch45_max: Arc<StdMutex<f32>>,
+        }
+
+        impl CombatBackend for SpyVersionBackend {
+            fn name(&self) -> &str {
+                match self.version {
+                    CombatModelVersion::V13 => "ort-v13(d2048,vobs)",
+                    _ => "ort-v12-vobs",
+                }
+            }
+            fn model_ready(&self) -> bool {
+                true
+            }
+            fn model_version(&self) -> CombatModelVersion {
+                self.version
+            }
+            fn policy_step_interval_ms(&self) -> u64 {
+                1000
+            }
+            fn reset_memory(&mut self) {
+                self.reset_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            fn infer(&mut self, obs: &CombatFrameObs<'_>) -> Result<RawCombatOutput, CombatError> {
+                if self.version == CombatModelVersion::V13 {
+                    if let Some(b) = obs.v13_batch {
+                        let m = b.grid[45 * 140..46 * 140]
+                            .iter()
+                            .copied()
+                            .fold(0.0f32, f32::max);
+                        *self.last_ch45_max.lock().unwrap() = m;
+                    }
+                }
+                Ok(RawCombatOutput {
+                    intent: CombatIntent::Wait,
+                    confidence: 0.9,
+                    target_tile: None,
+                    latency_ms: 1.0,
+                    note: None,
+                    v_obs: None,
+                })
+            }
+        }
+
+        let preset_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../android/app/src/main/assets/combat/stages/1-7.json");
+        let preset_json = std::fs::read_to_string(preset_path).unwrap();
+
+        let mut cfg = default_combat_config();
+        cfg.multi_trial_memory = true;
+        cfg.mode = CombatMode::DryRunPreview;
+
+        // 1) V13: multi_trial_memory=true 且 resync(false) 时，DeltaNet h_mem 必须强制归零，同时保留 grid[44..47]
+        let v13_resets = Arc::new(AtomicU32::new(0));
+        let v13_ch45_max = Arc::new(StdMutex::new(0.0f32));
+        let s_v13 = CombatSession::with_backend(
+            Box::new(SpyVersionBackend {
+                version: CombatModelVersion::V13,
+                reset_calls: Arc::clone(&v13_resets),
+                last_ch45_max: Arc::clone(&v13_ch45_max),
+            }),
+            cfg.clone(),
+        )
+        .unwrap();
+        s_v13.load_stage_preset(preset_json.clone()).unwrap();
+        assert_eq!(v13_resets.load(Ordering::SeqCst), 1);
+
+        // 模拟 Try-1 发生友方阵亡后切 Try-2（resync(false)）
+        {
+            let mut slot = s_v13.backend_slot.lock().unwrap();
+            slot.estimator.record_op_died_slot(0, 3, 2);
+        }
+        s_v13.resync(false);
+        assert_eq!(
+            v13_resets.load(Ordering::SeqCst),
+            2,
+            "V13 resync(false) must ALWAYS reset DeltaNet h_mem even when multi_trial_memory=true"
+        );
+        assert_eq!(s_v13.telemetry().trial_idx, 1);
+
+        // 跑一帧亮画面，确认 Try-2 的 V13 batch 中 grid[45]（prev_ally_death_map）完整保留
+        let lit = vec![120u8; 640 * 360 * 4];
+        let _ = s_v13.on_frame_slice(&lit, 640, 360, 0, 1000, false).unwrap();
+        assert!(
+            (*v13_ch45_max.lock().unwrap() - 1.0).abs() < 1e-5,
+            "V13 Try-2 must preserve prev_ally_death_map in grid[45]"
+        );
+
+        // 后台切回前台也必须归零 V13 DeltaNet h_mem
+        s_v13.set_foreground(false);
+        s_v13.set_foreground(true);
+        assert_eq!(v13_resets.load(Ordering::SeqCst), 3);
+
+        // 2) V12 回归检验：multi_trial_memory=true 且 resync(false) 时保持原有不重置 h_mem 语义
+        let v12_resets = Arc::new(AtomicU32::new(0));
+        let s_v12 = CombatSession::with_backend(
+            Box::new(SpyVersionBackend {
+                version: CombatModelVersion::V12,
+                reset_calls: Arc::clone(&v12_resets),
+                last_ch45_max: Arc::new(StdMutex::new(0.0f32)),
+            }),
+            cfg,
+        )
+        .unwrap();
+        s_v12.load_stage_preset(preset_json).unwrap();
+        assert_eq!(v12_resets.load(Ordering::SeqCst), 1);
+        s_v12.resync(false);
+        assert_eq!(
+            v12_resets.load(Ordering::SeqCst),
+            1,
+            "V12 resync(false) with multi_trial_memory=true must preserve h_mem"
+        );
     }
 }

@@ -19,13 +19,14 @@ pub mod vision;
 pub use backend::{
     decode_combat_outputs, decode_v7_outputs, quant_dir_bias_u8, CombatBackend, CombatFrameObs,
     CombatModelVersion, DemoHeuristicBackend, OrtCombatBackend, OrtV7Backend, RawCombatOutput,
-    V11TensorBatch, V12TensorBatch, V7TensorBatch, MAX_SQUAD_SLOTS, V11_DIR_BIAS_FEAT,
-    V11_ENTITY_FEAT, V11_GLOB_FEAT, V11_GRID_CHANNELS, V11_MEM_DIM_FULL, V11_MEM_DIM_MINI,
-    V11_MEM_SLOTS, V11_OPTIONAL_VOBS_OUTPUTS, V11_OP_STATIC_DIM, V11_PAIR_BIAS_CH,
-    V11_POLICY_STEP_MS, V11_REQUIRED_INPUTS, V11_REQUIRED_OUTPUTS, V11_SQUAD_DYN_DIM,
-    V11_SQUAD_FEAT, V12_ENTITIES, V12_GLOB_DIM, V12_OP_STATIC_DIM, V12_POLICY_STEP_MS,
-    V12_RANGE_CH, V12_RANGE_H, V12_RANGE_SIZE, V12_RANGE_W, V12_REQUIRED_INPUTS,
-    V12_REQUIRED_OUTPUTS, V12_SQUAD_DIM, V12_SQUAD_DYN_DIM, V12_SQUAD_SLOTS, V7_ACT5_CLASSES,
+    V11TensorBatch, V12TensorBatch, V13TensorBatch, V7TensorBatch, MAX_SQUAD_SLOTS,
+    V11_DIR_BIAS_FEAT, V11_ENTITY_FEAT, V11_GLOB_FEAT, V11_GRID_CHANNELS, V11_MEM_DIM_FULL,
+    V11_MEM_DIM_MINI, V11_MEM_SLOTS, V11_OPTIONAL_VOBS_OUTPUTS, V11_OP_STATIC_DIM,
+    V11_PAIR_BIAS_CH, V11_POLICY_STEP_MS, V11_REQUIRED_INPUTS, V11_REQUIRED_OUTPUTS,
+    V11_SQUAD_DYN_DIM, V11_SQUAD_FEAT, V12_ENTITIES, V12_GLOB_DIM, V12_OP_STATIC_DIM,
+    V12_POLICY_STEP_MS, V12_RANGE_CH, V12_RANGE_H, V12_RANGE_SIZE, V12_RANGE_W,
+    V12_REQUIRED_INPUTS, V12_REQUIRED_OUTPUTS, V12_SQUAD_DIM, V12_SQUAD_DYN_DIM, V12_SQUAD_SLOTS,
+    V13_GRID_CHANNELS, V13_POLICY_STEP_MS, V7_ACT5_CLASSES,
     V7_DIRS, V7_DIR_BIAS_FEAT, V7_ENTITIES_MAX, V7_ENTITY_FEAT, V7_EVENTS_MAX, V7_EVENT_FEAT,
     V7_GLOB_FEAT, V7_GRID_CHANNELS, V7_GRID_H_PAD, V7_GRID_W_PAD, V7_MASK_TYPES, V7_MEM_BATCH,
     V7_MEM_DIM, V7_MEM_LEN, V7_MEM_SLOTS, V7_REQUIRED_INPUTS, V7_REQUIRED_OUTPUTS, V7_SQUAD_FEAT,
@@ -42,8 +43,9 @@ pub use session::{
     default_combat_config, CombatSession, IntentToGesturePlanner, PlannedFrame, MIN_COOLDOWN_MS,
 };
 pub use stage::{
-    is_tile_in_bitmask, BuildableKind, CameraProjection, DynamicBfsFields, RowOrigin,
-    SquadSlotPreset, StagePreset, StageStaticFields, StageSummary, StageTilePreset,
+    build_coarse_bfs_route_intel_6ch, decode_sparse_route_intel_6ch, is_tile_in_bitmask,
+    BuildableKind, CameraProjection, DynamicBfsFields, RowOrigin, SquadSlotPreset, StagePreset,
+    StageStaticFields, StageSummary, StageTilePreset,
 };
 pub use types::{
     CombatConfig, CombatDecision, CombatDirection, CombatError, CombatIntent, CombatMode,

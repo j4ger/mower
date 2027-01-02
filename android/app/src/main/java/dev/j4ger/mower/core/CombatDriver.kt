@@ -102,7 +102,7 @@ class CombatDriver(
 
     fun currentLoadedStageCode(): String = loadedStageCode
 
-    /** 当前活跃后端支持的策略槽位数：V12 为 12 槽，V11/V7/Demo 为 8 槽。 */
+    /** 当前活跃后端支持的策略槽位数：V12/V13 为 12 槽，V11/V7/Demo 为 8 槽。 */
     fun maxSquadSlots(): Int = activeMaxSquadSlots
 
     /** 输出一行结构化作战诊断快照（供 Debug 广播 `cmd=combat_diag` 即时查询）。 */
@@ -251,7 +251,10 @@ class CombatDriver(
                         config = targetCfg,
                     )
                     val bname = s.telemetry().backendName
-                    activeMaxSquadSlots = if (bname.contains("ort-v12", ignoreCase = true)) 12 else 8
+                    activeMaxSquadSlots = if (
+                        bname.contains("ort-v12", ignoreCase = true) ||
+                        bname.contains("ort-v13", ignoreCase = true)
+                    ) 12 else 8
                     if (targetVisionPath != null && bname.contains("+cv2", ignoreCase = true)) {
                         loadedVisionKey = visionFileKey
                         lastFailedVisionKey = null
@@ -746,6 +749,8 @@ class CombatDriver(
         private fun formatBackendLabel(backendName: String, fallback: String): String {
             val hasCv2 = backendName.contains("+cv2", ignoreCase = true)
             val base = when {
+                backendName.contains("ort-v13", ignoreCase = true) ->
+                    if (backendName.contains("vobs", ignoreCase = true)) "V13 INT8·LCB" else "V13 INT8"
                 backendName.contains("ort-v12", ignoreCase = true) ->
                     if (backendName.contains("vobs", ignoreCase = true)) "V12 INT8·LCB" else "V12 INT8"
                 backendName.contains("ort-v11", ignoreCase = true) ->
